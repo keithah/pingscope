@@ -19,6 +19,12 @@
 	<key>com.apple.developer.networking.wifi-info</key>
 	<true/>
 
+	<!-- Location permission prompt for the SSID read above (macOS grants
+	     WhenInUse as authorizedAlways; without this entitlement the
+	     authorization request silently never appears). -->
+	<key>com.apple.security.personal-information.location</key>
+	<true/>
+
 	<!-- Opt-in history and host sync uses only the user's private CloudKit database. -->
 	<key>com.apple.developer.icloud-container-identifiers</key>
 	<array>

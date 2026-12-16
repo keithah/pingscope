@@ -487,9 +487,14 @@ public actor MeasurementScheduler {
         guard !runningTasks.isEmpty || shutdownTask != nil else { return }
         let priorShutdown = shutdownTask
         let token = UUID()
+        let log = logger
         let shutdown = Task {
             await priorShutdown?.value
-            await BoundedTaskLifetime.cancelAndJoin(runningTasks)
+            // A probe that ignores cancellation must not wedge stop/restart
+            // (and, via PingRuntime.stop, app termination) forever.
+            await BoundedTaskLifetime.cancelAndJoin(runningTasks, within: .seconds(5), log: { message in
+                log?("scheduler \(message)")
+            })
         }
         shutdownTask = shutdown
         shutdownToken = token
@@ -512,9 +517,15 @@ public actor MeasurementScheduler {
             } catch {
                 return
             }
+            guard !Task.isCancelled else {
+                await probePermits.release()
+                return
+            }
             let permitLease = AsyncPermitLease(pool: probePermits)
-            // The permit remains leased for the complete measurement lifetime,
-            // including cancellation cleanup joined by stop/restart.
+            // The permit remains leased for the complete measurement lifetime.
+            // Stop/restart joins with a bounded grace (see stopTasks), so a
+            // non-cooperative probe can briefly overlap its successor; the
+            // generation guard prevents stale results from publishing.
             let result = await probe.measure(host)
             await permitLease.release()
             guard !Task.isCancelled, await publish(result, for: host, generation: generation) else { return }

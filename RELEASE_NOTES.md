@@ -1,6 +1,6 @@
-# PingScope 0.5.1
+# PingScope 0.5.2
 
-PingScope 0.5.1 reduces power use during long-running monitoring and fixes lifecycle, alerting, and synchronization edge cases found after 0.5.0.
+PingScope 0.5.2 reduces power use during long-running monitoring and fixes lifecycle, alerting, and synchronization edge cases found after 0.5.0.
 
 ## Battery and monitoring
 
@@ -17,8 +17,9 @@ PingScope 0.5.1 reduces power use during long-running monitoring and fixes lifec
 - Reduced repeated history, widget, and presentation work during long sessions.
 - Hardened release recovery when a tag or GitHub release already exists.
 - Live Activity and Dynamic Island settings default to off, so both features require explicit opt-in.
+- Fixed a deep-review batch of reliability issues: wedged probes could stall shutdown, a misbehaving Starlink dish could crash the app, recovery alerts could be suppressed after changing alert settings, widget and Control Center state could go stale, and iCloud deletions now propagate instead of resurrecting pruned history.
 
 ## Release
 
-- Version: 0.5.1
-- Build: 96
+- Version: 0.5.2
+- Build: 97

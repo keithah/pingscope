@@ -46,7 +46,12 @@ public enum PingScopeIOSWidgetCheapPublishGate {
 
 public enum PingScopeIOSRefreshCadence {
     public static let maximumCountdownRefreshInterval: Duration = .seconds(2)
-    public static let inFlightProbePollInterval: Duration = .milliseconds(250)
+    // The next-probe deadline only advances when a probe completes, so while
+    // a probe is in flight this poll runs for its whole duration (up to the
+    // host timeout). 250ms meant a full snapshot fan-out + presentation +
+    // widget-candidate build at 4Hz on the main actor for that entire
+    // window; 1s keeps the UI responsive without the burn.
+    public static let inFlightProbePollInterval: Duration = .seconds(1)
 
     public static func interval(
         nextProbeDeadline: Date,

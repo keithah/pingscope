@@ -108,6 +108,12 @@ public actor PingScopeCloudSyncCoordinator {
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
     private var accountRecoveryAuthorizationHandler: (@Sendable () async -> Bool)?
     private var recoveryHandler: (@Sendable () async -> Void)?
+    /// Serializes uploadWithConfirmation: the boundary delegate keys all
+    /// staging/confirmation state by record ID alone, so concurrent uploads
+    /// (sample drain vs fire-and-forget host uploads) would consume each
+    /// other's confirmations and wipe each other's staged records.
+    private var uploadTail: Task<Void, Never>?
+    private var uploadTailID: UUID?
 
     private struct BoundaryStop {
         let id: UInt
@@ -318,37 +324,95 @@ public actor PingScopeCloudSyncCoordinator {
         hosts: [CloudSyncHostVersion],
         deletions: [CKRecord.ID] = []
     ) async throws -> CloudSyncUploadConfirmation? {
+        // Capture the generation at REQUEST time: an upload queued behind a
+        // slow send must not execute under a later generation (e.g. a new
+        // account after sign-out/sign-in) and leak the previous account's
+        // records into it.
+        let requestedGeneration = lifecycleGeneration
+        let cancellationFlag = UploadCancellationFlag()
+        let previous = uploadTail
+        let tailID = UUID()
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else { return nil as CloudSyncUploadConfirmation? }
+            return try await self.uploadWithConfirmationLocked(
+                samples: samples,
+                hosts: hosts,
+                deletions: deletions,
+                requestedGeneration: requestedGeneration,
+                cancellationFlag: cancellationFlag
+            )
+        }
+        uploadTail = Task {
+            _ = await task.result
+        }
+        uploadTailID = tailID
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                cancellationFlag.cancel()
+            }
+            if uploadTailID == tailID {
+                uploadTail = nil
+                uploadTailID = nil
+            }
+            return result
+        } catch {
+            if uploadTailID == tailID {
+                uploadTail = nil
+                uploadTailID = nil
+            }
+            throw error
+        }
+    }
+
+    private func uploadWithConfirmationLocked(
+        samples: [PingResult],
+        hosts: [CloudSyncHostVersion],
+        deletions: [CKRecord.ID] = [],
+        requestedGeneration: UInt,
+        cancellationFlag: UploadCancellationFlag
+    ) async throws -> CloudSyncUploadConfirmation? {
         // This guard deliberately precedes every mapper call: OFF means no
         // CKRecord is created, queued, or uploaded.
         guard isEnabled, hasStarted else { return nil }
-        let uploadLifecycleGeneration = lifecycleGeneration
+        guard requestedGeneration == lifecycleGeneration, !cancellationFlag.isCancelled else { return nil }
+        let uploadLifecycleGeneration = requestedGeneration
         status = .syncing
+        defer {
+            // Early generation-guard returns below must not latch `.syncing`,
+            // which would make later enable paths believe we never started.
+            if status == .syncing, uploadLifecycleGeneration == lifecycleGeneration {
+                restoreStatusAfterFailedUpload(lifecycleGeneration: uploadLifecycleGeneration)
+            }
+        }
         do {
             var records: [CKRecord] = []
             records.reserveCapacity(samples.count + hosts.count)
             for sample in samples {
-                guard uploadLifecycleGeneration == lifecycleGeneration,
+                guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                       isEnabled,
                       hasStarted else { return nil }
                 records.append(await recordBuilder.sampleRecord(from: sample))
-                guard uploadLifecycleGeneration == lifecycleGeneration,
+                guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                       isEnabled,
                       hasStarted else { return nil }
             }
             for host in hosts {
-                guard uploadLifecycleGeneration == lifecycleGeneration,
+                guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                       isEnabled,
                       hasStarted else { return nil }
                 records.append(try await recordBuilder.hostRecord(from: host))
-                guard uploadLifecycleGeneration == lifecycleGeneration,
+                guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                       isEnabled,
                       hasStarted else { return nil }
             }
-            guard uploadLifecycleGeneration == lifecycleGeneration,
+            guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                   isEnabled,
                   hasStarted else { return nil }
             let confirmation = try await boundary.upload(records: records, deletions: deletions)
-            guard uploadLifecycleGeneration == lifecycleGeneration,
+            guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                   isEnabled,
                   hasStarted else {
                 return nil
@@ -371,6 +435,16 @@ public actor PingScopeCloudSyncCoordinator {
             status = .off
         }
     }
+}
+
+/// One-shot cancellation flag handed from an upload caller to its queued
+/// serialized execution (the queued task itself is independent of the
+/// caller's cancellation by design).
+private final class UploadCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
 }
 
 public enum CloudSyncConflictResolver {

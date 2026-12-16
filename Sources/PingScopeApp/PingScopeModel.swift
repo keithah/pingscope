@@ -364,6 +364,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                     historyStore: sqliteHistoryStore,
                     hostStore: UserDefaultsSharedHostStore(legacyPlatform: .macOS)
                 )
+                sqliteHistoryStore.setRetentionPruneHandler { [weak service] ids in
+                    await service?.deleteSamples(ids: ids)
+                }
                 historyStore = NetworkCapturedHistoryStore(
                     destination: CloudSyncingHistoryStore(destination: sqliteHistoryStore, service: service),
                     networkCaptureStore: networkCaptureStore
@@ -426,6 +429,13 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         self.lastCloudSyncHostIDs = Set(loadedHosts.hosts.map(\.id))
         self.lastCloudSyncHostsByID = Dictionary(uniqueKeysWithValues: loadedHosts.hosts.map { ($0.id, $0) })
         self.overlayFrame = UITestingEnvironment.defaults.overlayFrame ?? NSRect(x: 80, y: 620, width: 240, height: 96)
+        // The property defaults are factory hosts; the loaded configuration
+        // must be installed before anything reads configuredHosts (Settings
+        // list, CloudKit activation below) or it would act on phantom hosts
+        // with fresh UUIDs until the first runtime snapshot lands.
+        self.configuredHosts = loadedHosts.hosts
+        self.configuredPrimaryHostID = loadedHosts.primaryHostID
+            ?? HostConfig.preferredPrimary(in: loadedHosts.hosts)?.id
         super.init()
         configureCloudSync(isAutomaticLaunch: true)
     }
@@ -1281,7 +1291,21 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    private func refreshCurrentWiFiName() {
+        if let name = Self.currentWiFiName() {
+            networkCaptureStore.updateName(name, ifInterfaceMatches: "wifi")
+        }
+    }
+
     private func startNetworkPathMonitoring() {
+        // Authorization grants arrive via CLLocationManagerDelegate, not
+        // NWPathMonitor: refresh the SSID then instead of waiting for the
+        // next network-path change.
+        Self.installWiFiAuthorizationHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshCurrentWiFiName()
+            }
+        }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let status = Self.networkStatus(from: path)
             let signature = Self.networkPathSignature(from: path)
@@ -1293,8 +1317,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             ).snapshot(interface: interface)
             self?.networkCaptureStore.update(capture)
             DispatchQueue.main.async { [weak self] in
-                if interface == "wifi", let name = Self.currentWiFiName() {
-                    self?.networkCaptureStore.updateName(name, ifInterfaceMatches: "wifi")
+                if interface == "wifi" {
+                    self?.refreshCurrentWiFiName()
                 }
                 self?.handleNetworkPathUpdate(status: status, signature: signature)
             }

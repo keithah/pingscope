@@ -1646,6 +1646,25 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(counts.failedRecordSaves, 0)
     }
 
+    func testDelegateStatePartitionKeepsStagedAndDeletionsDropsUnstagedSaves() async {
+        let state = PingScopeCKSyncEngineDelegateState()
+        let staged = PingSampleRecordMapper.record(from: .success(hostID: UUID(), latency: .milliseconds(1)))
+        let unstagedID = CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        let deletionID = CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        await state.setActive(true)
+        await state.stage([staged])
+
+        let pending: [CKSyncEngine.PendingRecordZoneChange] = [
+            .saveRecord(unstagedID),
+            .saveRecord(staged.recordID),
+            .deleteRecord(deletionID),
+        ]
+        let partition = await state.partitionPendingSaves(pending)
+
+        XCTAssertEqual(partition.kept, [.saveRecord(staged.recordID), .deleteRecord(deletionID)])
+        XCTAssertEqual(partition.unstagedSaves, [.saveRecord(unstagedID)])
+    }
+
     func testDefinitiveBoundaryStopClearsTerminalDelegateCaches() async {
         let state = PingScopeCKSyncEngineDelegateState()
         let record = PingSampleRecordMapper.record(from: .success(hostID: UUID(), latency: .milliseconds(1)))

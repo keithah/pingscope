@@ -440,7 +440,7 @@ final class IOSResourceEfficiencyTests: XCTestCase {
                 duration: .continuous,
                 now: now
             ),
-            .milliseconds(250)
+            .seconds(1)
         )
     }
 
@@ -522,13 +522,13 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         await probe.releaseRecovery()
         try await clock.waitForSleepers(atLeast: 2)
 
-        clock.advance(by: .milliseconds(249))
+        clock.advance(by: .milliseconds(999))
         XCTAssertFalse(observedStatuses.contains { $0.status == .healthy })
         clock.advance(by: .milliseconds(1))
         try await clock.waitForSleepers(atLeast: 2)
 
         let recoveryRefresh = try XCTUnwrap(observedStatuses.first { $0.status == .healthy })
-        XCTAssertEqual(recoveryRefresh.date, clock.baseDate.addingTimeInterval(30.25))
+        XCTAssertEqual(recoveryRefresh.date, clock.baseDate.addingTimeInterval(31))
         driver.cancel()
         await controller.stop()
     }

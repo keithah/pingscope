@@ -3312,7 +3312,9 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         let startedDurations = await factory.startedDurations
         let snapshots = await coordinator.snapshots()
         XCTAssertEqual(createdHostIDs, [enabledA.id, enabledC.id])
-        XCTAssertEqual(startedHostIDs, [enabledA.id, enabledC.id])
+        // Fan-out starts run concurrently in a task group; start-completion
+        // order is nondeterministic (same flake class as PR #10's fix).
+        XCTAssertEqual(Set(startedHostIDs), [enabledA.id, enabledC.id])
         XCTAssertEqual(startedDurations, [.oneMinute, .oneMinute])
         XCTAssertEqual(snapshots[enabledA.id]?.host.id, enabledA.id)
         XCTAssertEqual(snapshots[enabledC.id]?.host.id, enabledC.id)

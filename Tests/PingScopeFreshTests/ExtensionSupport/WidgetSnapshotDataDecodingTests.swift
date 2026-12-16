@@ -105,6 +105,40 @@ final class WidgetSnapshotDataDecodingTests: XCTestCase {
         assertAutomaticFallback(snapshot, hostID: hostID, name: "non-finite component")
     }
 
+    func testDecodesSnapshotWithMissingAndMalformedOptionalFields() throws {
+        let hostID = UUID()
+        let secondHostID = UUID()
+        let payload: [String: Any] = [
+            "version": 99,
+            "hosts": [
+                ["id": hostID.uuidString],
+                ["displayName": "missing id"],
+                ["id": secondHostID.uuidString, "displayName": "Second", "address": "b.example", "method": "tcp", "isPrimary": false],
+            ],
+            "health": [
+                ["hostID": hostID.uuidString, "status": "healthy", "latencyMilliseconds": 1e300, "consecutiveFailureCount": 0],
+                ["hostID": hostID.uuidString, "status": "down", "latencyMilliseconds": 12.5, "consecutiveFailureCount": 3],
+            ],
+            "recentSamples": [
+                ["id": UUID().uuidString, "hostID": hostID.uuidString, "timestamp": 100, "latencyMilliseconds": -5],
+            ],
+            "generatedAt": 0,
+        ]
+        let snapshot = try JSONDecoder().decode(
+            WidgetSnapshotData.self,
+            from: JSONSerialization.data(withJSONObject: payload)
+        )
+        // Malformed host element dropped, others kept with defaults.
+        XCTAssertEqual(snapshot.hosts.map(\.id), [hostID, secondHostID])
+        XCTAssertEqual(snapshot.hosts.first?.displayName, "")
+        // Duplicate health IDs must not trap; last wins for the lookup.
+        XCTAssertEqual(snapshot.healthByHostID[hostID]?.status, "down")
+        XCTAssertEqual(snapshot.healthByHostID[hostID]?.latencyMilliseconds, 12.5)
+        // Absurd latencies are clamped/rejected rather than rendered.
+        XCTAssertEqual(snapshot.recentSamples.first?.latencyMilliseconds, nil)
+        XCTAssertEqual(snapshot.networkStatus, "")
+    }
+
     private func decodeSnapshot(hostID: UUID, displayColor: Any?) throws -> WidgetSnapshotData {
         var host: [String: Any] = [
             "id": hostID.uuidString,

@@ -13,6 +13,8 @@
 		53A100000000000000000001 /* PingScopeiOS in Frameworks */ = {isa = PBXBuildFile; productRef = 53F100000000000000000005 /* PingScopeiOS */; };
 		53A100000000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 53AA6F662F441E25009FEF3A /* Assets.xcassets */; };
 		53A100000000000000000003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 53E500000000000000000011 /* PrivacyInfo.xcprivacy */; };
+		53D2B0B12F45A1A300E65EF0 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 53E500000000000000000011 /* PrivacyInfo.xcprivacy */; };
+		53A2000000000000000000EF /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 53E500000000000000000011 /* PrivacyInfo.xcprivacy */; };
 		53A100000000000000000004 /* PingScopeLiveActivityExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 53A200000000000000000005 /* PingScopeLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		53A300000000000000000001 /* widgetExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 53D2B0B22F45A1A300E65EEE /* widgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		53A200000000000000000001 /* PingScopeiOS in Frameworks */ = {isa = PBXBuildFile; productRef = 53F100000000000000000005 /* PingScopeiOS */; };
@@ -842,6 +844,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				53D2B0B12F45A1A300E65EF0 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -858,6 +861,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				53A2000000000000000000EF /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

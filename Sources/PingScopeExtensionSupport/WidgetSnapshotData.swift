@@ -40,13 +40,17 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
         }
 
         public init(from decoder: any Decoder) throws {
+            // Tolerant by design: the writer is a separate target/version, so
+            // a renamed or dropped non-essential field must not invalidate
+            // the whole snapshot (the provider would otherwise fall back to
+            // the frozen legacy blob forever). Only `id` is required.
             let container = try decoder.container(keyedBy: CodingKeys.self)
             id = try container.decode(UUID.self, forKey: .id)
-            displayName = try container.decode(String.self, forKey: .displayName)
-            address = try container.decode(String.self, forKey: .address)
-            method = try container.decode(String.self, forKey: .method)
-            port = try container.decodeIfPresent(UInt16.self, forKey: .port)
-            isPrimary = try container.decode(Bool.self, forKey: .isPrimary)
+            displayName = (try? container.decodeIfPresent(String.self, forKey: .displayName)) ?? nil ?? ""
+            address = (try? container.decodeIfPresent(String.self, forKey: .address)) ?? nil ?? ""
+            method = (try? container.decodeIfPresent(String.self, forKey: .method)) ?? nil ?? ""
+            port = (try? container.decodeIfPresent(UInt16.self, forKey: .port)) ?? nil
+            isPrimary = (try? container.decodeIfPresent(Bool.self, forKey: .isPrimary)) ?? nil ?? false
             displayColor = (try? container.decodeIfPresent(DisplayColor.self, forKey: .displayColor))?
                 .validated
         }
@@ -91,6 +95,30 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
         public var consecutiveFailureCount: Int
         public var failureReason: String?
         public var latestResultAt: Date?
+
+        private enum CodingKeys: String, CodingKey {
+            case hostID, status, latencyMilliseconds, consecutiveFailureCount, failureReason, latestResultAt
+        }
+
+        public init(hostID: UUID, status: String, latencyMilliseconds: Double?, consecutiveFailureCount: Int, failureReason: String?, latestResultAt: Date?) {
+            self.hostID = hostID
+            self.status = status
+            self.latencyMilliseconds = latencyMilliseconds.flatMap(WidgetSnapshotData.sanitizedLatency)
+            self.consecutiveFailureCount = consecutiveFailureCount
+            self.failureReason = failureReason
+            self.latestResultAt = latestResultAt
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            hostID = try container.decode(UUID.self, forKey: .hostID)
+            status = (try? container.decodeIfPresent(String.self, forKey: .status)) ?? nil ?? ""
+            latencyMilliseconds = ((try? container.decodeIfPresent(Double.self, forKey: .latencyMilliseconds)) ?? nil)
+                .flatMap(WidgetSnapshotData.sanitizedLatency)
+            consecutiveFailureCount = (try? container.decodeIfPresent(Int.self, forKey: .consecutiveFailureCount)) ?? nil ?? 0
+            failureReason = (try? container.decodeIfPresent(String.self, forKey: .failureReason)) ?? nil
+            latestResultAt = (try? container.decodeIfPresent(Date.self, forKey: .latestResultAt)) ?? nil
+        }
     }
 
     public struct Sample: Codable, Equatable, Sendable {
@@ -99,18 +127,102 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
         public var timestamp: Date
         public var latencyMilliseconds: Double?
         public var failureReason: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, hostID, timestamp, latencyMilliseconds, failureReason
+        }
+
+        public init(id: UUID, hostID: UUID, timestamp: Date, latencyMilliseconds: Double?, failureReason: String?) {
+            self.id = id
+            self.hostID = hostID
+            self.timestamp = timestamp
+            self.latencyMilliseconds = latencyMilliseconds.flatMap(WidgetSnapshotData.sanitizedLatency)
+            self.failureReason = failureReason
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(UUID.self, forKey: .id)
+            hostID = try container.decode(UUID.self, forKey: .hostID)
+            timestamp = try container.decode(Date.self, forKey: .timestamp)
+            latencyMilliseconds = ((try? container.decodeIfPresent(Double.self, forKey: .latencyMilliseconds)) ?? nil)
+                .flatMap(WidgetSnapshotData.sanitizedLatency)
+            failureReason = (try? container.decodeIfPresent(String.self, forKey: .failureReason)) ?? nil
+        }
+    }
+
+    /// Latencies in a shared-defaults blob are untrusted input to this
+    /// process: keep them finite and in probe range so rendering code can
+    /// convert them without trapping.
+    static func sanitizedLatency(_ value: Double) -> Double? {
+        guard value.isFinite, value >= 0 else { return nil }
+        return min(value, 3_600_000)
+    }
+
+    /// Decodes each element independently; one malformed host/sample/health
+    /// row must not invalidate the rest of the snapshot.
+    private struct LossyArray<Element: Decodable>: Decodable {
+        let elements: [Element]
+        init(from decoder: any Decoder) throws {
+            var container = try decoder.unkeyedContainer()
+            var elements: [Element] = []
+            while !container.isAtEnd {
+                if let element = try? container.decode(Element.self) {
+                    elements.append(element)
+                } else {
+                    // Skip exactly one element to stay in sync. A failed
+                    // Element decode may leave the index unmoved, so consume
+                    // the raw JSON value with a flexible decoder.
+                    guard (try? container.decode(FlexibleValue.self)) != nil else { break }
+                }
+            }
+            self.elements = elements
+        }
+
+        /// Consumes any single JSON value (used only to skip a bad element).
+        private enum FlexibleValue: Decodable {
+            case scalar, array, object
+            init(from decoder: any Decoder) throws {
+                if let single = try? decoder.singleValueContainer() {
+                    if single.decodeNil() { self = .scalar; return }
+                    if (try? single.decode(Bool.self)) != nil { self = .scalar; return }
+                    if (try? single.decode(Double.self)) != nil { self = .scalar; return }
+                    if (try? single.decode(String.self)) != nil { self = .scalar; return }
+                }
+                if var nested = try? decoder.unkeyedContainer() {
+                    while !nested.isAtEnd, (try? nested.decode(FlexibleValue.self)) != nil {}
+                    self = .array
+                    return
+                }
+                _ = try decoder.container(keyedBy: FlexibleKeys.self)
+                self = .object
+            }
+            private struct FlexibleKeys: CodingKey {
+                var stringValue: String
+                var intValue: Int?
+                init?(stringValue: String) { self.stringValue = stringValue }
+                init?(intValue: Int) { stringValue = String(intValue); self.intValue = intValue }
+            }
+        }
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        version = try container.decode(Int.self, forKey: .version)
-        primaryHostID = try container.decodeIfPresent(UUID.self, forKey: .primaryHostID)
-        hosts = try container.decode([Host].self, forKey: .hosts)
-        health = try container.decode([HostHealth].self, forKey: .health)
-        recentSamples = try container.decode([Sample].self, forKey: .recentSamples)
-        networkStatus = try container.decode(String.self, forKey: .networkStatus)
-        generatedAt = try container.decode(Date.self, forKey: .generatedAt)
-        cachedHealthByHostID = Dictionary(uniqueKeysWithValues: health.map { ($0.hostID, $0) })
+        // `version` is recorded for diagnostics but not gated on: tolerant
+        // per-field decode above is the forward-compatibility mechanism, and
+        // rejecting a newer blob would strand the widget on stale data.
+        version = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? nil ?? 1
+        primaryHostID = (try? container.decodeIfPresent(UUID.self, forKey: .primaryHostID)) ?? nil
+        hosts = ((try? container.decodeIfPresent(LossyArray<Host>.self, forKey: .hosts)) ?? nil)?.elements ?? []
+        health = ((try? container.decodeIfPresent(LossyArray<HostHealth>.self, forKey: .health)) ?? nil)?.elements ?? []
+        recentSamples = ((try? container.decodeIfPresent(LossyArray<Sample>.self, forKey: .recentSamples)) ?? nil)?.elements ?? []
+        networkStatus = (try? container.decodeIfPresent(String.self, forKey: .networkStatus)) ?? nil ?? ""
+        generatedAt = (try? container.decodeIfPresent(Date.self, forKey: .generatedAt)) ?? nil
+            ?? Date(timeIntervalSince1970: 0)
+        cachedHealthByHostID = Dictionary(
+            health.map { ($0.hostID, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
     }
 
     public func encode(to encoder: any Encoder) throws {

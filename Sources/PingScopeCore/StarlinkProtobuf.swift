@@ -81,17 +81,17 @@ public struct StarlinkProtobufCodec: Sendable {
             switch (field.number, field.value) {
             case (1, .lengthDelimited(let value)):
                 let deviceInfo = try decodeDeviceInfo(value)
-                telemetry.hardwareVersion = deviceInfo.hardwareVersion
-                telemetry.softwareVersion = deviceInfo.softwareVersion
-                telemetry.countryCode = deviceInfo.countryCode
+                telemetry.hardwareVersion = deviceInfo.hardwareVersion.map(StarlinkTelemetry.truncatedString)
+                telemetry.softwareVersion = deviceInfo.softwareVersion.map(StarlinkTelemetry.truncatedString)
+                telemetry.countryCode = deviceInfo.countryCode.map { String($0.prefix(8)) }
             case (2, .lengthDelimited(let value)):
-                telemetry.uptimeSeconds = try decodeDeviceState(value)
+                telemetry.uptimeSeconds = try decodeDeviceState(value).flatMap(StarlinkTelemetry.sanitizedNonNegative)
             case (1003, .fixed32(let value)):
-                telemetry.popPingDropRate = Double(Float(bitPattern: value))
+                telemetry.popPingDropRate = StarlinkTelemetry.sanitizedRate(Double(Float(bitPattern: value)))
             case (1004, .lengthDelimited(let value)):
                 let obstruction = try decodeObstructionStats(value)
-                telemetry.fractionObstructed = obstruction.fractionObstructed
-                telemetry.last24hObstructedSeconds = obstruction.obstructedSeconds
+                telemetry.fractionObstructed = obstruction.fractionObstructed.flatMap(StarlinkTelemetry.sanitizedRate)
+                telemetry.last24hObstructedSeconds = obstruction.obstructedSeconds.flatMap(StarlinkTelemetry.sanitizedNonNegative)
                 if obstruction.currentlyObstructed {
                     telemetry.activeAlerts.append("obstructed")
                 }
@@ -100,9 +100,9 @@ public struct StarlinkProtobufCodec: Sendable {
             case (1006, .varint(let value)):
                 state = oldDishStateName(value)
             case (1007, .fixed32(let value)):
-                telemetry.downlinkThroughputBps = Double(Float(bitPattern: value))
+                telemetry.downlinkThroughputBps = StarlinkTelemetry.sanitizedNonNegative(Double(Float(bitPattern: value)))
             case (1008, .fixed32(let value)):
-                telemetry.uplinkThroughputBps = Double(Float(bitPattern: value))
+                telemetry.uplinkThroughputBps = StarlinkTelemetry.sanitizedNonNegative(Double(Float(bitPattern: value)))
             case (1009, .fixed32(let value)):
                 latencyMilliseconds = Double(Float(bitPattern: value))
             case (1014, .lengthDelimited(let value)):
