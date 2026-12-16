@@ -13,7 +13,8 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         scope: WidgetMonitoringScope,
         generatedAt: Date,
         isMonitoringActive: Bool,
-        includeRecentSamples: Bool = true
+        includeRecentSamples: Bool = true,
+        networkStatus: NetworkConnectivityStatus = .connected
     ) -> WidgetSnapshot {
         let hosts = HostConfig.sanitizedHosts(savedHosts).filter(\.isEnabled)
         let liveByHostID = liveSnapshots.reduce(into: [UUID: LiveMonitorSessionSnapshot]()) {
@@ -93,7 +94,7 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
             hosts: widgetHosts,
             health: health,
             recentSamples: recentSamples,
-            networkStatus: .connected,
+            networkStatus: networkStatus,
             generatedAt: generatedAt,
             monitoring: WidgetMonitoringContext(isActive: isMonitoringActive, scope: scope)
         )

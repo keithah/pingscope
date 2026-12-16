@@ -1316,11 +1316,97 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(summaries.map(\.color), [.gray, .gray])
     }
 
-    func testRuntimeForwardsCadenceInputsWithoutCrashing() async {
-        let scheduler = MeasurementScheduler(probeFactory: NoopProbeFactory())
-        let runtime = PingRuntime(scheduler: scheduler)
-        // Smoke test: the call is reachable and does not trap.
-        await runtime.setCadenceInputs(CadenceInputs(visibility: .background, powerSource: .battery, isLowPowerMode: true, thermalTier: .serious))
+    func testRuntimeStaleIngestDoesNotRegressHealthOrAlerts() async throws {
+        let host = HostConfig(
+            displayName: "Example",
+            address: "example.com",
+            thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        )
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host]),
+            scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory())
+        )
+        let alertStream = await runtime.alerts()
+        let base = Date(timeIntervalSince1970: 21_000)
+
+        await runtime.ingest(.success(hostID: host.id, latency: .milliseconds(5), timestamp: base.addingTimeInterval(10)))
+        // Buffered-from-previous-generation failure arriving AFTER the newer
+        // success: must not regress health or emit hostDown.
+        await runtime.ingest(.failure(hostID: host.id, reason: .timeout, timestamp: base))
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(snapshot.healthByHost[host.id]?.status, .healthy)
+        await runtime.stop()
+
+        let decisions = await collectDecisions(from: alertStream)
+        XCTAssertFalse(decisions.contains(.hostDown(hostID: host.id)), "stale failure must not alert: \(decisions)")
+    }
+
+    func testRuntimeAcceptsCurrentResultsAfterBackwardClockCorrection() async throws {
+        let host = HostConfig(
+            displayName: "Example",
+            address: "example.com",
+            thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        )
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host]),
+            scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory())
+        )
+        let alertStream = await runtime.alerts()
+
+        // Anchor recorded while the wall clock was 10 minutes fast.
+        await runtime.ingest(.success(
+            hostID: host.id,
+            latency: .milliseconds(5),
+            timestamp: Date().addingTimeInterval(600)
+        ))
+        // The clock is corrected backwards; the next current probe result is
+        // older than the stale anchor but must still count immediately (not
+        // be dropped for the first downAfterFailures probes).
+        await runtime.ingest(.failure(hostID: host.id, reason: .timeout, timestamp: Date()))
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(snapshot.healthByHost[host.id]?.status, .down)
+        await runtime.stop()
+
+        let decisions = await collectDecisions(from: alertStream)
+        XCTAssertFalse(
+            decisions.isEmpty,
+            "current failure after a backward clock step must alert: \(decisions)"
+        )
+    }
+
+    func testRuntimeForwardsCadenceInputsToScheduler() async throws {
+        let host = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1", interval: .seconds(5), timeout: .seconds(1))
+        let probe = RecordingProbe(results: [
+            .success(hostID: host.id, latency: .milliseconds(10))
+        ])
+        let clock = ManualClock()
+        let scheduler = MeasurementScheduler(
+            probeFactory: StaticProbeFactory(probe: probe),
+            clock: clock
+        )
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host]),
+            scheduler: scheduler
+        )
+        // Battery => 2x cadence: a 5s base interval becomes 10s. If the
+        // forward became a no-op (the old assertion-free version of this
+        // test would still pass), the second probe would fire at 5s.
+        await runtime.setCadenceInputs(CadenceInputs(visibility: .activeUI, powerSource: .battery, isLowPowerMode: false, thermalTier: .nominal))
+        await runtime.start()
+        try await clock.waitForSleepers(atLeast: 1)
+
+        clock.advance(by: .seconds(5))
+        for _ in 0..<20 { await Task.yield() }
+        let afterBaseInterval = await probe.measurementCount
+        XCTAssertEqual(afterBaseInterval, 1)
+
+        clock.advance(by: .seconds(5))
+        try await clock.waitForSleepers(atLeast: 1)
+        for _ in 0..<50 where await probe.measurementCount < 2 { await Task.yield() }
+        let afterScaledInterval = await probe.measurementCount
+        XCTAssertEqual(afterScaledInterval, 2)
+
+        await runtime.stop()
     }
 }
 

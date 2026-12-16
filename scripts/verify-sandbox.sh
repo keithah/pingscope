@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
+set -uo pipefail
 # verify-sandbox.sh - Validate App Store build compliance
 #
 # Usage: verify-sandbox.sh /path/to/PingScope.app [appstore]
 # Pass "appstore" to require the sandbox entitlement to be enabled; without it a
 # Developer ID (unsandboxed) build is also accepted.
+# (No `set -e`: checks accumulate into EXIT_CODE for full diagnostics;
+# PlistBuddy probes legitimately exit non-zero for missing keys.)
 
-APP_PATH="$1"
+APP_PATH="${1:-}"
 EXPECTED_FLAVOR="${2:-}"
 
 if [ -z "$APP_PATH" ]; then
@@ -87,6 +90,26 @@ if [ -f "$PRIVACY_MANIFEST" ]; then
         echo "✓ Reason Code CA92.1: PRESENT (app-only UserDefaults)"
     else
         echo "✗ Reason Code CA92.1: MISSING (ERROR - required for UserDefaults access)"
+        EXIT_CODE=1
+    fi
+
+    # 5b. Check SystemBootTime declaration (systemUptime required-reason API)
+    echo
+    echo "5b. Checking SystemBootTime API declaration..."
+    if grep -q "NSPrivacyAccessedAPICategorySystemBootTime" "$PRIVACY_MANIFEST" && grep -q "35F9.1" "$PRIVACY_MANIFEST"; then
+        echo "✓ SystemBootTime API: DECLARED (35F9.1)"
+    else
+        echo "✗ SystemBootTime API: NOT DECLARED (ERROR - systemUptime requires 35F9.1)"
+        EXIT_CODE=1
+    fi
+
+    # 5c. Check collected-data declarations
+    echo
+    echo "5c. Checking collected-data declarations..."
+    if grep -q "NSPrivacyCollectedDataTypePreciseLocation" "$PRIVACY_MANIFEST"; then
+        echo "✓ PreciseLocation collected data: DECLARED"
+    else
+        echo "✗ PreciseLocation collected data: NOT DECLARED (ERROR - location tagging stores coordinates)"
         EXIT_CODE=1
     fi
 else

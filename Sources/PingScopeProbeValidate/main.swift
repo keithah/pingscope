@@ -156,6 +156,9 @@ private final class ProbeValidationTCPAttempt: @unchecked Sendable {
     private let gate = ProbeValidationGate()
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Bool, Never>?
+    /// Result claimed before the continuation was installed (cancellation
+    /// landing first); resumed as soon as the continuation arrives.
+    private var pendingResult: Bool?
     private var timeoutTask: Task<Void, Never>?
 
     init(host: String, port: NWEndpoint.Port) {
@@ -167,7 +170,13 @@ private final class ProbeValidationTCPAttempt: @unchecked Sendable {
             await withCheckedContinuation { continuation in
                 lock.lock()
                 self.continuation = continuation
+                let pending = self.pendingResult
+                self.pendingResult = nil
                 lock.unlock()
+                if let pending {
+                    continuation.resume(returning: pending)
+                    return
+                }
 
                 connection.stateUpdateHandler = { [weak self] state in
                     switch state {
@@ -205,6 +214,9 @@ private final class ProbeValidationTCPAttempt: @unchecked Sendable {
         lock.lock()
         let continuation = continuation
         self.continuation = nil
+        if continuation == nil {
+            pendingResult = result
+        }
         let timeoutTask = timeoutTask
         self.timeoutTask = nil
         lock.unlock()

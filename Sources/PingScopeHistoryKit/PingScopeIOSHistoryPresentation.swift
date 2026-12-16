@@ -93,6 +93,9 @@ public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {
     public let samples: [PingResult]
     public let chartReduction: HistoryChartReduction
     public let isCollecting: Bool
+    /// The loader hit `range.queryLimit`: the window is truncated to the
+    /// newest samples and will never "finish collecting" the full range.
+    public let isTruncated: Bool
 
     public init(
         hostID: UUID,
@@ -101,7 +104,8 @@ public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {
         endingAt: Date,
         samples: [PingResult],
         chartReduction: HistoryChartReduction,
-        isCollecting: Bool
+        isCollecting: Bool,
+        isTruncated: Bool = false
     ) {
         self.hostID = hostID
         self.range = range
@@ -110,6 +114,7 @@ public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {
         self.samples = samples
         self.chartReduction = chartReduction
         self.isCollecting = isCollecting
+        self.isTruncated = isTruncated
     }
 }
 
@@ -145,11 +150,12 @@ public actor PingScopeIOSHistoryLoader {
         }
 
         let samples = stableChronologicalSamples(loadedSamples)
+        let isTruncated = !samples.isEmpty && loadedSamples.count >= range.queryLimit
         let isCollecting: Bool
         if samples.isEmpty {
             isCollecting = false
-        } else if loadedSamples.count >= range.queryLimit {
-            isCollecting = true
+        } else if isTruncated {
+            isCollecting = false
         } else {
             let nominalInterval = HistorySession.nominalInterval(samples: samples)
             let leadingGapTolerance = max(60, 3 * nominalInterval)
@@ -162,7 +168,8 @@ public actor PingScopeIOSHistoryLoader {
             endingAt: now,
             samples: samples,
             chartReduction: HistoryChartReduction(samples: samples),
-            isCollecting: isCollecting
+            isCollecting: isCollecting,
+            isTruncated: isTruncated
         )
     }
 }
@@ -393,12 +400,15 @@ public struct PingScopeIOSHistoryGraphPresentation: Equatable, Sendable {
 
     public init(reduction: HistoryChartReduction) {
         buckets = reduction.buckets.map(PingScopeIOSHistoryGraphBucket.init)
+        let gapThreshold = Self.gapThreshold(buckets: reduction.buckets)
         averageLineSegments = Self.segments(
-            reduction.buckets.map { bucket in
+            values: reduction.buckets.map { bucket in
                 bucket.average.map {
                     HistoryChartPoint(timestamp: bucket.timestamp, latencyMilliseconds: $0.latencyMilliseconds)
                 }
-            }
+            },
+            buckets: reduction.buckets,
+            gapThreshold: gapThreshold
         )
         extremaBand = reduction.buckets.compactMap { bucket in
             guard let minimum = bucket.minimum?.latencyMilliseconds,
@@ -410,7 +420,7 @@ public struct PingScopeIOSHistoryGraphPresentation: Equatable, Sendable {
             )
         }
         extremaBandSegments = Self.segments(
-            reduction.buckets.map { bucket in
+            values: reduction.buckets.map { bucket in
                 guard let minimum = bucket.minimum?.latencyMilliseconds,
                       let maximum = bucket.maximum?.latencyMilliseconds else { return nil }
                 return PingScopeIOSHistoryExtremaPoint(
@@ -418,7 +428,9 @@ public struct PingScopeIOSHistoryGraphPresentation: Equatable, Sendable {
                     minimumMilliseconds: minimum,
                     maximumMilliseconds: maximum
                 )
-            }
+            },
+            buckets: reduction.buckets,
+            gapThreshold: gapThreshold
         )
         failureMarkers = reduction.buckets.compactMap { bucket in
             guard bucket.failureCount > 0, let failure = bucket.failureRepresentative else { return nil }
@@ -428,16 +440,42 @@ public struct PingScopeIOSHistoryGraphPresentation: Equatable, Sendable {
         scale = LatencyGraphScale(maximumMilliseconds: maximum)
     }
 
-    private static func segments<Value>(_ values: [Value?]) -> [[Value]] {
+    /// Breaks lines at time gaps (pause-then-burst must not render as data
+    /// flowing through the pause) as well as at nil values. Threshold
+    /// mirrors sessionization: max(120s, 3× median bucket interval).
+    private static func gapThreshold(buckets: [HistoryChartBucket]) -> TimeInterval {
+        let stamps = buckets.map(\.timestamp)
+        guard stamps.count > 2 else { return 120 }
+        let intervals = zip(stamps, stamps.dropFirst())
+            .map { $1.timeIntervalSince($0) }
+            .filter { $0 > 0 }
+            .sorted()
+        guard !intervals.isEmpty else { return 120 }
+        return max(120, 3 * intervals[intervals.count / 2])
+    }
+
+    private static func segments<Value>(
+        values: [Value?],
+        buckets: [HistoryChartBucket],
+        gapThreshold: TimeInterval
+    ) -> [[Value]] {
         var result: [[Value]] = []
         var current: [Value] = []
-        for value in values {
+        var previousEndDate: Date?
+        for (value, bucket) in zip(values, buckets) {
+            if let previousEndDate,
+               bucket.startDate.timeIntervalSince(previousEndDate) > gapThreshold,
+               !current.isEmpty {
+                result.append(current)
+                current = []
+            }
             if let value {
                 current.append(value)
             } else if !current.isEmpty {
                 result.append(current)
                 current = []
             }
+            previousEndDate = bucket.endDate
         }
         if !current.isEmpty {
             result.append(current)
@@ -500,6 +538,11 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
     public let incidentLog: HistoryIncidentLog
     public let weeklyDigest: HistoryWeeklyDigest?
     public let collectingText: String?
+    public let isTruncated: Bool
+    /// Raw collecting flag from the load result, preserved across derived
+    /// presentations (network selection) so truncation is not conflated
+    /// with active collection.
+    public let isCollecting: Bool
     public let emptyState: PingScopeIOSHistoryEmptyState?
 
     public init(
@@ -520,6 +563,8 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
             self.incidentLog = HistoryIncidentLog(samples: [], endingAt: epoch)
             self.weeklyDigest = nil
             self.collectingText = nil
+            self.isTruncated = false
+            self.isCollecting = false
             self.emptyState = Self.monitoringFirstEmptyState
             return
         }
@@ -543,16 +588,16 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
             samples: loadResult.samples,
             endingAt: loadResult.endingAt
         )
-        self.weeklyDigest = weeklyDigest ?? host.flatMap {
-            HistoryWeeklyDigest.make(
-                hosts: [$0],
-                samplesByHost: [$0.id: loadResult.samples],
-                endingAt: loadResult.endingAt
-            )
-        }
-        self.collectingText = loadResult.isCollecting
-            ? "Collecting data for the full \(loadResult.range.rawValue) window"
-            : nil
+        // No fabricated weekly digest from ranged samples: a 1H selection
+        // presented as a 7-day digest would mislabel the window.
+        self.weeklyDigest = weeklyDigest
+        self.isTruncated = loadResult.isTruncated
+        self.isCollecting = loadResult.isCollecting
+        self.collectingText = loadResult.isTruncated
+            ? "Showing newest \(loadResult.samples.count) samples; earlier data in this window is not loaded"
+            : (loadResult.isCollecting
+                ? "Collecting data for the full \(loadResult.range.rawValue) window"
+                : nil)
         self.emptyState = loadResult.samples.isEmpty ? Self.monitoringFirstEmptyState : nil
     }
 
@@ -575,7 +620,8 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
                 endingAt: graphData.endDate,
                 samples: selectedSamples,
                 chartReduction: reduction,
-                isCollecting: collectingText != nil
+                isCollecting: isCollecting,
+                isTruncated: isTruncated
             ),
             host: nil,
             weeklyDigest: weeklyDigest,
@@ -649,9 +695,47 @@ private func stableChronologicalSamples(_ samples: [PingResult]) -> [PingResult]
 }
 
 private func boundedSamples(_ samples: [PingResult], limit: Int) -> [PingResult] {
-    guard limit > 0, samples.count > limit else { return limit > 0 ? samples : [] }
-    guard limit > 1 else { return [samples[0]] }
-    return (0..<limit).map { index in
-        samples[index * (samples.count - 1) / (limit - 1)]
+    minMaxBoundedSamples(samples, limit: limit)
+}
+
+/// Min/max-preserving downsample for sparklines: evenly-stride sampling can
+/// erase the single spike/failure that defined a session. Each bucket
+/// contributes its failure representative (if any) or its latency min+max,
+/// in timestamp order.
+func minMaxBoundedSamples(_ samples: [PingResult], limit: Int) -> [PingResult] {
+    guard limit > 0 else { return [] }
+    guard samples.count > limit else { return samples }
+    guard limit > 2 else {
+        return limit == 1 ? [samples[0]] : [samples[0], samples[samples.count - 1]]
     }
+    // Three picks per bucket (failure representative + latency min/max), so
+    // mixed success/failure buckets keep their successful latencies too.
+    let bucketCount = max(1, limit / 3)
+    var result: [PingResult] = []
+    result.reserveCapacity(limit)
+    for bucketIndex in 0..<bucketCount {
+        let lower = bucketIndex * samples.count / bucketCount
+        let upper = (bucketIndex + 1) * samples.count / bucketCount
+        guard lower < upper else { continue }
+        let slice = samples[lower..<upper]
+        var picks: [PingResult] = []
+        var pickedIDs = Set<UUID>()
+        func addPick(_ sample: PingResult) {
+            guard pickedIDs.insert(sample.id).inserted else { return }
+            picks.append(sample)
+        }
+        if let failure = slice.first(where: { !$0.isSuccess }) {
+            addPick(failure)
+        }
+        let successes = slice.filter { $0.isSuccess && $0.latency != nil }
+        if let minSample = successes.min(by: { ($0.latency?.milliseconds ?? .infinity) < ($1.latency?.milliseconds ?? .infinity) }) {
+            addPick(minSample)
+        }
+        if let maxSample = successes.max(by: { ($0.latency?.milliseconds ?? -.infinity) < ($1.latency?.milliseconds ?? -.infinity) }) {
+            addPick(maxSample)
+        }
+        picks.sort { $0.timestamp < $1.timestamp }
+        result.append(contentsOf: picks)
+    }
+    return result
 }

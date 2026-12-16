@@ -1923,6 +1923,35 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(sharedState, SharedHostStoreState(hosts: hosts, selectedHostID: hosts[1].id))
     }
 
+    func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
+        let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let hosts = [
+            HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1"),
+            HostConfig(id: UUID(), displayName: "Google", address: "8.8.8.8"),
+        ]
+        PingScopeIOSHostStore(defaults: legacyDefaults, defaultHosts: hosts)
+            .save(hosts: hosts, selectedHostID: hosts[1].id)
+
+        let store = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: [.defaultInternet],
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        let state = store.load()
+        XCTAssertEqual(state.hosts.map(\.id), hosts.map(\.id))
+        XCTAssertEqual(state.selectedHost.id, hosts[1].id)
+        // Read-only load sees the migrated hosts without seeding anything.
+        XCTAssertEqual(store.loadHostsReadOnly().map(\.id), hosts.map(\.id))
+    }
+
     func testIOSHostStorePersistsAllHostsIndependentlyFromConcreteSelection() {
         let suite = "PingScopeIOSHostScopeTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -3290,6 +3319,25 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(endedIDs, [LiveMonitorBackgroundTaskID(rawValue: 1)])
     }
 
+    func testBackgroundRuntimeEndDuringSuspendedBeginEndsOrphanedTask() async {
+        let client = SuspendedBeginBackgroundTaskClient()
+        let runtime = LiveMonitorBackgroundRuntime(client: client)
+
+        let beginTask = Task { await runtime.begin {} }
+        await client.waitForBeginStart()
+        // User stops the monitor while the OS has not yet returned a task ID.
+        await runtime.end()
+        await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9))
+        await beginTask.value
+
+        let endedIDs = await client.endedIDsSnapshot()
+        XCTAssertEqual(
+            endedIDs,
+            [LiveMonitorBackgroundTaskID(rawValue: 9)],
+            "a begin suspended across end() must end the orphaned OS task instead of leaking it"
+        )
+    }
+
     func testIOSAllHostsCoordinatorFansOutToEnabledHostsInSavedOrder() async {
         let enabledA = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
         let disabledB = HostConfig(id: UUID(), displayName: "Disabled", address: "8.8.8.8", isEnabled: false)
@@ -4370,6 +4418,38 @@ private actor RecordingBackgroundTaskClient: LiveMonitorBackgroundTaskClient {
 
     func startedNamesSnapshot() -> [String] {
         startedNames
+    }
+
+    func endedIDsSnapshot() -> [LiveMonitorBackgroundTaskID] {
+        endedIDs
+    }
+}
+
+private actor SuspendedBeginBackgroundTaskClient: LiveMonitorBackgroundTaskClient {
+    private var began = false
+    private var continuation: CheckedContinuation<LiveMonitorBackgroundTaskID?, Never>?
+    private var endedIDs: [LiveMonitorBackgroundTaskID] = []
+
+    func beginBackgroundTask(named name: String, expirationHandler: @escaping @Sendable () -> Void) async -> LiveMonitorBackgroundTaskID? {
+        began = true
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func endBackgroundTask(_ id: LiveMonitorBackgroundTaskID) async {
+        endedIDs.append(id)
+    }
+
+    func waitForBeginStart() async {
+        while !began {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    func resumeBegin(taskID: LiveMonitorBackgroundTaskID) {
+        continuation?.resume(returning: taskID)
+        continuation = nil
     }
 
     func endedIDsSnapshot() -> [LiveMonitorBackgroundTaskID] {

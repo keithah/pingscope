@@ -275,6 +275,18 @@ public struct AlertDecisionEngine: Sendable {
         }
     }
 
+    /// Clears cooldown, diagnosis-streak, and high-latency streak state
+    /// while preserving the configured rules. Used by an explicit runtime
+    /// reset so stale suppression cannot hide alerts for the fresh session.
+    public mutating func resetState() {
+        lastSentAt = [:]
+        lastDiagnosisSignature = nil
+        lastAlertedDiagnosisSignature = nil
+        diagnosisStreakSignature = nil
+        diagnosisStreakCount = 0
+        consecutiveHighLatencyCounts = [:]
+    }
+
     /// A per-host transition alert that passed every gate except delivery.
     /// Produced by ``transitionAlertCandidate(result:previousStatus:currentStatus:)``,
     /// which performs the streak bookkeeping without touching cooldown state;

@@ -170,7 +170,7 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
     public func save(_ desiredState: SharedHostStoreState) throws {
         try Self.atomicCoordinator.withLock {
             let latest = loadUnlocked()
-            let resolvedState = if let baseline = lastObservedState, let latestState = latest.state {
+            var resolvedState = if let baseline = lastObservedState, let latestState = latest.state {
                 SharedHostStoreReconciliation.mergingLocalChanges(
                     from: baseline,
                     desired: desiredState,
@@ -180,6 +180,17 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
                 // Without a prior observation there is no trustworthy intent
                 // delta to merge. Preserve save()'s whole-state semantics.
                 desiredState
+            }
+            // Sanitize in the store itself, so no caller (even one that
+            // never loaded first) can persist duplicate IDs, invalid hosts,
+            // or selections pointing at missing hosts.
+            resolvedState.hosts = HostConfig.sanitizedHosts(resolvedState.hosts)
+            let resolvedIDs = Set(resolvedState.hosts.map(\.id))
+            if let primaryHostID = resolvedState.primaryHostID, !resolvedIDs.contains(primaryHostID) {
+                resolvedState.primaryHostID = nil
+            }
+            if let selectedHostID = resolvedState.selectedHostID, !resolvedIDs.contains(selectedHostID) {
+                resolvedState.selectedHostID = nil
             }
             do {
                 try saveUnlocked(resolvedState)

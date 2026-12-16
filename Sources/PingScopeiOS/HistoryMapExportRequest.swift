@@ -94,11 +94,6 @@ public struct HistoryMapFileLifecycle {
     }
 
     private func slug(_ value: String) -> String {
-        let slug = value.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }
-            .reduce(into: "") { result, character in
-                if character != "-" || result.last != "-" { result.append(character) }
-            }
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return slug.isEmpty ? "history" : slug
+        HistoryExportSlug.slug(value)
     }
 }

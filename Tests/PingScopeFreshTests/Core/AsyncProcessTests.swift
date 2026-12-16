@@ -247,7 +247,7 @@ final class AsyncProcessTests: XCTestCase {
                 try await resources.withRunPermit {
                     state.begin()
                     entered.signal()
-                    await release.value()
+                    _ = try? await release.value()
                     state.end()
                 }
             }
@@ -501,7 +501,7 @@ final class AsyncProcessTests: XCTestCase {
             .appendingPathComponent("pingscope-already-cancelled-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: launchMarkerURL) }
         let task = Task {
-            await gate.value()
+            _ = try? await gate.value()
             return try? await AsyncProcess.run(
                 executablePath: "/usr/bin/touch",
                 arguments: [launchMarkerURL.path]
@@ -560,6 +560,7 @@ final class AsyncProcessTests: XCTestCase {
         )
 
         XCTAssertEqual(result.standardOutput.count, 16)
+        XCTAssertTrue(result.outputWasTruncated)
     }
 }
 

@@ -24,6 +24,9 @@ struct MacHistorySurfacePresentation: Equatable, Sendable {
     let incidentLog: HistoryIncidentLog
     let weeklyDigest: HistoryWeeklyDigest?
     let isCollecting: Bool
+    /// The loader hit the range's query limit: the window shows only the
+    /// newest samples and must be labelled distinctly from "collecting".
+    let isTruncated: Bool
 
     nonisolated init(
         loadResult: PingScopeIOSHistoryLoadResult,
@@ -41,14 +44,13 @@ struct MacHistorySurfacePresentation: Equatable, Sendable {
         mapPresentation = HistoryMapPresentation(samples: loadResult.samples)
         networkTable = MacHistoryNetworkTablePresentation(samples: loadResult.samples)
         incidentLog = HistoryIncidentLog(samples: loadResult.samples, endingAt: loadResult.endingAt)
-        self.weeklyDigest = weeklyDigest ?? host.flatMap {
-            HistoryWeeklyDigest.make(
-                hosts: [$0],
-                samplesByHost: [$0.id: loadResult.samples],
-                endingAt: loadResult.endingAt
-            )
-        }
+        // No fabricated weekly digest from ranged samples (mirrors the iOS
+        // rule): the loader supplies a real 7-day digest or nil; computing
+        // one from the selected range would label 1H/4H/24H metrics as a
+        // 7-day window.
+        self.weeklyDigest = weeklyDigest
         isCollecting = loadResult.isCollecting
+        isTruncated = loadResult.isTruncated
     }
 }
 
@@ -124,16 +126,6 @@ actor MacHistorySurfaceLoader: MacHistorySurfaceLoading {
             endingAt: now
         )
         return MacHistorySurfacePresentation(loadResult: result, host: host, weeklyDigest: digest)
-    }
-}
-
-struct MacHistoryWindowLoadLifecycle {
-    private var hasAppeared = false
-
-    mutating func consumeFirstAppearance() -> Bool {
-        guard !hasAppeared else { return false }
-        hasAppeared = true
-        return true
     }
 }
 

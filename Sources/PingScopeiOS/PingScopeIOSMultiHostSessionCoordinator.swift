@@ -329,6 +329,12 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         let startedAt = now()
         aggregateSession = PingScopeIOSMultiHostSessionState(duration: duration, startedAt: startedAt)
         let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
+        guard !orderedEntries.isEmpty else {
+            // Zero enabled hosts: don't publish a phantom active session
+            // (which also keeps the refresh loop waking forever).
+            aggregateSession = aggregateSession?.ending(at: startedAt, reason: .completed)
+            return
+        }
         await withTaskGroup(of: Void.self) { group in
             for entry in orderedEntries {
                 group.addTask {
@@ -447,7 +453,10 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     public func nextProbeDeadline() async -> Date {
         let orderedEntries = visibleEntries
         guard !orderedEntries.isEmpty else {
-            return Date().addingTimeInterval(MonitorSessionPolicy().probeInterval.seconds)
+            // No hosts to probe: bounded deadline (not distantFuture) so
+            // the refresh loop still wakes periodically and notices when
+            // hosts return via reconcile.
+            return Date().addingTimeInterval(30)
         }
         return await withTaskGroup(of: Date.self, returning: Date.self) { group in
             for entry in orderedEntries {
@@ -509,10 +518,24 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
             return await conditional.isCurrent()
         }
 
-        for hostID in orderedHostIDs where !desiredHostIDs.contains(hostID) {
+        let removalIDs = orderedHostIDs.filter { !desiredHostIDs.contains($0) }
+        if !removalIDs.isEmpty {
             guard await isStillCurrent() else { return await rollbackIfNeeded() }
-            await stopAndRemoveController(hostID: hostID, at: reconciledAt)
-            stoppedPreviousHostIDs.insert(hostID)
+            // Parallel stops (like stopControllers): sequential stops each
+            // await a history flush, wedging the lifecycle lane for minutes
+            // on a sick store with many removals.
+            let removalEntries = removalIDs.compactMap { controllers[$0] }
+            await withTaskGroup(of: Void.self) { group in
+                for entry in removalEntries {
+                    group.addTask {
+                        await entry.controller.stop(reason: .userStopped, at: reconciledAt)
+                    }
+                }
+            }
+            for hostID in removalIDs {
+                forgetController(hostID: hostID)
+                stoppedPreviousHostIDs.insert(hostID)
+            }
             guard await isStillCurrent() else { return await rollbackIfNeeded() }
         }
 
@@ -581,11 +604,17 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         }
     }
 
+    /// Removal bookkeeping shared by the sequential and parallel removal
+    /// paths so the two cannot drift apart.
+    private func forgetController(hostID: UUID) {
+        controllers.removeValue(forKey: hostID)
+        seriesPreservedForScopeRoundTrip.removeValue(forKey: hostID)
+    }
+
     private func stopAndRemoveController(hostID: UUID, at date: Date) async {
         guard let entry = controllers[hostID] else { return }
         await entry.controller.stop(reason: .userStopped, at: date)
-        controllers.removeValue(forKey: hostID)
-        seriesPreservedForScopeRoundTrip.removeValue(forKey: hostID)
+        forgetController(hostID: hostID)
     }
 
     private func mergePreservedSeries(_ preserved: SampleSeries, with current: SampleSeries) -> SampleSeries {

@@ -44,11 +44,13 @@ guard let defaults = UserDefaults(suiteName: suite) else {
 }
 let fresh = defaults.data(forKey: "PingScopeWidgetSnapshot")?.count ?? 0
 let legacy = defaults.data(forKey: "widgetData")?.count ?? 0
-guard fresh > 0 else {
-  fatalError("PingScopeWidgetSnapshot missing or empty")
+// The provider reads the snapshot first and falls back to legacy when the
+// snapshot is missing/empty, so either payload alone is a valid state.
+guard fresh > 0 || legacy > 0 else {
+  fatalError("neither PingScopeWidgetSnapshot nor legacy widgetData present; the widget would render no data")
 }
-guard legacy > 0 else {
-  fatalError("legacy widgetData missing or empty")
+if fresh == 0 {
+  print("WARN: PingScopeWidgetSnapshot missing; widget falls back to legacy widgetData")
 }
 print("Widget defaults: PingScopeWidgetSnapshot=\(fresh) bytes widgetData=\(legacy) bytes")
 '

@@ -346,6 +346,91 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testFailedScheduleDoesNotBurnCooldownAndLaterSuccessCommits() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
+            hosts: [host]
+        )
+        let start = Date(timeIntervalSince1970: 4_000)
+
+        await engine.ingest(
+            failure(host: host, at: start),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let afterFailure = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterFailure, 1)
+        let requestsAfterFailure = await center.recordedRequests()
+        XCTAssertTrue(requestsAfterFailure.isEmpty)
+
+        // A later success inside the cooldown window must still schedule
+        // because the failed attempt did not commit a cooldown.
+        await center.setFailSchedules(false)
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(30)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let afterSuccess = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterSuccess, 2)
+        let recorded = await center.recordedRequests()
+        XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+
+        // The success committed the cooldown: a third attempt is suppressed.
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(60)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let afterCooldown = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterCooldown, 2)
+        let authorizationCalls = await center.authorizationStatusCallCount()
+        XCTAssertEqual(
+            authorizationCalls,
+            2,
+            "a failed schedule clears the cached authorization; the next ingest re-reads it once"
+        )
+    }
+
+    func testOverlappingDuplicateScheduleOnlySchedulesOnce() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
+            hosts: [host]
+        )
+        await engine.refreshAuthorization()
+        let start = Date(timeIntervalSince1970: 4_100)
+        let firstResult = failure(host: host, at: start)
+        let engineForTask = engine
+
+        let first = Task {
+            await engineForTask.ingest(
+                firstResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        await center.waitForScheduleStart()
+        // A duplicate transition arrives while the first schedule is in flight.
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(1)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1, "the in-flight key must dedupe overlapping schedules")
+        let recorded = await center.recordedRequests()
+        XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+    }
+
     private func makeHost(id: UUID = UUID(), name: String = "Test Host") -> HostConfig {
         HostConfig(id: id, displayName: name, address: "1.1.1.1")
     }
@@ -406,5 +491,79 @@ private actor RecordingIOSNotificationCenter: PingScopeIOSNotificationScheduling
 
     func setAuthorization(_ authorization: PingScopeIOSNotificationAuthorization) {
         self.authorization = authorization
+    }
+}
+
+private enum ControlledNotificationError: Error {
+    case scheduleFailed
+}
+
+private actor ControlledIOSNotificationCenter: PingScopeIOSNotificationScheduling {
+    private var authorization: PingScopeIOSNotificationAuthorization
+    private var authorizationStatusCount = 0
+    private var scheduleAttempts = 0
+    private var requests: [PingScopeIOSNotificationRequest] = []
+    private var failSchedules: Bool
+    private var blockNextSchedule: Bool
+    private var scheduleGate: CheckedContinuation<Void, Never>?
+
+    init(
+        authorization: PingScopeIOSNotificationAuthorization,
+        failSchedules: Bool = false,
+        blockNextSchedule: Bool = false
+    ) {
+        self.authorization = authorization
+        self.failSchedules = failSchedules
+        self.blockNextSchedule = blockNextSchedule
+    }
+
+    func authorizationStatus() async -> PingScopeIOSNotificationAuthorization {
+        authorizationStatusCount += 1
+        return authorization
+    }
+
+    func requestAuthorization() async -> Bool {
+        true
+    }
+
+    func schedule(_ request: PingScopeIOSNotificationRequest) async throws {
+        scheduleAttempts += 1
+        if blockNextSchedule {
+            blockNextSchedule = false
+            await withCheckedContinuation { continuation in
+                scheduleGate = continuation
+            }
+        }
+        if failSchedules {
+            throw ControlledNotificationError.scheduleFailed
+        }
+        requests.append(request)
+    }
+
+    func scheduleAttemptCount() -> Int {
+        scheduleAttempts
+    }
+
+    func authorizationStatusCallCount() -> Int {
+        authorizationStatusCount
+    }
+
+    func recordedRequests() -> [PingScopeIOSNotificationRequest] {
+        requests
+    }
+
+    func setFailSchedules(_ value: Bool) {
+        failSchedules = value
+    }
+
+    func waitForScheduleStart() async {
+        while scheduleAttempts == 0 {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    func releaseSchedule() {
+        scheduleGate?.resume()
+        scheduleGate = nil
     }
 }

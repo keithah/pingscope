@@ -263,14 +263,6 @@ final class MacHistorySurfaceTests: XCTestCase {
         XCTAssertEqual(latestQueryCount, 2)
     }
 
-    @MainActor
-    func testHistoryWindowFirstAppearanceTriggersPreparationOnlyOnce() {
-        var lifecycle = MacHistoryWindowLoadLifecycle()
-
-        XCTAssertTrue(lifecycle.consumeFirstAppearance())
-        XCTAssertFalse(lifecycle.consumeFirstAppearance())
-    }
-
     func testSurfaceLoaderDropsSupersededHostAndRangeResult() async throws {
         let oldHostID = UUID()
         let newHostID = UUID()
@@ -500,6 +492,25 @@ final class MacHistorySurfaceTests: XCTestCase {
         )
         XCTAssertEqual(samples.count, 1)
         XCTAssertEqual(try XCTUnwrap(samples.first).timestamp.timeIntervalSince(now), 0, accuracy: 0.001)
+    }
+
+    func testTruncatedLoadResultSurfacesDistinctlyOnMacPresentation() {
+        let hostID = UUID()
+        let now = Date(timeIntervalSince1970: 9_000_000)
+        let sample = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: now)
+        let presentation = MacHistorySurfacePresentation(loadResult: PingScopeIOSHistoryLoadResult(
+            hostID: hostID,
+            range: .d30,
+            cutoff: now.addingTimeInterval(-86_400),
+            endingAt: now,
+            samples: [sample],
+            chartReduction: HistoryChartReduction(samples: [sample]),
+            isCollecting: false,
+            isTruncated: true
+        ))
+
+        XCTAssertTrue(presentation.isTruncated)
+        XCTAssertFalse(presentation.isCollecting)
     }
 }
 

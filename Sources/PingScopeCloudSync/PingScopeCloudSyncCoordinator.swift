@@ -118,6 +118,7 @@ public actor PingScopeCloudSyncCoordinator {
     private struct BoundaryStop {
         let id: UInt
         let task: Task<Void, Never>
+        let clearsAccountChangeHandler: Bool
     }
 
     private struct LifecycleWork {
@@ -233,6 +234,9 @@ public actor PingScopeCloudSyncCoordinator {
     ) -> LifecycleWork {
         nextLifecycleWorkID &+= 1
         let id = nextLifecycleWorkID
+        // Supersede any in-flight lifecycle work instead of letting two
+        // enable/recovery operations interleave at actor reentrancy points.
+        activeLifecycleWork?.task.cancel()
         let work = LifecycleWork(
             id: id,
             task: Task { await operation(id) }
@@ -255,7 +259,7 @@ public actor PingScopeCloudSyncCoordinator {
         } catch {
             guard transition == lifecycleGeneration else { return false }
             hasStarted = false
-            status = .failed(String(describing: error))
+            status = .failed(cloudSyncErrorSummary(error))
             return false
         }
         guard availability == .privateAccount else {
@@ -281,13 +285,32 @@ public actor PingScopeCloudSyncCoordinator {
         } catch {
             guard transition == lifecycleGeneration else { return false }
             hasStarted = false
-            status = .failed(String(describing: error))
+            status = .failed(cloudSyncErrorSummary(error))
             return false
         }
     }
 
     private func beginBoundaryStop(clearingAccountChangeHandler: Bool = false) -> BoundaryStop {
-        if let activeBoundaryStop { return activeBoundaryStop }
+        if let inFlight = activeBoundaryStop {
+            guard clearingAccountChangeHandler, !inFlight.clearsAccountChangeHandler else {
+                return inFlight
+            }
+            // The in-flight stop does not clear the account-change handler,
+            // but this caller (disable/retirement) needs it cleared. Chain a
+            // stop that waits for the in-flight one and then clears, so
+            // ownership stays single and ordering stays deterministic.
+            nextBoundaryStopID &+= 1
+            let stop = BoundaryStop(
+                id: nextBoundaryStopID,
+                task: Task { [boundary] in
+                    await inFlight.task.value
+                    await boundary.setAccountChangeHandler(nil)
+                },
+                clearsAccountChangeHandler: true
+            )
+            activeBoundaryStop = stop
+            return stop
+        }
         nextBoundaryStopID &+= 1
         let stop = BoundaryStop(
             id: nextBoundaryStopID,
@@ -296,7 +319,8 @@ public actor PingScopeCloudSyncCoordinator {
                     await boundary.setAccountChangeHandler(nil)
                 }
                 await boundary.stop()
-            }
+            },
+            clearsAccountChangeHandler: clearingAccountChangeHandler
         )
         activeBoundaryStop = stop
         return stop

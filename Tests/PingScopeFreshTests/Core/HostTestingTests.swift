@@ -42,17 +42,21 @@ final class HostTestingTests: XCTestCase {
         XCTAssertTrue(host.requiresLocalNetworkPermission)
     }
 
-    func testGatewayEndpointResolverFallsBackToUDPWhenTCPAndHTTPSDoNotRespond() async {
+    func testGatewayEndpointResolverFallsBackToUDPWhenTCPAndHTTPSDoNotRespond() async throws {
         let factory = CandidateProbeFactory(successfulCandidate: .init(method: .udp, port: 53))
         let resolver = DefaultGatewayEndpointResolver(probeFactory: factory)
 
-        let host = await resolver.resolve(address: "192.168.1.1")
+        let resolved = await resolver.resolve(address: "192.168.1.1")
+        let host = try XCTUnwrap(resolved)
 
         XCTAssertEqual(host.displayName, "Default Gateway")
         XCTAssertEqual(host.address, "192.168.1.1")
         XCTAssertEqual(host.tier, .localGateway)
         XCTAssertEqual(host.method, .udp)
         XCTAssertEqual(host.port, 53)
+        // The factory holds the UDP win until every candidate has recorded,
+        // so the losers cannot be cancelled out of their measurement and
+        // this full-set assertion is deterministic.
         let measuredCandidates = await factory.measuredCandidates
         XCTAssertEqual(Set(measuredCandidates), [
             .init(method: .tcp, port: 80),
@@ -63,11 +67,12 @@ final class HostTestingTests: XCTestCase {
         XCTAssertEqual(measuredCandidates.count, 4)
     }
 
-    func testGatewayEndpointResolverUsesFirstResponsiveCandidate() async {
+    func testGatewayEndpointResolverUsesFirstResponsiveCandidate() async throws {
         let factory = CandidateProbeFactory(successfulCandidate: .init(method: .tcp, port: 443))
         let resolver = DefaultGatewayEndpointResolver(probeFactory: factory)
 
-        let host = await resolver.resolve(address: "192.168.1.1")
+        let resolved = await resolver.resolve(address: "192.168.1.1")
+        let host = try XCTUnwrap(resolved)
 
         XCTAssertEqual(host.method, .tcp)
         XCTAssertEqual(host.port, 443)
@@ -75,11 +80,12 @@ final class HostTestingTests: XCTestCase {
         XCTAssertTrue(measuredCandidates.contains(.init(method: .tcp, port: 443)))
     }
 
-    func testGatewayEndpointResolverFallsBackToTCP80WhenNothingResponds() async {
+    func testGatewayEndpointResolverFallsBackToTCP80WhenNothingResponds() async throws {
         let factory = CandidateProbeFactory(successfulCandidate: nil)
         let resolver = DefaultGatewayEndpointResolver(probeFactory: factory)
 
-        let host = await resolver.resolve(address: "192.168.1.1")
+        let resolved = await resolver.resolve(address: "192.168.1.1")
+        let host = try XCTUnwrap(resolved)
 
         XCTAssertEqual(host.method, .tcp)
         XCTAssertEqual(host.port, 80)
@@ -147,7 +153,46 @@ final class HostTestingTests: XCTestCase {
 
         let outcome = await detector.detectionOutcome(timeout: .milliseconds(10))
 
-        XCTAssertEqual(outcome, .notFound)
+        XCTAssertEqual(outcome, .timedOut)
+    }
+
+    func testStarlinkDishDetectorTreatsCandidateTimeoutAsInconclusiveNotMissing() async {
+        // Each candidate hits ITS OWN deadline long before the outer one, so
+        // the outer race never fires. Reporting .notFound here would let the
+        // app delete a configured dish merely because the network was slow.
+        let detector = StarlinkDishDetector(statusClient: TimedOutStarlinkStatusClient())
+
+        let outcome = await detector.detectionOutcome(timeout: .seconds(5))
+
+        XCTAssertEqual(outcome, .timedOut)
+    }
+
+    func testStarlinkDishDetectorPrefersTimeoutOverMissWhenCandidatesDisagree() async {
+        // One candidate confirmed absent, another inconclusive: the result
+        // must stay inconclusive, because "confirmed miss" is what removes
+        // the configured host.
+        let quiet = HostConfig(
+            displayName: "Dish A",
+            address: "192.168.1.10",
+            tier: .ispEdge,
+            method: .starlink,
+            port: 9000
+        )
+        let slow = HostConfig(
+            displayName: "Dish B",
+            address: "192.168.1.11",
+            tier: .ispEdge,
+            method: .starlink,
+            port: 9000
+        )
+        let detector = StarlinkDishDetector(
+            statusClient: MixedStarlinkStatusClient(timingOutAddress: slow.address),
+            hosts: [quiet, slow]
+        )
+
+        let outcome = await detector.detectionOutcome(timeout: .seconds(5))
+
+        XCTAssertEqual(outcome, .timedOut)
     }
 
     func testStarlinkDishDetectorReportsCancellationSeparatelyFromMiss() async {
@@ -195,10 +240,20 @@ private actor CandidateProbeFactory: ProbeFactory {
         CandidateProbe(factory: self)
     }
 
-    func record(_ host: HostConfig) -> Bool {
+    func record(_ host: HostConfig) async -> Bool {
         let candidate = DefaultGatewayEndpointResolver.Candidate(method: host.method, port: host.port)
         measuredCandidates.append(candidate)
-        return candidate == successfulCandidate
+        guard candidate == successfulCandidate else { return false }
+        // Hold the win until every candidate has recorded: the resolver
+        // cancels the losers the moment one succeeds, and a loser whose
+        // task had not started yet would then skip its measurement
+        // entirely, making the full-set assertion flaky under load.
+        let expected = DefaultGatewayEndpointResolver.defaultCandidates.count
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while measuredCandidates.count < expected, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
     }
 }
 
@@ -241,5 +296,22 @@ private struct SlowStarlinkStatusClient: StarlinkStatusFetching {
     func fetchStatus(host: HostConfig) async throws -> StarlinkStatus {
         try await Task.sleep(for: .seconds(60))
         return StarlinkStatus(popPingLatencyMilliseconds: 42, telemetry: StarlinkTelemetry(state: "CONNECTED"))
+    }
+}
+
+private struct TimedOutStarlinkStatusClient: StarlinkStatusFetching {
+    func fetchStatus(host: HostConfig) async throws -> StarlinkStatus {
+        throw StarlinkStatusFetchError.timedOut
+    }
+}
+
+private struct MixedStarlinkStatusClient: StarlinkStatusFetching {
+    let timingOutAddress: String
+
+    func fetchStatus(host: HostConfig) async throws -> StarlinkStatus {
+        if host.address == timingOutAddress {
+            throw StarlinkStatusFetchError.timedOut
+        }
+        throw StarlinkStatusFetchError.unavailable
     }
 }

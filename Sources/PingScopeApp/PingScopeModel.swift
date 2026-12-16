@@ -216,6 +216,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             configureStartAtLogin(startsAtLogin)
         }
     }
+    @Published private(set) var startAtLoginErrorText: String?
     @Published var widgetsEnabled: Bool {
         didSet {
             UITestingEnvironment.defaults.widgetSharingOptedIn = widgetsEnabled
@@ -230,7 +231,14 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 widgetSnapshotStore = nil
                 lastPublishedWidgetSnapshot = nil
                 lastWidgetTimelineReloadAt = nil
-                Task {
+                // Chain after any in-flight publish: an unstructured delete
+                // racing the publish chain could be overwritten by a save
+                // enqueued after it, resurrecting the opted-out snapshot.
+                let publishTask = widgetSnapshotPublishTask
+                Task { [weak self] in
+                    await publishTask?.value
+                    // Re-enabled in the meantime: don't delete the new snapshot.
+                    guard await MainActor.run(body: { self?.widgetsEnabled != true }) else { return }
                     await store.delete()
                     WidgetCenter.shared.reloadAllTimelines()
                 }
@@ -284,6 +292,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     var historySurfaceLoadToken: UInt64 = 0
     private var overlayFramePersistTask: Task<Void, Never>?
     var widgetSnapshotPublishTask: Task<Void, Never>?
+    private var cloudHostUploadTask: Task<Void, Never>?
     var notificationRulesTask: Task<Void, Never>?
     var localNetworkProbeTask: Task<Void, Never>?
     private var draftTestTask: Task<Void, Never>?
@@ -421,13 +430,17 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         self.allowsLocalNetworkProbes = allowsLocalNetworkProbes
         self.startsAtLogin = UITestingEnvironment.defaults.startsAtLogin ?? (SMAppService.mainApp.status == .enabled)
         let widgetsEnabled = UITestingEnvironment.defaults.widgetSharingOptedIn == true && UITestingEnvironment.defaults.widgetsEnabled
-        if !widgetsEnabled, UITestingEnvironment.defaults.widgetsEnabled {
+        let needsWidgetStorePurge = !widgetsEnabled && UITestingEnvironment.defaults.widgetsEnabled
+        if needsWidgetStorePurge {
             UITestingEnvironment.defaults.widgetsEnabled = false
         }
         self.widgetsEnabled = widgetsEnabled
         self.isCloudSyncEnabled = PingScopeCloudSyncPreference.isEnabled(in: cloudSyncDefaults)
         self.lastCloudSyncHostIDs = Set(loadedHosts.hosts.map(\.id))
-        self.lastCloudSyncHostsByID = Dictionary(uniqueKeysWithValues: loadedHosts.hosts.map { ($0.id, $0) })
+        // Intentionally NOT seeded from loaded hosts: seeding marks the
+        // launch upload as already done and can suppress a needed first
+        // upload. The service registry dedupes unchanged hosts itself.
+        self.lastCloudSyncHostsByID = [:]
         self.overlayFrame = UITestingEnvironment.defaults.overlayFrame ?? NSRect(x: 80, y: 620, width: 240, height: 96)
         // The property defaults are factory hosts; the loaded configuration
         // must be installed before anything reads configuredHosts (Settings
@@ -437,6 +450,14 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         self.configuredPrimaryHostID = loadedHosts.primaryHostID
             ?? HostConfig.preferredPrimary(in: loadedHosts.hosts)?.id
         super.init()
+        if needsWidgetStorePurge, !UITestingEnvironment.isActive {
+            // Pre-opt-in installs may already have a snapshot in the shared
+            // container; the migration must remove it, not just flip the flag.
+            Task {
+                await WidgetSnapshotStore().delete()
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+        }
         configureCloudSync(isAutomaticLaunch: true)
     }
 
@@ -503,11 +524,15 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private var visibleSampleStatusLabel: String? {
-        guard !hasCurrentLiveRangeResult,
-              let latest = displayPresentation.visibleSamples.last else {
-            return nil
+        // Derive from the same state that drives the badge colour, so a
+        // successful-but-slow sample can't read "Healthy" in degraded yellow.
+        guard let state = visibleSampleState else { return nil }
+        switch state.color {
+        case .green: return "Healthy"
+        case .yellow: return "Degraded"
+        case .red: return "Failed"
+        case .gray: return "No Data"
         }
-        return latest.isSuccess ? "Healthy" : "Failed"
     }
 
     private var hasCurrentLiveRangeResult: Bool {
@@ -655,6 +680,11 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     /// write-buffer flush) instead of firing it into a task the process exit
     /// would abandon, so buffered samples reach SQLite before quit.
     func stopAndFlush() async {
+        // Flush a pending debounced overlay frame before cancelling tasks,
+        // so quitting within 250ms of a drag does not lose the final position.
+        overlayFramePersistTask?.cancel()
+        overlayFramePersistTask = nil
+        UITestingEnvironment.defaults.overlayFrame = overlayFrame
         cancelModelTasks()
         await runtime.stop()
     }
@@ -750,21 +780,31 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         draftIsEnabled = true
         draftNotificationPolicy = .inherit
         draftDisplayColor = nil
+        invalidateDraftTest()
+    }
+
+    /// Cancels any in-flight draft test and bumps its generation so a late
+    /// result cannot publish into a different draft (or clear the testing
+    /// flag of a test the user never started for the current draft).
+    func invalidateDraftTest() {
+        draftTestTask?.cancel()
+        draftTestGeneration += 1
+        isTestingDraftHost = false
         draftTestResultText = nil
     }
 
     func applyDraftMethod(_ method: PingMethod) {
+        invalidateDraftTest()
         draftMethod = method
         draftPort = Int(method.defaultPort ?? 0)
-        draftTestResultText = nil
     }
 
     func useStarlinkDishPreset() {
+        invalidateDraftTest()
         loadDraft(from: .defaultStarlinkDish)
         draftHostID = UUID()
         editingHostID = nil
         isCreatingHost = true
-        draftTestResultText = nil
     }
 
     func testDraftHost() {
@@ -774,11 +814,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
 
-        draftTestTask?.cancel()
-        draftTestGeneration += 1
+        invalidateDraftTest()
         let generation = draftTestGeneration
         isTestingDraftHost = true
-        draftTestResultText = nil
         draftTestTask = Task { [hostTester] in
             let result = await hostTester.test(host)
             await MainActor.run {
@@ -787,13 +825,31 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 if let latency = result.latency {
                     self.draftTestResultText = "\(Int(latency.milliseconds.rounded()))ms"
                 } else {
-                    self.draftTestResultText = "Failed: \(result.failureReason?.userMessage ?? "No response")"
+                    // `.unknown` covers failures whose detail lives in the
+                    // probe note (e.g. "HTTP 500 response"); without it Test
+                    // Host showed a bare "Failed: No response" even though the
+                    // server answered. Transport failures keep their mapping.
+                    let detail: String
+                    if result.failureReason == .unknown,
+                       let note = result.metadata.note,
+                       !note.isEmpty {
+                        detail = note
+                    } else {
+                        detail = result.failureReason?.userMessage ?? "No response"
+                    }
+                    self.draftTestResultText = "Failed: \(detail)"
                 }
             }
         }
     }
 
     func deleteHost(_ id: UUID) {
+        // If the deleted host is open in the editor, close the editor and
+        // reset the draft: otherwise Save would upsert the draft and
+        // silently recreate the host that was just deleted.
+        if editingHostID == id {
+            clearDraftHost()
+        }
         performUserHostMutation { runtime in
             await runtime.deleteHost(id)
         }
@@ -829,10 +885,22 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         Task { @MainActor [weak self, notificationDispatcher] in
             let state = await notificationDispatcher.permissionState()
             self?.notificationPermissionState = state
+            // One prompt at launch when alerts are enabled but permission was
+            // never determined — delivery itself is check-only, so without
+            // this fresh installs would silently never notify.
+            if state == .notDetermined, self?.notificationRules.isEnabled == true {
+                self?.requestNotificationPermission()
+            }
         }
     }
 
     func requestNotificationPermission() {
+        // .unknown (a future/unmapped authorization status) still benefits
+        // from a request: requestAuthorization returns the current grant and
+        // refreshes the state. .denied is excluded — it needs System
+        // Settings, which the settings button opens.
+        guard notificationPermissionState == .notDetermined
+            || notificationPermissionState == .unknown else { return }
         notificationPermissionState = .requesting
         notificationRequestMessage = nil
         Task { @MainActor [weak self, notificationDispatcher] in
@@ -959,12 +1027,23 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 }) {
                     gatewayHost.id = existingHost.id
                 }
-                self.allowsLocalNetworkProbes = true
-                self.gatewayDetectionText = "\(gatewayHost.address) monitoring enabled"
-                self.loadDraft(from: gatewayHost)
-                let savedGatewayHost = gatewayHost
-                self.performUserHostMutation { runtime in
-                    await runtime.upsertHost(savedGatewayHost)
+                // Draft-only: the editor's Save adds the host, Cancel truly
+                // cancels (previously the host was upserted immediately and
+                // Cancel could not undo it). Don't clobber an unrelated
+                // in-progress edit — or a new-host draft in progress
+                // (isCreatingHost with no editingHostID) — with the detected
+                // draft, and don't enable local-network probing unless the
+                // draft is actually shown. In the blocked case the detected
+                // draft is discarded, so the status text must say why no
+                // editor opened — "<address> detected" alone reads like the
+                // action succeeded.
+                if (self.editingHostID == nil && !self.isCreatingHost)
+                    || self.editingHostID == gatewayHost.id {
+                    self.allowsLocalNetworkProbes = true
+                    self.loadDraft(from: gatewayHost)
+                    self.gatewayDetectionText = "\(gatewayHost.address) detected — review and tap Save Host"
+                } else {
+                    self.gatewayDetectionText = "\(gatewayHost.address) detected — save or cancel the open editor first"
                 }
             }
         }
@@ -979,8 +1058,19 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func resetOverlayFrame() {
+        // Cancel any pending debounced persist so a drag just before Reset
+        // cannot write the pre-reset frame back over it.
+        cancelPendingOverlayFramePersist()
         overlayFrame = NSRect(x: 80, y: 620, width: 240, height: 96)
         UITestingEnvironment.defaults.overlayFrame = overlayFrame
+    }
+
+    /// Cancels a pending debounced overlay-frame persist. Callers that write
+    /// the frame directly (clamp, reset) must call this first so a stale
+    /// delayed write cannot overwrite their frame.
+    func cancelPendingOverlayFramePersist() {
+        overlayFramePersistTask?.cancel()
+        overlayFramePersistTask = nil
     }
 
     func openOverlayDetails() {
@@ -1138,11 +1228,30 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         guard hostsByID != lastCloudSyncHostsByID else { return }
         let currentIDs = Set(persistedHosts.map(\.id))
         let deletedIDs = lastCloudSyncHostIDs.subtracting(currentIDs)
+        cloudHostUploadObserver(persistedHosts)
+        // Advance caches synchronously at queue time (the dedupe guard must
+        // compare against the latest QUEUED state, or a revert-to-original
+        // edit landing while an upload is pending would be swallowed).
+        // A lost upload is recovered on next launch: the caches are not
+        // seeded from loaded hosts, and the service registry dedupes
+        // against its own persisted versions.
         lastCloudSyncHostIDs = currentIDs
         lastCloudSyncHostsByID = hostsByID
-        cloudHostUploadObserver(persistedHosts)
-        Task {
-            await cloudSyncService.uploadHosts(persistedHosts)
+        // Chained serially: concurrent persist tasks completing out of
+        // order could otherwise upload stale snapshots last.
+        let previousUploadTask = cloudHostUploadTask
+        // Capture the edit time at queue time, not resume time: a queued
+        // upload must not mint a fresh timestamp that beats a remote edit
+        // accepted while it waited (the registry also guards on this).
+        let uploadModifiedAt = Date()
+        cloudHostUploadTask = Task { @MainActor in
+            // Record tombstones BEFORE waiting on the upload queue: a quit
+            // during the wait must not lose the deletion (the cloud record
+            // would resurrect the host on the next fetch). deleteHost below
+            // re-marks idempotently before uploading.
+            for id in deletedIDs { await cloudSyncService.markHostDeletion(id) }
+            await previousUploadTask?.value
+            await cloudSyncService.uploadHosts(persistedHosts, modifiedAt: uploadModifiedAt)
             for id in deletedIDs { await cloudSyncService.deleteHost(id: id) }
         }
     }
@@ -1247,7 +1356,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             } else {
                 try SMAppService.mainApp.unregister()
             }
+            startAtLoginErrorText = nil
         } catch {
+            startAtLoginErrorText = "Could not \(isEnabled ? "enable" : "disable") start at login: \(error.localizedDescription)"
             DebugLog.write("start at login configuration failed enabled=\(isEnabled) error=\(error.localizedDescription)")
             if startsAtLogin == isEnabled {
                 isApplyingStartAtLoginChange = true

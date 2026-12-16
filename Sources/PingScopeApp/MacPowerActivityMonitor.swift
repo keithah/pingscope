@@ -24,6 +24,7 @@ final class MacPowerActivityMonitor {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
+        seedInitialScreenState()
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(screenDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(screenDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
@@ -64,6 +65,21 @@ final class MacPowerActivityMonitor {
         guard uiVisible != visible else { return }
         uiVisible = visible
         report()
+    }
+
+    /// Seed from current state before listening: a menu-bar agent launched
+    /// via LoginItem while the screen is already locked/asleep otherwise
+    /// reports UI-obscured=false (full cadence) until the next transition.
+    private func seedInitialScreenState() {
+        screenAsleep = CGDisplayIsActive(CGMainDisplayID()) == 0
+        screenLocked = Self.currentScreenLocked()
+    }
+
+    private static func currentScreenLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = session["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let locked = session["kCGSSessionScreenIsLocked"] as? Bool { return locked }
+        return false
     }
 
     @objc func screenDidSleep() { screenAsleep = true; report() }

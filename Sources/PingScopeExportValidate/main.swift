@@ -12,7 +12,11 @@ struct PingScopeExportValidate {
         let address = arguments.value(after: "--address") ?? "unknown"
         let method = PingMethod(rawValue: arguments.value(after: "--method") ?? "tcp") ?? .tcp
         let port = UInt16(arguments.value(after: "--port") ?? "")
-        let rangeSeconds = TimeInterval(arguments.value(after: "--range-seconds") ?? "3600") ?? 3_600
+        let rangeSecondsValue = TimeInterval(arguments.value(after: "--range-seconds") ?? "3600") ?? 3_600
+        guard rangeSecondsValue.isFinite, rangeSecondsValue > 0, rangeSecondsValue <= 31_536_000 else {
+            throw ValidationError("Invalid --range-seconds: \(rangeSecondsValue)")
+        }
+        let rangeSeconds = rangeSecondsValue
 
         let databaseURL = URL(fileURLWithPath: databasePath)
         let outputDirectory = URL(fileURLWithPath: outputDirectoryPath, isDirectory: true)
@@ -34,6 +38,14 @@ struct PingScopeExportValidate {
             let size = attributes[.size] as? UInt64 ?? 0
             guard size > 0 else {
                 throw ValidationError("\(format.displayName) export was empty")
+            }
+            if format == .json {
+                let data = try Data(contentsOf: url)
+                let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let exported = object?["samples"] as? [Any]
+                guard exported?.count == samples.count else {
+                    throw ValidationError("JSON export sample count mismatch: \(exported?.count ?? -1) != \(samples.count)")
+                }
             }
             print("\(format.displayName): \(samples.count) samples -> \(url.path)")
         }

@@ -55,7 +55,7 @@ extension PingScopeModel {
         draftIsEnabled = host.isEnabled
         draftNotificationPolicy = host.notifications
         draftDisplayColor = host.displayColor?.validatedComponents
-        draftTestResultText = nil
+        invalidateDraftTest()
     }
 }
 

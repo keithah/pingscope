@@ -118,11 +118,25 @@ public enum PingSampleRecordMapper {
             return nil
         }
 
-        let address = record[fields.address] as? String ?? ""
-        let method = (record[fields.method] as? String).flatMap(PingMethod.init(rawValue:)) ?? .tcp
+        // Core fields every writer emits: a record missing address or with an
+        // unrecognized method is corrupt or from a newer schema — drop it
+        // rather than silently mislabeling it as a TCP sample at "".
+        guard let address = record[fields.address] as? String,
+              let methodText = record[fields.method] as? String,
+              let method = PingMethod(rawValue: methodText) else {
+            return nil
+        }
         let port = uint16(from: record[fields.port])
         let latency = latency(from: record[fields.latencyMilliseconds])
-        let failureReason = (record[fields.failureReason] as? String).flatMap(FailureReason.init(rawValue:))
+        let failureReason: FailureReason?
+        if let failureText = record[fields.failureReason] as? String {
+            // Unknown failure reason present: dropping the record is safer
+            // than flipping a failure into a success (nil + latency).
+            guard let parsed = FailureReason(rawValue: failureText) else { return nil }
+            failureReason = parsed
+        } else {
+            failureReason = nil
+        }
         let metadata = metadata(from: record, codingContext: codingContext)
         let location = location(from: record)
 

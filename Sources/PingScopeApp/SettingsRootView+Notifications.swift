@@ -279,7 +279,9 @@ struct NotificationPermissionControls: View {
         HStack(spacing: 10) {
             Button("Request", action: onRequest)
                 .help("Request notification permission")
-                .disabled([.authorized, .provisional, .requesting, .unavailable].contains(state))
+                // .denied cannot be re-prompted (System Settings handles it);
+                // .unknown still accepts a request.
+                .disabled([.authorized, .provisional, .requesting, .unavailable, .denied].contains(state))
             Button("Test", action: onTest)
                 .help("Send a test notification")
                 .disabled(state == .requesting || state == .unavailable)

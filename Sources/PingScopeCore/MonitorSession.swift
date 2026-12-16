@@ -84,7 +84,9 @@ public struct MonitorSessionState: Codable, Equatable, Sendable {
     }
 
     public func phase(at date: Date = Date()) -> MonitorSessionPhase {
-        if let endedAt, date >= endedAt {
+        // Ended is terminal: a backward wall-clock correction must not
+        // resurrect a finished session into .live/.stale.
+        if endedAt != nil {
             return .ended
         }
         if let scheduledEndAt, date >= scheduledEndAt {
@@ -110,6 +112,12 @@ public struct MonitorSessionState: Codable, Equatable, Sendable {
     }
 
     public func updating(with result: PingResult) -> MonitorSessionState {
+        // Defensive: a result for another host must not enter this session.
+        // Arrival order is authoritative within a session (probes run
+        // sequentially); wall-clock order is not — an NTP step backwards
+        // must not reject the newest completion until the clock catches up
+        // (the runtime's ingest path tolerates the same step).
+        guard result.hostID == hostID else { return self }
         var copy = self
         copy.latestResult = result
         return copy

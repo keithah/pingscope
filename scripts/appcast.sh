@@ -82,10 +82,20 @@ if [[ -n "${RELEASE_NOTES}" && ! -f "${RELEASE_NOTES}" ]]; then
   exit 66
 fi
 
-TOOL=$(find_sparkle_tool generate_appcast SPARKLE_GENERATE_APPCAST) || {
-  echo "Sparkle generate_appcast was not found. Resolve Xcode packages or pass --generate-appcast." >&2
-  exit 69
-}
+if [[ -n "${GENERATE_APPCAST}" ]]; then
+  # Explicitly requested via --generate-appcast (or the env var it seeds):
+  # honor exactly that binary instead of silently discovering another.
+  if [[ ! -x "${GENERATE_APPCAST}" ]]; then
+    echo "generate_appcast tool is not executable: ${GENERATE_APPCAST}" >&2
+    exit 69
+  fi
+  TOOL="${GENERATE_APPCAST}"
+else
+  TOOL=$(find_sparkle_tool generate_appcast SPARKLE_GENERATE_APPCAST) || {
+    echo "Sparkle generate_appcast was not found. Resolve Xcode packages or pass --generate-appcast." >&2
+    exit 69
+  }
+fi
 
 mkdir -p "${RELEASE_DIR}"
 DMG_NAME=$(basename "${DMG_PATH}")

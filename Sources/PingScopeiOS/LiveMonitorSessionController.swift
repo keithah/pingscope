@@ -199,7 +199,12 @@ public actor LiveMonitorSessionController {
 
     public func start(duration: MonitorSessionDuration, at date: Date) async {
         cancelLoop()
+        // Capture before the flush: a stop() landing during it bumps the
+        // generation, and installing afterward would resurrect the session
+        // the user just stopped.
+        let generation = loopGeneration
         await historyWriter?.flushNow()
+        guard generation == loopGeneration else { return }
         let newSession = MonitorSessionState(
             hostID: host.id,
             duration: duration,
@@ -211,7 +216,6 @@ public actor LiveMonitorSessionController {
         series = SampleSeries(hostID: host.id)
         currentNextProbeInterval = policy.probeInterval
         currentNextProbeDeadline = date
-        let generation = loopGeneration
         startProbeLoop(startedAt: date, generation: generation)
     }
 
@@ -339,6 +343,10 @@ public actor LiveMonitorSessionController {
         idleBackoff: ProbeIdleBackoffTracker
     ) async -> ProbeLoopStep? {
         guard generation == loopGeneration else { return nil }
+        guard host.isEnabled else {
+            finish(reason: .completed, at: now())
+            return nil
+        }
         let now = now()
         if shouldEndForSelectedDuration(at: now) {
             finish(reason: .completed, at: now)
@@ -384,6 +392,10 @@ public actor LiveMonitorSessionController {
         series.append(result)
         session = session?.updating(with: result)
         await measurementObserver(result, previousStatus, currentStatus)
+        // The measurement was already accepted into live health/series
+        // above; preserve it in history even if a stop landed during the
+        // observer (the buffer's delayed flush still persists it). The
+        // generation guard in runProbeLoopStep prevents further probes.
         await historyWriter?.append(historySampleEnricher(result))
         return (previousStatus, currentStatus)
     }
@@ -426,8 +438,27 @@ private actor LiveHistoryWriteBuffer {
     func flushNow() async {
         await cancelFlushTask()
         let pendingBeforeFlush = pending.count
-        let completed = await drainAll()
-        if !completed, pendingBeforeFlush > 0 {
+        // Overall deadline: race the drain against 2s so a failing store
+        // (retry backoff up to 8s, or a stuck append) cannot wedge flush
+        // callers. The drain itself continues detached on this actor if it
+        // loses the race; its appends remain actor-serialized. Both children
+        // are joined once the race is decided: the deadline sleeper never
+        // outlives a fast drain, and a decided drain is not left suspended.
+        let race = AsyncFirstResult<Bool>()
+        let drainTask = Task { await race.finish(await self.drainAll()) }
+        let deadline = Task {
+            // Unconditional finish: resolves the race even if this child is
+            // cancelled, so race.value() can never hang.
+            try? await Task.sleep(for: .seconds(2))
+            await race.finish(false)
+        }
+        let completed = (try? await race.value()) ?? false
+        deadline.cancel()
+        await deadline.value
+        if completed {
+            drainTask.cancel()
+            await drainTask.value
+        } else if pendingBeforeFlush > 0 {
             NSLog("PingScope iOS history forced flush incomplete pending=\(pending.count)")
         }
     }

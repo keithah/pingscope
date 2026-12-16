@@ -93,22 +93,20 @@ public final class HistoryStructuredExportService: HistoryExportServicing {
     }
 
     public func removeTemporaryFiles(_ files: [URL]) {
+        // Scope deletion to our own temporary directory: payloads are
+        // internally generated, but never delete arbitrary paths by mistake.
+        let root = temporaryDirectory.standardizedFileURL.path
         for file in files {
-            try? fileManager.removeItem(at: file)
+            let standardized = file.standardizedFileURL.path
+            guard standardized.hasPrefix(root + "/") else { continue }
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: standardized, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
+            try? fileManager.removeItem(atPath: standardized)
         }
     }
 
     private func uniqueDestination(host: HostConfig, format: HistoryExportFormat) -> URL {
-        let hostSlug = host.displayName
-            .lowercased()
-            .map { $0.isLetter || $0.isNumber ? $0 : "-" }
-            .reduce(into: "") { result, character in
-                if character != "-" || result.last != "-" {
-                    result.append(character)
-                }
-            }
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        let prefix = hostSlug.isEmpty ? "history" : hostSlug
+        let prefix = HistoryExportSlug.slug(host.displayName)
         let filename = "pingscope-\(prefix)-\(UUID().uuidString).\(format.fileExtension)"
         return temporaryDirectory.appendingPathComponent(filename, isDirectory: false)
     }
@@ -124,6 +122,10 @@ public final class HistoryExportCoordinator: ObservableObject {
     private let store: (any PingHistoryStore)?
     private let service: any HistoryExportServicing
     private var requestGeneration: UInt64 = 0
+    /// Per-request idempotence for activityDidFinish: both the sheet
+    /// binding setter and the completion handler can fire for one
+    /// dismissal, but only the first may bump the generation.
+    private var didFinishCurrentRequest = false
 
     public init(
         store: (any PingHistoryStore)?,
@@ -140,6 +142,7 @@ public final class HistoryExportCoordinator: ObservableObject {
         now: Date = Date()
     ) async {
         requestGeneration &+= 1
+        didFinishCurrentRequest = false
         let generation = requestGeneration
         errorMessage = nil
         if let existingFiles = sharePayload?.files {
@@ -174,6 +177,7 @@ public final class HistoryExportCoordinator: ObservableObject {
         format: HistoryReportFormat
     ) async {
         requestGeneration &+= 1
+        didFinishCurrentRequest = false
         let generation = requestGeneration
         errorMessage = nil
         if let existingFiles = sharePayload?.files {
@@ -198,6 +202,7 @@ public final class HistoryExportCoordinator: ObservableObject {
 
     public func requestMap(_ request: HistoryMapExportRequest) async {
         requestGeneration &+= 1
+        didFinishCurrentRequest = false
         let generation = requestGeneration
         errorMessage = nil
         if let existingFiles = sharePayload?.files {
@@ -223,6 +228,13 @@ public final class HistoryExportCoordinator: ObservableObject {
     }
 
     public func activityDidFinish(completed: Bool) {
+        // Idempotent per request: both the sheet binding setter and the
+        // completion handler can fire for one dismissal. The first call
+        // bumps the generation (invalidating any in-flight export) and
+        // clears the payload; a duplicate second call must not bump again
+        // and cancel a fresh export requested right after dismissal.
+        guard !didFinishCurrentRequest else { return }
+        didFinishCurrentRequest = true
         requestGeneration &+= 1
         if let payload = sharePayload {
             service.removeTemporaryFiles(payload.files)

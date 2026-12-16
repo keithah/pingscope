@@ -279,11 +279,72 @@ public protocol HTTPSRoundTripFetching: Sendable {
     func fetch(_ request: URLRequest) async throws
 }
 
+public enum HTTPSRoundTripError: Error, Equatable, Sendable {
+    case httpStatus(Int)
+    case nonHTTPResponse
+}
+
+extension HTTPSRoundTripError: LocalizedError {
+    /// The probe records `localizedDescription` as the sample note, so the
+    /// status code must survive here: `FailureReason.unknown` alone would
+    /// show the user "No response" for a host that answered 500.
+    public var errorDescription: String? {
+        switch self {
+        case .httpStatus(let code): "HTTP \(code) response"
+        case .nonHTTPResponse: "Non-HTTP response"
+        }
+    }
+}
+
 public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
     public init() {}
 
+    /// Ephemeral session: no shared cookies/cache (a probed host must not
+    /// set state for other targets), and redirects are refused outright so
+    /// a hostile/broken origin cannot bounce probes at internal URLs.
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return URLSession(
+            configuration: configuration,
+            delegate: RedirectRefusingDelegate.shared,
+            delegateQueue: nil
+        )
+    }()
+
+    private final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        static let shared = RedirectRefusingDelegate()
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
     public func fetch(_ request: URLRequest) async throws {
-        _ = try await URLSession.shared.data(for: request)
+        let (_, response) = try await Self.session.data(for: request)
+        try Self.validate(response)
+    }
+
+    /// Status classification separated from transport so the health rules
+    /// (2xx/3xx healthy, 4xx/5xx failed, non-HTTP failed) are testable
+    /// without a live endpoint.
+    static func validate(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw HTTPSRoundTripError.nonHTTPResponse
+        }
+        // Status-blind success masked outages (500 counted healthy), but a
+        // 3xx still proves the host responded (apex/www redirects are
+        // common); only 4xx/5xx count as failures.
+        guard (200..<400).contains(http.statusCode) else {
+            throw HTTPSRoundTripError.httpStatus(http.statusCode)
+        }
     }
 }
 
@@ -373,41 +434,6 @@ public struct TimeoutProbe: PingProbe {
         // make this timeout advisory only and wedge stop/restart behind it.
         await BoundedTaskLifetime.cancelAndJoin([measurementTask, timeoutTask], within: .seconds(2))
         return result
-    }
-}
-
-/// A first-result cell whose winner can be claimed synchronously from a task
-/// cancellation handler. Actor hops are deliberately avoided so cancellation
-/// ordering cannot be inverted by executor scheduling.
-private final class SynchronousFirstResult<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Value?
-    private var continuations: [CheckedContinuation<Value, Never>] = []
-
-    func finish(_ value: Value) {
-        let waiting = lock.withLock { () -> [CheckedContinuation<Value, Never>] in
-            guard result == nil else { return [] }
-            result = value
-            let waiting = continuations
-            continuations.removeAll()
-            return waiting
-        }
-        waiting.forEach { $0.resume(returning: value) }
-    }
-
-    func value() async -> Value {
-        await withCheckedContinuation { continuation in
-            let completed = lock.withLock { () -> Value? in
-                if let result {
-                    return result
-                }
-                continuations.append(continuation)
-                return nil
-            }
-            if let completed {
-                continuation.resume(returning: completed)
-            }
-        }
     }
 }
 
@@ -640,6 +666,14 @@ public struct ProcessICMPProbe: PingProbe {
                 arguments: ["-c", "1", "-W", "\(Int(effectiveTimeout.milliseconds.rounded()))", "--", host.address],
                 timeout: effectiveTimeout + .seconds(1)
             )
+            if result.outputWasTruncated {
+                // Truncated output cannot be parsed safely as a complete reply.
+                return .failure(
+                    hostID: host.id,
+                    reason: .unknown,
+                    metadata: ProbeMetadata(note: "ICMP output truncated")
+                ).withHostMetadata(from: host)
+            }
             if result.terminationStatus == 0 {
                 let output = String(data: result.standardOutput, encoding: .utf8) ?? ""
                 if let milliseconds = Self.parseRoundTripMilliseconds(from: output) {
@@ -714,6 +748,12 @@ private extension NWError {
 
 private extension Error {
     var failureReason: FailureReason {
+        if let httpsError = self as? HTTPSRoundTripError {
+            switch httpsError {
+            case .httpStatus: return .unknown
+            case .nonHTTPResponse: return .unknown
+            }
+        }
         if let urlError = self as? URLError {
             switch urlError.code {
             case .timedOut:

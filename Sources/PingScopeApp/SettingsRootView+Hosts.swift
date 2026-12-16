@@ -47,10 +47,7 @@ extension SettingsRootView {
                     onSelect: model.selectHostForEditing,
                     onMakePrimary: model.setPrimaryHost,
                     onDelete: { hostID in
-                        model.deleteHost(hostID)
-                        if model.editingHostID == hostID {
-                            model.clearDraftHost()
-                        }
+                        pendingDeleteHost = model.configuredHosts.first { $0.id == hostID }
                     }
                 )
             }

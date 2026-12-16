@@ -392,6 +392,30 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         )
     }
 
+    func testManualEnableFailureKeepsPersistedPreferenceAndSkipsAutomaticFailureCount() async {
+        let suiteName = "CloudSyncManualEnableTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let service = RecordingActivationService(status: .failed("transient"))
+        let activation = PingScopeCloudSyncActivationController(
+            service: service,
+            defaultsSuiteName: suiteName,
+            maximumAutomaticStartFailures: 3
+        )
+
+        let state = await activation.setEnabledByUser(true, hosts: [])
+
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.statusText.contains("paused"))
+        // The user's explicit preference survives a transient failure; only
+        // repeated AUTOMATIC startup failures may turn it off.
+        XCTAssertTrue(defaults.bool(forKey: PingScopeCloudSyncPreference.enabledKey))
+        XCTAssertEqual(
+            defaults.integer(forKey: PingScopeCloudSyncPreference.automaticStartFailureCountKey),
+            0
+        )
+    }
+
     func testRepeatedAutomaticStartFailuresStopFuturePersistedAutoEnable() async {
         let suiteName = "CloudSyncLaunchGuardTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -1437,7 +1461,9 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(6))
         try await syncingStore.appendAndWait([sample])
-        try await Task.sleep(for: .milliseconds(25))
+        // Wait for the drain instead of a fixed sleep: under CI load the
+        // re-enabled drain can take longer than 25ms to claim the sample.
+        try await waitUntil { await historyStore.unsyncedIDs().isEmpty }
 
         let status = await service.status()
         let unsyncedIDs = await historyStore.unsyncedIDs()

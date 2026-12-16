@@ -71,11 +71,8 @@ final class SharedHostStoreTests: XCTestCase {
         }
     }
 
-    func testNonFiniteLegacyEncodeFailureKeepsSuccessfulSharedWriteAndExistingLegacyMirror() throws {
+    func testNonFiniteThresholdIsSanitizedOnSaveInsteadOfPartialFailure() throws {
         try withDefaults { defaults in
-            let oldHosts = [HostConfig(id: UUID(), displayName: "Old", address: "old.example")]
-            let oldLegacyData = try JSONEncoder().encode(oldHosts)
-            defaults.set(oldLegacyData, forKey: SharedHostStoreKeys.macHosts)
             let host = HostConfig(
                 id: UUID(),
                 displayName: "Non-finite",
@@ -85,13 +82,19 @@ final class SharedHostStoreTests: XCTestCase {
             let state = SharedHostStoreState(hosts: [host], primaryHostID: host.id)
             let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
 
-            XCTAssertThrowsError(try store.save(state))
+            // Previously: envelope written, legacy encode threw, and every
+            // later save retried the same partial failure forever. The
+            // threshold is now clamped finite at sanitization, so the save
+            // completes cleanly with the sanitized value in both mirrors.
+            try store.save(state)
 
             let sharedData = try XCTUnwrap(defaults.data(forKey: SharedHostStoreKeys.current))
             let decoded = try SharedHostStoreCodec.decode(sharedData)
-            XCTAssertTrue(try XCTUnwrap(decoded.hosts.first).thresholds.degradedMilliseconds.isNaN)
+            XCTAssertEqual(decoded.hosts.first?.thresholds.degradedMilliseconds, 1)
             XCTAssertEqual(decoded.primaryHostID, host.id)
-            XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.macHosts), oldLegacyData)
+            let legacyData = try XCTUnwrap(defaults.data(forKey: SharedHostStoreKeys.macHosts))
+            let legacyDecoded = try JSONDecoder().decode([HostConfig].self, from: legacyData)
+            XCTAssertEqual(legacyDecoded.first?.thresholds.degradedMilliseconds, 1)
         }
     }
 

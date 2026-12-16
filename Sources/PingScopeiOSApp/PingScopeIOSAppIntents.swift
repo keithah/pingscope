@@ -33,7 +33,20 @@ struct PingScopeHostEntityQuery: EntityQuery {
     }
 
     private func configuredHosts() -> [HostConfig] {
-        PingScopeIOSHostStore().load().hosts
+        Self.intentHosts()
+    }
+
+    /// Reads the shared app-group suite (where the app now persists hosts)
+    /// read-only: this query may run in the intent extension process, where
+    /// `load()` would seed defaults. Before the app has run once after an
+    /// update the app-group suite is still empty, so fall back to the legacy
+    /// suite read-only — otherwise a Shortcut configured pre-migration sees
+    /// no hosts at all.
+    static func intentHosts() -> [HostConfig] {
+        let defaults = UserDefaults(suiteName: WidgetSnapshotStore.defaultSuiteName) ?? .standard
+        let migrated = PingScopeIOSHostStore(defaults: defaults).loadHostsReadOnly()
+        guard migrated.isEmpty else { return migrated }
+        return PingScopeIOSHostStore(defaults: .standard).loadHostsReadOnly()
     }
 }
 
@@ -48,7 +61,7 @@ struct StartPingScopeMonitoringIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let hostID: UUID?
         if let host {
-            let configuredHosts = PingScopeIOSHostStore().load().hosts
+            let configuredHosts = PingScopeHostEntityQuery.intentHosts()
             switch PingScopeIOSIntentHostResolver.resolve(
                 PingScopeIOSIntentHostReference(id: UUID(uuidString: host.id), name: host.name),
                 in: configuredHosts

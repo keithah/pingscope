@@ -84,14 +84,16 @@ public enum HistoryExporter {
         case .csv:
             return csv(samples: samples, host: host).data(using: .utf8) ?? Data()
         case .json:
-            return try JSONEncoder.historyEncoder.encode(HistoryExportDocument(host: host, samples: samples))
+            return try JSONEncoder.historyEncoder.encode(
+                HistoryExportDocument(host: host, samples: samples.map(redactedForExport))
+            )
         case .text:
             return text(samples: samples, host: host).data(using: .utf8) ?? Data()
         }
     }
 
     public static func csv(samples: [PingResult], host: HostConfig) -> String {
-        let formatter = ISO8601DateFormatter()
+        let formatter = exportTimestampFormatter()
         var output = csvHeader
         output.reserveCapacity(csvHeader.count + samples.count * 96)
         output.append("\n")
@@ -103,7 +105,7 @@ public enum HistoryExporter {
     }
 
     public static func text(samples: [PingResult], host: HostConfig) -> String {
-        let formatter = ISO8601DateFormatter()
+        let formatter = exportTimestampFormatter()
         var output = ""
         output.reserveCapacity(128 + samples.count * 72)
         output.append("PingScope History\n")
@@ -136,8 +138,16 @@ public enum HistoryExporter {
     }
 
     private static func csvFormulaEscaped(_ value: String) -> String {
-        guard let first = value.unicodeScalars.first,
-              ["=", "+", "-", "@", "\t", "\r"].contains(String(first)) else {
+        // Pure numbers (incl. negatives) are not formulas.
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Double(trimmed) != nil { return value }
+        // Some spreadsheet engines trim leading whitespace before evaluating,
+        // so inspect the first non-whitespace scalar (incl. BOM).
+        let significant = value.unicodeScalars.drop { scalar in
+            scalar == " " || scalar == "\t" || scalar == "\r" || scalar == "\u{FEFF}"
+        }
+        guard let first = significant.first,
+              ["=", "+", "-", "@"].contains(String(first)) else {
             return value
         }
         return "'\(value)"
@@ -175,7 +185,7 @@ public enum HistoryExporter {
             let writer = BufferedFileWriter(handle: handle)
             switch format {
             case .csv:
-                let formatter = ISO8601DateFormatter()
+                let formatter = exportTimestampFormatter()
                 try writer.writeLine(csvHeader)
                 for sample in samples {
                     try writer.writeLine(csvRow(sample: sample, host: host, formatter: formatter))
@@ -210,7 +220,7 @@ public enum HistoryExporter {
             var jsonWriter: HistoryJSONStreamWriter?
             switch format {
             case .csv:
-                let formatter = ISO8601DateFormatter()
+                let formatter = exportTimestampFormatter()
                 try output.writeLine(csvHeader)
                 writer = HistoryExportSampleWriter { sample in
                     try output.writeLine(csvRow(sample: sample, host: host, formatter: formatter))
@@ -223,10 +233,10 @@ public enum HistoryExporter {
                 try streamingJSONWriter.writeField("host", host)
                 try streamingJSONWriter.beginArrayField("samples")
                 writer = HistoryExportSampleWriter { sample in
-                    try streamingJSONWriter.writeArrayElement(sample)
+                    try streamingJSONWriter.writeArrayElement(redactedForExport(sample))
                 }
             case .text:
-                let formatter = ISO8601DateFormatter()
+                let formatter = exportTimestampFormatter()
                 try output.writeLine("PingScope History")
                 try output.writeLine("Host: \(host.displayName)")
                 try output.writeLine("Address: \(host.address)")
@@ -265,14 +275,14 @@ public enum HistoryExporter {
         try writer.writeField("host", host)
         try writer.beginArrayField("samples")
         for sample in samples {
-            try writer.writeArrayElement(sample)
+            try writer.writeArrayElement(redactedForExport(sample))
         }
         try writer.endArray()
         try writer.endObject()
     }
 
     private static func writeText(samples: [PingResult], host: HostConfig, to writer: BufferedFileWriter) throws {
-        let formatter = ISO8601DateFormatter()
+        let formatter = exportTimestampFormatter()
         try writer.writeLine("PingScope History")
         try writer.writeLine("Host: \(host.displayName)")
         try writer.writeLine("Address: \(host.address)")
@@ -424,11 +434,43 @@ private struct HistoryExportDocument: Encodable {
     var samples: [PingResult]
 }
 
+/// JSON exports must not leak precise location tracks or SSIDs (CSV/text
+/// already omit them). Strip location and the network name only: the
+/// connection interface (Wi-Fi/cellular/wired) is not an identifier, and
+/// zeroing `isVPN` would fabricate "not on a VPN" for samples that were.
+private func redactedForExport(_ sample: PingResult) -> PingResult {
+    var copy = sample
+    copy.location = nil
+    copy.networkName = nil
+    return copy
+}
+
+/// Fractional-second timestamps: sub-second probe intervals (250ms) would
+/// otherwise produce indistinguishable/duplicated export timestamps.
+/// Cached: ISO8601DateFormatter creation per encoded date is wasteful, and
+/// a formatter that is never mutated after creation is thread-safe.
+private enum ExportTimestampFormatterCache {
+    // Thread-safe after creation (never mutated); nonisolated(unsafe) is
+    // the codebase pattern for shared formatters (see DebugLog).
+    nonisolated(unsafe) static let formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+}
+
+private func exportTimestampFormatter() -> ISO8601DateFormatter {
+    ExportTimestampFormatterCache.formatter
+}
+
 private extension JSONEncoder {
     static var historyEncoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(exportTimestampFormatter().string(from: date))
+        }
         return encoder
     }
 

@@ -42,7 +42,9 @@ public enum WidgetContentFreshness {
     public static let staleInterval = WidgetTimelineSchedule.staleInterval
 
     public static func isStale(contentGeneratedAt: Date?, at date: Date) -> Bool {
-        guard let contentGeneratedAt else { return false }
+        // No content at all is stale, not live: first-run widgets must not
+        // render a reassuring "Live" blank state forever.
+        guard let contentGeneratedAt else { return true }
         return date.timeIntervalSince(contentGeneratedAt) >= staleInterval
     }
 }

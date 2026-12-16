@@ -99,6 +99,10 @@ public actor PingScopeIOSNotificationEngine {
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
+    /// Decisions with a schedule currently in flight. Commit happens after
+    /// scheduling, so an overlapping ingest could otherwise generate and
+    /// schedule the same transition twice before the first commits.
+    private var pendingScheduleKeys: Set<String> = []
 
     public init(
         center: any PingScopeIOSNotificationScheduling,
@@ -172,8 +176,15 @@ public actor PingScopeIOSNotificationEngine {
         }
 
         if let transitionCandidate {
-            decisionEngine.commit(transitionCandidate)
-            await schedule(transitionCandidate.decision)
+            let pendingKey = String(describing: transitionCandidate.decision)
+            guard !pendingScheduleKeys.contains(pendingKey) else { return }
+            pendingScheduleKeys.insert(pendingKey)
+            defer { pendingScheduleKeys.remove(pendingKey) }
+            // Commit only after successful scheduling: committing first
+            // would burn the cooldown for a notification that never landed.
+            if await schedule(transitionCandidate.decision) {
+                decisionEngine.commit(transitionCandidate)
+            }
         }
     }
 
@@ -207,13 +218,19 @@ public actor PingScopeIOSNotificationEngine {
         return await refreshAuthorization().permitsScheduling
     }
 
-    private func schedule(_ decision: AlertDecision) async {
+    @discardableResult
+    private func schedule(_ decision: AlertDecision) async -> Bool {
         do {
             try await center.schedule(PingScopeIOSNotificationRequest(decision: decision, hosts: hosts))
+            return true
         } catch {
+            // Authorization may have been revoked since it was cached;
+            // force a re-read on the next ingest instead of trusting it.
+            cachedAuthorization = nil
             notificationLogger.error(
                 "Notification delivery failed category=\(Self.category(for: decision), privacy: .public) error=\(error.localizedDescription, privacy: .private)"
             )
+            return false
         }
     }
 

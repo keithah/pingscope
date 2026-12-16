@@ -42,7 +42,11 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
 
     func deliver(_ decisions: [AlertDecision], hosts: [HostConfig]) async {
         guard !decisions.isEmpty else { return }
-        guard await ensureAuthorization() else { return }
+        // Check-only: never fire a system permission prompt from a background
+        // alert path (it can appear at arbitrary moments, e.g. a fresh
+        // install's first host-down seconds after launch). Authorization is
+        // requested only from explicit user actions (settings toggle/test).
+        guard await hasAuthorization() else { return }
         guard let center = notificationCenterIfAvailable() else { return }
 
         await withTaskGroup(of: Void.self) { group in
@@ -128,6 +132,17 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
             return true
         } catch {
             logger?("test notification delivery failed error=\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func hasAuthorization() async -> Bool {
+        guard let center = notificationCenterIfAvailable() else { return false }
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            return true
+        default:
             return false
         }
     }

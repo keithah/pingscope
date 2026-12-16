@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 public enum NetworkTier: String, CaseIterable, Codable, Equatable, Sendable {
     case localGateway
@@ -60,15 +61,31 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
     public var id: UUID
     public var displayName: String
     public var address: String
-    public var tier: NetworkTier?
-    public var method: PingMethod
+    public var tier: NetworkTier? {
+        didSet { foreignTierRawValue = nil }
+    }
+    public var method: PingMethod {
+        // Assigning a method this build understands supersedes any foreign
+        // value carried over from a newer build (see foreignMethodRawValue).
+        didSet { foreignMethodRawValue = nil }
+    }
     public var port: UInt16?
     public var interval: Duration
     public var timeout: Duration
     public var thresholds: LatencyThresholds
     public var isEnabled: Bool
-    public var notifications: HostNotificationPolicy
+    public var notifications: HostNotificationPolicy {
+        didSet { foreignNotificationsRawValue = nil }
+    }
     public var displayColor: HostDisplayColor?
+    /// Raw values exactly as they appeared in the encoded form when a newer
+    /// build used an enum case this build does not know. Nil for every host
+    /// this build wrote. Preserved so an older build never overwrites a newer
+    /// build's stored/synced value with its fallback on the next save — the
+    /// coerced value is only for running the host, never for writing back.
+    private var foreignMethodRawValue: String?
+    private var foreignTierRawValue: String?
+    private var foreignNotificationsRawValue: String?
 
     public init(
         id: UUID = UUID(),
@@ -118,14 +135,42 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         id = try container.decode(UUID.self, forKey: .id)
         displayName = try container.decode(String.self, forKey: .displayName)
         address = try container.decode(String.self, forKey: .address)
-        tier = try container.decodeIfPresent(NetworkTier.self, forKey: .tier)
-        method = try container.decode(PingMethod.self, forKey: .method)
+        // Foreign enum values from a newer build are kept verbatim so they
+        // survive a re-save/sync; everything else is strict when present (a
+        // malformed value rejects the host instead of quietly rewriting it to
+        // a default and syncing that back over the original). Absent or null
+        // keys keep the backward-compatible defaults.
+        let encodedTier = try container.decodeIfPresent(String.self, forKey: .tier)
+        if let encodedTier, let knownTier = NetworkTier(rawValue: encodedTier) {
+            tier = knownTier
+            foreignTierRawValue = nil
+        } else {
+            tier = nil
+            foreignTierRawValue = encodedTier
+        }
+        let encodedMethod = try container.decodeIfPresent(String.self, forKey: .method)
+        if let encodedMethod, let knownMethod = PingMethod(rawValue: encodedMethod) {
+            method = knownMethod
+            foreignMethodRawValue = nil
+        } else {
+            // Measurement falls back to TCP so the host stays usable, but a
+            // foreign string is never rewritten to `.tcp` on save.
+            method = .tcp
+            foreignMethodRawValue = encodedMethod
+        }
         port = try container.decodeIfPresent(UInt16.self, forKey: .port)
-        interval = try container.decode(Duration.self, forKey: .interval)
-        timeout = try container.decode(Duration.self, forKey: .timeout)
-        thresholds = try container.decode(LatencyThresholds.self, forKey: .thresholds)
-        isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
-        notifications = try container.decode(HostNotificationPolicy.self, forKey: .notifications)
+        interval = try container.decodeIfPresent(Duration.self, forKey: .interval) ?? .seconds(5)
+        timeout = try container.decodeIfPresent(Duration.self, forKey: .timeout) ?? .seconds(2)
+        thresholds = try container.decodeIfPresent(LatencyThresholds.self, forKey: .thresholds) ?? .defaults
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let encodedNotifications = try container.decodeIfPresent(String.self, forKey: .notifications)
+        if let encodedNotifications, let knownNotifications = HostNotificationPolicy(rawValue: encodedNotifications) {
+            notifications = knownNotifications
+            foreignNotificationsRawValue = nil
+        } else {
+            notifications = .inherit
+            foreignNotificationsRawValue = encodedNotifications
+        }
         displayColor = try? container.decodeIfPresent(HostDisplayColor.self, forKey: .displayColor)
     }
 
@@ -134,14 +179,24 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         try container.encode(id, forKey: .id)
         try container.encode(displayName, forKey: .displayName)
         try container.encode(address, forKey: .address)
-        try container.encodeIfPresent(tier, forKey: .tier)
-        try container.encode(method, forKey: .method)
+        if let foreignTierRawValue {
+            try container.encode(foreignTierRawValue, forKey: .tier)
+        } else {
+            try container.encodeIfPresent(tier, forKey: .tier)
+        }
+        // Write back a foreign method verbatim: encoding the coerced `.tcp`
+        // would overwrite a newer build's real method on the next save/sync.
+        try container.encode(foreignMethodRawValue ?? method.rawValue, forKey: .method)
         try container.encodeIfPresent(port, forKey: .port)
         try container.encode(interval, forKey: .interval)
         try container.encode(timeout, forKey: .timeout)
         try container.encode(thresholds, forKey: .thresholds)
         try container.encode(isEnabled, forKey: .isEnabled)
-        try container.encode(notifications, forKey: .notifications)
+        if let foreignNotificationsRawValue {
+            try container.encode(foreignNotificationsRawValue, forKey: .notifications)
+        } else {
+            try container.encode(notifications, forKey: .notifications)
+        }
         try container.encodeIfPresent(displayColor, forKey: .displayColor)
     }
 
@@ -215,7 +270,10 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         } else if trimmedAddress.hasPrefix("-") || trimmedAddress.rangeOfCharacter(from: .controlCharacters) != nil {
             errors.append(.invalidAddress)
         }
-        if method != .icmp, port == nil {
+        // A host written by a newer build with an unknown method (and maybe no
+        // port for it) must stay valid so the next save doesn't drop it and
+        // raise a cloud tombstone; its method/port are preserved verbatim.
+        if method != .icmp, port == nil, foreignMethodRawValue == nil {
             errors.append(.invalidPort)
         } else if let port, port == 0 {
             errors.append(.invalidPort)
@@ -285,7 +343,12 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         host.address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         host.interval = min(max(interval, .milliseconds(250)), .seconds(86_400))
         host.timeout = min(max(timeout, .milliseconds(250)), .seconds(60))
-        host.thresholds.degradedMilliseconds = max(1, thresholds.degradedMilliseconds)
+        // Finite clamp: max(1, +inf) stays inf, which then makes every
+        // legacy encode throw after the envelope was already written.
+        host.thresholds.degradedMilliseconds = min(
+            max(1, thresholds.degradedMilliseconds.isFinite ? thresholds.degradedMilliseconds : 1),
+            3_600_000
+        )
         host.thresholds.downAfterFailures = max(1, thresholds.downAfterFailures)
         host.displayColor = displayColor?.validatedComponents
         return host.validationErrors.isEmpty ? host : nil
@@ -737,12 +800,19 @@ public struct PingResult: Identifiable, Codable, Equatable, Sendable {
         id = try container.decode(UUID.self, forKey: .id)
         hostID = try container.decode(UUID.self, forKey: .hostID)
         address = try container.decode(String.self, forKey: .address)
-        method = try container.decode(PingMethod.self, forKey: .method)
+        // Strict on present-but-unknown values (matches the CloudKit mapper,
+        // which drops such records): an unknown method must not be silently
+        // relabeled .tcp, and an unknown failure reason must not become nil
+        // (flipping a failure into a success). Absent keys keep the
+        // backward-compatible defaults.
+        method = try container.decodeIfPresent(PingMethod.self, forKey: .method) ?? .tcp
         port = try container.decodeIfPresent(UInt16.self, forKey: .port)
         timestamp = try container.decode(Date.self, forKey: .timestamp)
         latency = try container.decodeIfPresent(Duration.self, forKey: .latency)
         failureReason = try container.decodeIfPresent(FailureReason.self, forKey: .failureReason)
-        metadata = try container.decode(ProbeMetadata.self, forKey: .metadata)
+        // Metadata stays lenient: a corrupt note blob should not discard an
+        // otherwise valid sample.
+        metadata = (try? container.decodeIfPresent(ProbeMetadata.self, forKey: .metadata)) ?? nil ?? ProbeMetadata()
         location = (try? container.decodeIfPresent(SampleLocation.self, forKey: .location)) ?? nil
         networkInterface = NetworkInterfaceNormalizer.normalize(
             try container.decodeIfPresent(String.self, forKey: .networkInterface)
@@ -825,6 +895,18 @@ public enum NetworkConnectivityStatus: String, CaseIterable, Codable, Equatable,
     case notConnected
 
     public static let defaultAlertStatuses: Set<NetworkConnectivityStatus> = [.noInternet]
+
+    /// Shared NWPath classification: both the macOS and iOS apps map path
+    /// status through here so they can never drift apart (previously each
+    /// app kept its own copy of the same switch).
+    public init(path: NWPath) {
+        switch path.status {
+        case .satisfied: self = .connected
+        case .requiresConnection: self = .noInternet
+        case .unsatisfied: self = path.availableInterfaces.isEmpty ? .notConnected : .noIPAddress
+        @unknown default: self = .notConnected
+        }
+    }
 
     public var displayName: String {
         switch self {

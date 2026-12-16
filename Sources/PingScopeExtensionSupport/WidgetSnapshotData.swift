@@ -270,7 +270,8 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
                     timestamp: $0.timestamp,
                     latencyMilliseconds: $0.latencyMilliseconds
                 )
-            }
+            },
+            primaryHostID: primaryHost?.id
         )
     }
 

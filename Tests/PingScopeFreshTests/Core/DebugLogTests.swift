@@ -2,6 +2,25 @@ import XCTest
 @testable import PingScopeCore
 
 final class DebugLogTests: XCTestCase {
+    private var logDirectory: URL?
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // Isolate: never truncate/write the developer's real debug log.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PingScopeDebugLogTests-\(UUID().uuidString)", isDirectory: true)
+        logDirectory = directory
+        setenv("PINGSCOPE_DEBUG_LOG_URL", directory.appendingPathComponent("pingscope-debug.log").path, 1)
+    }
+
+    override func tearDownWithError() throws {
+        unsetenv("PINGSCOPE_DEBUG_LOG_URL")
+        if let logDirectory {
+            try? FileManager.default.removeItem(at: logDirectory)
+        }
+        logDirectory = nil
+        try super.tearDownWithError()
+    }
     func testBoundedFIFOBufferOverwritesOldestElementAndKeepsFIFOOrder() {
         var buffer = BoundedFIFOBuffer<String>(capacity: 3)
 
@@ -82,5 +101,32 @@ final class DebugLogTests: XCTestCase {
         XCTAssertLessThanOrEqual(tail.utf8.count, 64)
         XCTAssertTrue(tail.contains("tail-marker"))
         XCTAssertFalse(tail.contains("head-marker"))
+    }
+
+    func testExistingDirectoryAndLogFilePermissionsAreTightenedOnOpen() async throws {
+        let directory = try XCTUnwrap(logDirectory)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
+        let logURL = directory.appendingPathComponent("pingscope-debug.log")
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: logURL.path,
+            contents: Data(),
+            attributes: [.posixPermissions: 0o644]
+        ))
+
+        DebugLog.write("permissions-marker")
+        await DebugLog.flush()
+
+        let dirPerms = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber
+        ).intValue
+        let filePerms = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: logURL.path)[.posixPermissions] as? NSNumber
+        ).intValue
+        XCTAssertEqual(dirPerms & 0o777, 0o700, "pre-existing log directory must be tightened to 0700")
+        XCTAssertEqual(filePerms & 0o777, 0o600, "pre-existing log file must be tightened to 0600")
     }
 }

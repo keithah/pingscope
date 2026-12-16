@@ -23,6 +23,86 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertNil(legacyObject["displayColor"])
     }
 
+    func testHostConfigPreservesForeignEnumValuesVerbatimAcrossReencodeAndSave() throws {
+        let host = HostConfig(displayName: "Future Host", address: "future.example")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "quic"
+        object["tier"] = "satellite"
+        object["notifications"] = "digest"
+        object.removeValue(forKey: "port")
+
+        let decoded = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+
+        // Coerced for running only; never dropped and never rewritten.
+        XCTAssertEqual(decoded.method, .tcp)
+        XCTAssertNil(decoded.tier)
+        XCTAssertEqual(decoded.notifications, .inherit)
+        XCTAssertNotNil(decoded.sanitizedForStorage())
+
+        let reencoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any]
+        )
+        XCTAssertEqual(reencoded["method"] as? String, "quic")
+        XCTAssertEqual(reencoded["tier"] as? String, "satellite")
+        XCTAssertEqual(reencoded["notifications"] as? String, "digest")
+        XCTAssertNil(reencoded["port"])
+
+        let sanitized = try XCTUnwrap(decoded.sanitizedForStorage())
+        let sanitizedObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(sanitized)) as? [String: Any]
+        )
+        XCTAssertEqual(sanitizedObject["method"] as? String, "quic")
+        XCTAssertEqual(sanitizedObject["tier"] as? String, "satellite")
+        XCTAssertEqual(sanitizedObject["notifications"] as? String, "digest")
+    }
+
+    func testHostConfigRejectsMalformedPresentFieldsInsteadOfRewritingDefaults() throws {
+        let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
+        let malformed: [String: Any] = [
+            "method": 123,
+            "tier": 42,
+            "port": "443",
+            "isEnabled": "yes",
+            "thresholds": "oops",
+            "notifications": 5
+        ]
+
+        for (key, value) in malformed {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+            object[key] = value
+            let data = try JSONSerialization.data(withJSONObject: object)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(HostConfig.self, from: data),
+                "a malformed present \(key) must be rejected, not silently defaulted"
+            )
+        }
+    }
+
+    func testHostConfigDefaultsAbsentLegacyFields() throws {
+        let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        for key in ["tier", "method", "port", "interval", "timeout", "thresholds", "isEnabled", "notifications"] {
+            object.removeValue(forKey: key)
+        }
+
+        let decoded = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+
+        XCTAssertNil(decoded.tier)
+        XCTAssertEqual(decoded.method, .tcp)
+        XCTAssertNil(decoded.port)
+        XCTAssertEqual(decoded.interval, .seconds(5))
+        XCTAssertEqual(decoded.timeout, .seconds(2))
+        XCTAssertEqual(decoded.thresholds, .defaults)
+        XCTAssertTrue(decoded.isEnabled)
+        XCTAssertEqual(decoded.notifications, .inherit)
+    }
+
     func testHostConfigRetainsInvalidDisplayColorWithoutTreatingItAsUsable() throws {
         let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
@@ -541,6 +621,42 @@ final class DomainBehaviorTests: XCTestCase {
 
         XCTAssertEqual(session.phase(at: startedAt.addingTimeInterval(13)), .live)
         XCTAssertEqual(session.phase(at: startedAt.addingTimeInterval(20)), .stale)
+    }
+
+    func testMonitorSessionUpdateTakesNewestArrivalEvenWhenClockStepsBack() {
+        let hostID = UUID()
+        let startedAt = Date(timeIntervalSince1970: 2_000)
+        let policy = MonitorSessionPolicy()
+        let first = PingResult.success(
+            hostID: hostID,
+            latency: .milliseconds(12),
+            timestamp: startedAt.addingTimeInterval(4)
+        )
+        let session = MonitorSessionState(
+            hostID: hostID,
+            duration: .oneMinute,
+            startedAt: startedAt,
+            latestResult: first,
+            policy: policy
+        )
+
+        // The probe loop is sequential: a completion stamped slightly
+        // earlier (wall clock stepped back) is still the newest sample and
+        // must not be rejected until the clock catches up.
+        let steppedBack = PingResult.success(
+            hostID: hostID,
+            latency: .milliseconds(15),
+            timestamp: startedAt.addingTimeInterval(2)
+        )
+        XCTAssertEqual(session.updating(with: steppedBack).latestResult?.id, steppedBack.id)
+
+        // A result for another host never enters this session.
+        let foreign = PingResult.success(
+            hostID: UUID(),
+            latency: .milliseconds(9),
+            timestamp: startedAt.addingTimeInterval(9)
+        )
+        XCTAssertEqual(session.updating(with: foreign).latestResult?.id, first.id)
     }
 
     func testMonitorSessionEndsAtSelectedDuration() {

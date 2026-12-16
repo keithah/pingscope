@@ -54,6 +54,71 @@ final class HTTPSRoundTripProbeClassificationTests: XCTestCase {
     }
 }
 
+final class HTTPSRoundTripFetcherValidationTests: XCTestCase {
+    private func response(statusCode: Int) -> HTTPURLResponse {
+        HTTPURLResponse(
+            url: URL(string: "https://example.com/")!,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil
+        )!
+    }
+
+    func testSuccessAndRedirectStatusCodesPassValidation() {
+        for code in [200, 204, 301, 399] {
+            XCTAssertNoThrow(
+                try URLSessionHTTPSRoundTripFetcher.validate(response(statusCode: code)),
+                "HTTP \(code) must count as healthy"
+            )
+        }
+    }
+
+    func testErrorStatusCodesThrowWithCode() {
+        for code in [400, 404, 500, 503] {
+            XCTAssertThrowsError(
+                try URLSessionHTTPSRoundTripFetcher.validate(response(statusCode: code))
+            ) { error in
+                XCTAssertEqual(error as? HTTPSRoundTripError, .httpStatus(code))
+            }
+        }
+    }
+
+    func testNonHTTPResponseThrows() {
+        let plain = URLResponse(
+            url: URL(string: "https://example.com/")!,
+            mimeType: nil,
+            expectedContentLength: 0,
+            textEncodingName: nil
+        )
+        XCTAssertThrowsError(try URLSessionHTTPSRoundTripFetcher.validate(plain)) { error in
+            XCTAssertEqual(error as? HTTPSRoundTripError, .nonHTTPResponse)
+        }
+    }
+}
+
+final class HTTPSRoundTripStatusFailureTests: XCTestCase {
+    private let host = HostConfig(displayName: "Site", address: "example.com", method: .https, port: 443)
+
+    func testHTTPStatusFailureKeepsCodeInNote() async {
+        let result = await HTTPSRoundTripProbe(
+            fetcher: ThrowingFetcher(error: HTTPSRoundTripError.httpStatus(500))
+        ).measure(host)
+
+        XCTAssertFalse(result.isSuccess)
+        XCTAssertEqual(result.failureReason, .unknown)
+        XCTAssertEqual(result.metadata.note, "HTTP 500 response")
+    }
+
+    func testNonHTTPResponseFailureNoteIsDescriptive() async {
+        let result = await HTTPSRoundTripProbe(
+            fetcher: ThrowingFetcher(error: HTTPSRoundTripError.nonHTTPResponse)
+        ).measure(host)
+
+        XCTAssertFalse(result.isSuccess)
+        XCTAssertEqual(result.metadata.note, "Non-HTTP response")
+    }
+}
+
 private struct ThrowingFetcher: HTTPSRoundTripFetching {
     let error: any Error
 

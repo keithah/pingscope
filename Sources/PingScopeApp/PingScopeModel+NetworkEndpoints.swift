@@ -91,6 +91,9 @@ extension PingScopeModel {
             DebugLog.write("starlink discovery failed removeMissing=\(removeMissing)")
         case .cancelled:
             DebugLog.write("starlink discovery cancelled removeMissing=\(removeMissing)")
+        case .timedOut:
+            // Slow dish, not a missing one: never remove the configured host.
+            DebugLog.write("starlink discovery timed out removeMissing=\(removeMissing)")
         }
     }
 

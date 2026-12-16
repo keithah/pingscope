@@ -111,7 +111,11 @@ final class PingScopeIOSHistoryLoaderTests: XCTestCase {
             range: .h1,
             now: now
         )
-        XCTAssertEqual(limited?.isCollecting, true)
+        // At the query limit the window is truncated (not "collecting"):
+        // it will never fill, so it is flagged separately.
+        XCTAssertEqual(limited?.isCollecting, false)
+        XCTAssertEqual(limited?.isTruncated, true)
+        XCTAssertEqual(late?.isTruncated, false)
     }
 
     func testHistoryRefreshPolicyNeverTurnsOperationalRefreshIntoRangedQuery() {

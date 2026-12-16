@@ -257,6 +257,7 @@ struct HostSettingsRow: View {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Delete host")
         }
         .controlSize(.small)
         .padding(.horizontal, 10)

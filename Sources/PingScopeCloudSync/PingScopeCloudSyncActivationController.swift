@@ -142,9 +142,13 @@ public actor PingScopeCloudSyncActivationController {
         guard generation == activationGeneration else {
             return currentPersistedState()
         }
+        // Manual enables (nil count) are the user's explicit preference: a
+        // transient failure parks the runtime but must not silently turn
+        // the preference off — that is reserved for repeated AUTOMATIC
+        // startup failures reaching the threshold.
         let reachedAutomaticFailureThreshold = automaticFailureCount.map {
             $0 >= maximumAutomaticStartFailures
-        } ?? true
+        } ?? false
         defaults.set(
             !reachedAutomaticFailureThreshold,
             forKey: PingScopeCloudSyncPreference.enabledKey

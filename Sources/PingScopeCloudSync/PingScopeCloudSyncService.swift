@@ -15,7 +15,10 @@ public typealias PingScopeCloudSyncAcceptedHostStateHandler = @Sendable (
     SharedHostStoreState
 ) async -> Void
 
-private actor CloudSyncHostVersionRegistry {
+/// Host version registry: LWW timestamps, configs, and tombstones.
+/// Internal (not private) so the supersede/clamp rules are directly
+/// testable — they are the guards that decide whether a local edit uploads.
+actor CloudSyncHostVersionRegistry {
     private static let defaultsKey = "PingScope.CloudSync.HostModifiedAt"
     private static let configDefaultsKey = "PingScope.CloudSync.HostConfig"
     private static let pendingDeletionDefaultsKey = "PingScope.CloudSync.PendingHostDeletions"
@@ -24,6 +27,15 @@ private actor CloudSyncHostVersionRegistry {
     private let onPersist: @Sendable () -> Void
     private var modifiedAtByID: [UUID: Date]
     private var configByID: [UUID: HostConfig]
+    /// Our-clock instant at which a REMOTE version was last accepted for a
+    /// host. Queued-upload guards compare against this instead of the
+    /// remote's `modifiedAt`: a peer's clock can be up to 300s ahead, and a
+    /// stored future timestamp would then make a local edit queued *after*
+    /// the acceptance look stale. Both sides of that comparison are our own
+    /// clock, so skew cannot order them. Not persisted: a queued upload
+    /// cannot survive a relaunch. Local uploads record their own queued
+    /// `modifiedAt`, which is also our clock.
+    private var remoteAcceptedAtByID: [UUID: Date]
     private var pendingDeletionIDs: Set<UUID>
     private var pendingSampleDeletionIDs: Set<UUID>
 
@@ -35,9 +47,20 @@ private actor CloudSyncHostVersionRegistry {
         self.defaults = defaults
         self.onPersist = onPersist
         let persisted = defaults.dictionary(forKey: Self.defaultsKey) as? [String: Double] ?? [:]
+        // Repair poisoned entries persisted before incoming-version clamping:
+        // a far-future stored timestamp makes the receiver's LWW comparison
+        // see every remote version as older, so no remote edit could ever be
+        // accepted again. Clamping to "now" at load restores a sane anchor;
+        // genuine peer-clock skew stays bounded by the accept-time clamp
+        // (now + 300s). The queued-upload guard does not read this value —
+        // it compares accept times on our own clock (see
+        // `remoteAcceptedAtByID`).
+        let loadedAt = Date()
         self.modifiedAtByID = Dictionary(uniqueKeysWithValues: persisted.compactMap { key, value in
-            UUID(uuidString: key).map { ($0, Date(timeIntervalSince1970: value)) }
+            guard let id = UUID(uuidString: key) else { return nil }
+            return (id, min(Date(timeIntervalSince1970: value), loadedAt))
         })
+        self.remoteAcceptedAtByID = [:]
         let persistedConfigs: [String: HostConfig]
         if let data = defaults.data(forKey: Self.configDefaultsKey) {
             let decoder = JSONDecoder()
@@ -63,7 +86,13 @@ private actor CloudSyncHostVersionRegistry {
         )
     }
 
-    func modifiedAt(for id: UUID) -> Date? { modifiedAtByID[id] }
+    func modifiedAt(for id: UUID) -> Date? {
+        // Clamp stored values too: entries persisted before incoming-version
+        // clamping may already carry a poisoned future timestamp.
+        modifiedAtByID[id].map { min($0, Date().addingTimeInterval(300)) }
+    }
+
+    func config(for id: UUID) -> HostConfig? { configByID[id] }
 
     func changedVersions(
         for hosts: [HostConfig],
@@ -71,6 +100,16 @@ private actor CloudSyncHostVersionRegistry {
     ) -> [CloudSyncHostVersion] {
         hosts.compactMap { host in
             guard !pendingDeletionIDs.contains(host.id), configByID[host.id] != host else { return nil }
+            // A queued upload captured before a newer REMOTE edit was
+            // accepted must not overwrite it. Compare accept times, both on
+            // our clock: comparing the remote's `modifiedAt` instead would
+            // drop local edits made *after* the acceptance whenever the
+            // peer's clock runs ahead (its timestamp sits in our future, so
+            // it out-ranks every edit we queue). Callers serialize local
+            // uploads, so a stale local snapshot cannot overtake a newer one.
+            if let remoteAcceptedAt = remoteAcceptedAtByID[host.id], remoteAcceptedAt > modifiedAt {
+                return nil
+            }
             return CloudSyncHostVersion(config: host, modifiedAt: modifiedAt)
         }
     }
@@ -83,15 +122,20 @@ private actor CloudSyncHostVersionRegistry {
         persist()
     }
 
-    func set(_ version: CloudSyncHostVersion) {
-        modifiedAtByID[version.config.id] = version.modifiedAt
-        configByID[version.config.id] = version.config
-        persist()
-    }
-
-    func set(_ versions: [CloudSyncHostVersion]) {
-        guard !versions.isEmpty else { return }
-        for version in versions {
+    /// Filters out versions superseded by a REMOTE version accepted while
+    /// this upload was in flight and records the survivors — in one isolated
+    /// step. Comparing and writing as separate actor calls would let a
+    /// remote update land between them and be overwritten by a comparison
+    /// made against stale state. The comparison uses the remote's accept
+    /// time (our clock), never its `modifiedAt`, so a peer running ahead
+    /// cannot make a later local edit look superseded.
+    func recordIfNotSuperseded(_ versions: [CloudSyncHostVersion]) {
+        let accepted = versions.filter { version in
+            guard let remoteAcceptedAt = remoteAcceptedAtByID[version.config.id] else { return true }
+            return remoteAcceptedAt <= version.modifiedAt
+        }
+        guard !accepted.isEmpty else { return }
+        for version in accepted {
             modifiedAtByID[version.config.id] = version.modifiedAt
             configByID[version.config.id] = version.config
         }
@@ -103,14 +147,17 @@ private actor CloudSyncHostVersionRegistry {
         confirmingDeletions deletionIDs: Set<UUID>
     ) {
         guard !versions.isEmpty || !deletionIDs.isEmpty else { return }
+        let acceptedAt = Date()
         for version in versions {
             modifiedAtByID[version.config.id] = version.modifiedAt
             configByID[version.config.id] = version.config
+            remoteAcceptedAtByID[version.config.id] = acceptedAt
         }
         for id in deletionIDs {
             pendingDeletionIDs.remove(id)
             modifiedAtByID[id] = nil
             configByID[id] = nil
+            remoteAcceptedAtByID[id] = nil
         }
         persist()
     }
@@ -119,6 +166,7 @@ private actor CloudSyncHostVersionRegistry {
         pendingDeletionIDs.remove(id)
         modifiedAtByID[id] = nil
         configByID[id] = nil
+        remoteAcceptedAtByID[id] = nil
         persist()
     }
 
@@ -195,6 +243,10 @@ private actor CloudSyncRemoteReceiver {
     }
 
     func apply(records: [CKRecord], deletions: [CloudSyncRemoteDeletion]) async {
+        // Defense in depth: only ever apply our own zone's changes, even if
+        // a database subscription delivers another zone's records.
+        let records = records.filter { $0.recordID.zoneID == PingScopeCloudKitModel.zoneID }
+        let deletions = deletions.filter { $0.recordID.zoneID == PingScopeCloudKitModel.zoneID }
         let sampleRecords = records.filter {
             $0.recordType == PingScopeCloudKitModel.RecordType.pingSample
         }
@@ -206,7 +258,14 @@ private actor CloudSyncRemoteReceiver {
             guard let id = UUID(uuidString: record.recordID.recordName) else { return true }
             return !pendingSampleDeletions.contains(id)
         }
-        try? await CloudSyncRemoteChangeApplier.apply(sampleRecords: visibleSampleRecords, to: historyStore)
+        do {
+            try await CloudSyncRemoteChangeApplier.apply(sampleRecords: visibleSampleRecords, to: historyStore)
+        } catch {
+            // The fetched-changes event is acknowledged on return, so a
+            // local apply failure cannot be retried by the engine; log it
+            // rather than silently dropping remote history.
+            DebugLog.write("CloudKit remote sample apply failed: \(cloudSyncErrorSummary(error))")
+        }
 
         var hostState = hostStore.load().state ?? SharedHostStoreState(hosts: [])
         let originalHostState = hostState
@@ -217,7 +276,11 @@ private actor CloudSyncRemoteReceiver {
         for record in records where record.recordType == PingScopeCloudKitModel.RecordType.monitoredHost {
             guard let remote = MonitoredHostRecordMapper.monitoredHost(from: record) else { continue }
             guard !(await versions.isPendingDeletion(remote.config.id)) else { continue }
-            let remoteVersion = CloudSyncHostVersion(config: remote.config, modifiedAt: remote.modifiedAt)
+            // Clamp future timestamps: a peer with a fast clock must not
+            // poison LWW permanently with a far-future modifiedAt that our
+            // registry then stores and re-uploads.
+            let clampedModifiedAt = min(remote.modifiedAt, Date().addingTimeInterval(300))
+            let remoteVersion = CloudSyncHostVersion(config: remote.config, modifiedAt: clampedModifiedAt)
             if let localConfig = hostsByID[remote.config.id] {
                 let localModifiedAt: Date
                 if let acceptedVersion = acceptedVersionsByID[localConfig.id] {
@@ -242,10 +305,17 @@ private actor CloudSyncRemoteReceiver {
         let sampleDeletionIDs = deletions
             .filter { $0.recordType == PingScopeCloudKitModel.RecordType.pingSample }
             .map(\.recordID)
-        try? await CloudSyncRemoteChangeApplier.deleteSampleRecordIDs(sampleDeletionIDs, from: historyStore)
-        let remotelyDeletedSampleIDs = sampleDeletionIDs.compactMap { UUID(uuidString: $0.recordName) }
-        if !remotelyDeletedSampleIDs.isEmpty {
-            await versions.confirmSampleDeletions(remotelyDeletedSampleIDs)
+        do {
+            try await CloudSyncRemoteChangeApplier.deleteSampleRecordIDs(sampleDeletionIDs, from: historyStore)
+            let remotelyDeletedSampleIDs = sampleDeletionIDs.compactMap { UUID(uuidString: $0.recordName) }
+            if !remotelyDeletedSampleIDs.isEmpty {
+                // Only clear tombstones after the local delete actually
+                // succeeded: clearing them on failure would leave the local
+                // row stuck with no retry (the engine will not redeliver).
+                await versions.confirmSampleDeletions(remotelyDeletedSampleIDs)
+            }
+        } catch {
+            DebugLog.write("CloudKit remote sample delete failed; tombstones kept: \(cloudSyncErrorSummary(error))")
         }
 
         let confirmedDeletionIDs = Set(deletions.compactMap { deletion -> UUID? in
@@ -519,7 +589,7 @@ public actor PingScopeCloudSyncService {
         let changedVersions = await versions.changedVersions(for: hosts, modifiedAt: modifiedAt)
         guard !changedVersions.isEmpty else { return }
         guard (try? await coordinator.upload(samples: [], hosts: changedVersions)) == true else { return }
-        await versions.set(changedVersions)
+        await versions.recordIfNotSuperseded(changedVersions)
     }
 
     private func uploadInitialHosts(_ hosts: [HostConfig]) async {
@@ -532,7 +602,9 @@ public actor PingScopeCloudSyncService {
             initialVersions.append(CloudSyncHostVersion(config: host, modifiedAt: modifiedAt))
         }
         guard (try? await coordinator.upload(samples: [], hosts: initialVersions)) == true else { return }
-        await versions.set(initialVersions)
+        // Same supersede guard as uploadHosts: a newer remote host version
+        // accepted during the upload await must not be regressed here.
+        await versions.recordIfNotSuperseded(initialVersions)
     }
 
     func samplesDidBecomeDurable() {
@@ -567,8 +639,15 @@ public actor PingScopeCloudSyncService {
     private func flushSampleDrain() async -> Bool {
         guard isSyncEnabled else { return false }
         requestSampleDrain()
-        while let task = drainTask {
+        // Chase restarts spawned by fresh durable signals during the flush
+        // (they carry newer samples the caller expects included), but bound
+        // the chase: a producer faster than the drain must not keep
+        // setEnabled/uploadSamples waiting forever.
+        var generations = 0
+        while let task = drainTask, generations < 4 {
             await task.value
+            generations += 1
+            if lastDrainReachedEmptyQueue { break }
         }
         return lastDrainReachedEmptyQueue
     }
@@ -923,6 +1002,14 @@ public actor PingScopeCloudSyncService {
 
     private func uploadHostDeletion(_ id: UUID) async -> Bool {
         await uploadHostDeletions([id])
+    }
+
+    /// Durably records a host tombstone without attempting the CloudKit
+    /// upload, so a deletion queued behind in-flight uploads survives a quit
+    /// (the cloud record would otherwise resurrect the host on the next
+    /// fetch). `deleteHost` re-marks idempotently before uploading.
+    public func markHostDeletion(_ id: UUID) async {
+        await versions.markPendingDeletion(id)
     }
 
     public func deleteHost(id: UUID) async {

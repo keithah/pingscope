@@ -48,14 +48,30 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     private let defaults: UserDefaults
     private let defaultHosts: [HostConfig]
     private let sharedStore: UserDefaultsSharedHostStore
+    private let migratesFromStandard: Bool
+    private let legacyDefaults: UserDefaults
     private let hostScopeKey = "PingScope.iOS.hostScope"
     private var lastObservedSharedState: SharedHostStoreState?
 
-    public init(defaults: UserDefaults = .standard, defaultHosts: [HostConfig] = PingScopeIOSHostStore.defaultHosts) {
+    public init(
+        defaults: UserDefaults = .standard,
+        defaultHosts: [HostConfig] = PingScopeIOSHostStore.defaultHosts,
+        migratesFromStandard: Bool = false,
+        legacyDefaults: UserDefaults = .standard
+    ) {
         self.defaults = defaults
+        self.migratesFromStandard = migratesFromStandard
+        self.legacyDefaults = legacyDefaults
         sharedStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
         let sanitizedDefaults = HostConfig.sanitizedHosts(defaultHosts)
         self.defaultHosts = sanitizedDefaults.isEmpty ? BuildFlavor.appStore.normalizedHosts(HostConfig.defaultHosts()) : sanitizedDefaults
+    }
+
+    /// Hosts as stored, without any load side effects (no default seeding).
+    /// For intent/extension processes that must not write another suite.
+    public func loadHostsReadOnly() -> [HostConfig] {
+        guard let state = sharedStore.load().state else { return [] }
+        return HostConfig.sanitizedHosts(state.hosts)
     }
 
     public func load() -> PingScopeIOSHostState {
@@ -158,6 +174,32 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         // newer app version, or transiently corrupt) must be left intact, or
         // the user's saved hosts would be destroyed on the first failed read.
         if loaded.source == .missing {
+            // One-time migration from the legacy .standard suite (hosts used
+            // to live there, unreachable from intent/extension processes).
+            // An unreadable legacy blob must NOT be stranded by seeding
+            // defaults into the new suite: return defaults unpersisted and
+            // leave the legacy blob intact for recovery (mirrors the
+            // .unreadable handling above).
+            let legacyResult = UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load()
+            if migratesFromStandard, legacyResult.source == .unreadable {
+                return (defaultHosts, nil, nil)
+            }
+            if migratesFromStandard,
+               let legacyState = legacyResult.state {
+                let legacyHosts = HostConfig.sanitizedHosts(legacyState.hosts)
+                if !legacyHosts.isEmpty {
+                    let migrated = SharedHostStoreState(
+                        hosts: legacyHosts,
+                        primaryHostID: legacyState.primaryHostID,
+                        selectedHostID: legacyState.selectedHostID
+                    )
+                    try? sharedStore.save(migrated)
+                    if let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
+                        defaults.set(legacyScope, forKey: hostScopeKey)
+                    }
+                    return (legacyHosts, migrated.primaryHostID, migrated.selectedHostID)
+                }
+            }
             do {
                 try sharedStore.save(
                     SharedHostStoreState(hosts: defaultHosts, selectedHostID: defaultHosts.first?.id)

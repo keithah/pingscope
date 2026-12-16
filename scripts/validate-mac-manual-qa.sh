@@ -35,6 +35,9 @@ require_overlay() {
 }
 
 cleanup_fullscreen_app() {
+  if type restore_pingscope_defaults >/dev/null 2>&1; then
+    restore_pingscope_defaults
+  fi
   osascript <<'APPLESCRIPT' >/dev/null 2>&1 || true
 tell application "System Events"
   if exists process "TextEdit" then
@@ -51,6 +54,9 @@ APPLESCRIPT
 }
 
 osascript -e 'tell application "System Events" to if not UI elements enabled then error "Accessibility is not enabled for this terminal"'
+
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+snapshot_pingscope_defaults
 
 trap cleanup_fullscreen_app EXIT
 

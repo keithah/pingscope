@@ -43,6 +43,8 @@ deploy/sign-notarize.sh \
   --version 0.1.0 \
   --app "/private/tmp/artifacts/PingScope.app" \
   --sign-app "Developer ID Application: <Your Name> (<TEAMID>)" \
+  --provisioning-profile "/path/to/PingScope DeveloperID.provisionprofile" \
+  --widget-provisioning-profile "/path/to/PingScope Widget DeveloperID.provisionprofile" \
   --notary-profile "NotarytoolProfile"
 ```
 

@@ -160,7 +160,7 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         XCTAssertNil(decoded.location)
     }
 
-    func testPingSampleDecodeUsesDefaultsForPartialRecord() throws {
+    func testPingSampleDecodeRejectsPartialRecordMissingCoreFields() throws {
         let id = UUID()
         let hostID = UUID()
         let timestamp = Date(timeIntervalSince1970: 6_000)
@@ -171,12 +171,18 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         record[PingScopeCloudKitModel.PingSampleField.hostID] = hostID.uuidString as CKRecordValue
         record[PingScopeCloudKitModel.PingSampleField.timestamp] = timestamp as CKRecordValue
 
+        // Missing address/method (core fields every writer emits): reject
+        // instead of fabricating a TCP sample at an empty address.
+        XCTAssertNil(PingSampleRecordMapper.pingResult(from: record))
+
+        record[PingScopeCloudKitModel.PingSampleField.address] = "example.com" as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.method] = PingMethod.tcp.rawValue as CKRecordValue
         let decoded = try XCTUnwrap(PingSampleRecordMapper.pingResult(from: record))
 
         XCTAssertEqual(decoded.id, id)
         XCTAssertEqual(decoded.hostID, hostID)
         XCTAssertEqual(decoded.timestamp, timestamp)
-        XCTAssertEqual(decoded.address, "")
+        XCTAssertEqual(decoded.address, "example.com")
         XCTAssertEqual(decoded.method, .tcp)
         XCTAssertNil(decoded.port)
         XCTAssertNil(decoded.latency)
@@ -186,6 +192,23 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         XCTAssertNil(decoded.networkInterface)
         XCTAssertNil(decoded.networkName)
         XCTAssertFalse(decoded.isVPN)
+    }
+
+    func testPingSampleDecodeRejectsUnknownMethodAndFailureReason() {
+        let id = UUID()
+        let record = CKRecord(
+            recordType: PingScopeCloudKitModel.RecordType.pingSample,
+            recordID: CKRecord.ID(recordName: id.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        )
+        record[PingScopeCloudKitModel.PingSampleField.hostID] = UUID().uuidString as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.timestamp] = Date(timeIntervalSince1970: 6_000) as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.address] = "example.com" as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.method] = "carrier-pigeon" as CKRecordValue
+        XCTAssertNil(PingSampleRecordMapper.pingResult(from: record))
+
+        record[PingScopeCloudKitModel.PingSampleField.method] = PingMethod.tcp.rawValue as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.failureReason] = "exploded" as CKRecordValue
+        XCTAssertNil(PingSampleRecordMapper.pingResult(from: record))
     }
 
     func testPingSampleDecodeRejectsMissingRequiredFields() {

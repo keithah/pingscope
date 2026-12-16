@@ -26,6 +26,7 @@ final class HostConfigPersistence {
     private var preservesUndecodableData = false
     private var pendingMigratedPrimaryID: UUID?
     private let seededDefaultsKey = "didSeedDefaultHosts"
+    static let cloudflareMigrationKey = "didMigrateCloudflareTCPToHTTPS"
     static let undecodableBackupKey = "hostConfigsUndecodableBackup"
     static let movedPrimaryOffGatewayKey = "didMovePrimaryOffDefaultGateway"
 
@@ -132,6 +133,17 @@ final class HostConfigPersistence {
             return nil
         }
         lastPersistedHostState = hostState
+        // One-time migration gate: the FIRST successful save latches it,
+        // whether or not this launch carried a legacy host to migrate (a
+        // host synced from another device was already migrated there; a
+        // legacy shape deliberately re-added later must stay as configured).
+        // A save that still carries the legacy host leaves the gate open, so
+        // the next launch's migration run rewrites it to HTTPS; the gate
+        // latches only once no legacy-shape host remains.
+        if !defaults.bool(forKey: Self.cloudflareMigrationKey),
+           !HostConfigMigrator().requiresMigration(resolved.hosts) {
+            defaults.set(true, forKey: Self.cloudflareMigrationKey)
+        }
         // Only a save that still carries the moved primary completes the
         // migration; a reconcile that restored the router leaves it to retry.
         if let migratedID = pendingMigratedPrimaryID, resolved.primaryHostID == migratedID {
@@ -174,7 +186,13 @@ final class HostConfigPersistence {
     }
 
     private func migrateExistingHosts(_ hosts: [HostConfig], logger: (String) -> Void) -> [HostConfig] {
-        var migratedHosts = HostConfigMigrator().migrate(hosts)
+        let migrator = HostConfigMigrator()
+        var migratedHosts = hosts
+        if !defaults.bool(forKey: Self.cloudflareMigrationKey) {
+            // Runs only until the first successful save latches the gate.
+            migratedHosts = migrator.migrate(hosts)
+        }
+        var legacyWriteSucceeded = true
         if shouldAddGoogleDNSLegacyDefault(to: migratedHosts) {
             let googleDNS = HostConfig.sanitizedHosts(
                 BuildFlavor.current.normalizedHosts([.defaultGoogleDNS])
@@ -185,11 +203,14 @@ final class HostConfigPersistence {
                     try defaults.setHostConfigs(migratedHosts)
                     logger("added Google DNS to legacy default host set")
                 } catch {
+                    legacyWriteSucceeded = false
                     logger("legacy Google DNS default encode failed; using in-memory host error=\(error.localizedDescription)")
                 }
             }
         }
-        defaults.set(true, forKey: seededDefaultsKey)
+        if legacyWriteSucceeded {
+            defaults.set(true, forKey: seededDefaultsKey)
+        }
         return migratedHosts
     }
 

@@ -145,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 defer: false
             )
             window.title = "PingScope Settings"
+            window.minSize = NSSize(width: 680, height: 500)
             PingScopePrimaryWindowConfiguration.apply(to: window)
             window.delegate = self
             window.contentView = NSHostingView(rootView: view)
@@ -207,6 +208,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             overlayController = NSWindowController(window: window)
         }
         model.overlayVisible = true
+        // Refresh before showing: tick-driven refreshes skip the hidden
+        // overlay, so without this it displays the previous host/latency
+        // until the next probe snapshot lands.
+        overlayViewModel.refresh()
         applyOverlayBehavior()
         constrainOverlayToVisibleScreen()
         overlayController?.showWindow(nil)
@@ -234,6 +239,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             minVisible: CGSize(width: 60, height: 24)
         ) else { return }
         DebugLog.write("overlay frame off-screen; constrained to \(frame)")
+        // Cancel any pending debounced persist of the pre-clamp frame, or it
+        // would fire after this write and restore the off-screen frame.
+        model.cancelPendingOverlayFramePersist()
         window.setFrame(frame, display: true)
         model.overlayFrame = frame
         UITestingEnvironment.defaults.overlayFrame = frame
@@ -247,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func resetOverlayFrame() {
+        model.cancelPendingOverlayFramePersist()
         let frame = NSRect(x: 80, y: 620, width: 240, height: 96)
         model.overlayFrame = frame
         overlayController?.window?.setFrame(frame, display: true)
@@ -625,9 +634,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Windows that can hold keyboard focus; the overlay never becomes key.
+    /// Windows that can hold keyboard focus. The overlay is key-capable
+    /// (keyboard access to its controls), so it counts too: otherwise closing
+    /// the status popover after the user clicks the overlay would treat the
+    /// overlay as "no other window" and hand focus back to the previous app.
     private var hasVisiblePrimaryWindow: Bool {
-        detachedPopoverWindow?.isVisible == true
+        overlayController?.window?.isVisible == true
+            || detachedPopoverWindow?.isVisible == true
             || settingsWindowController?.window?.isVisible == true
             || historyWindowController?.window?.isVisible == true
     }

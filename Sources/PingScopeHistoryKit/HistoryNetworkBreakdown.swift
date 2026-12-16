@@ -174,10 +174,9 @@ public struct HistoryNetworkCardPresentation: Equatable, Sendable, Identifiable 
     }
 
     private static func boundedSamples(_ samples: [PingResult], limit: Int) -> [PingResult] {
-        guard samples.count > limit, limit > 1 else { return samples }
-        return (0..<limit).map { index in
-            samples[index * (samples.count - 1) / (limit - 1)]
-        }
+        // Min/max-preserving sampler shared with session sparklines; the old
+        // stride version also returned ALL samples when limit <= 1.
+        minMaxBoundedSamples(samples, limit: limit)
     }
 }
 

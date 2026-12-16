@@ -148,6 +148,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         guard normalizedCapacity != capacity else { return }
 
         let retainedElements = Array(elements.suffix(normalizedCapacity))
+        droppedCount += storedCount - retainedElements.count
         capacity = normalizedCapacity
         storage = Array(repeating: nil, count: capacity)
         startIndex = 0
@@ -167,8 +168,18 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let decodedCapacity = try container.decode(Int.self, forKey: .capacity)
         let decodedElements = try container.decode([Element].self, forKey: .elements)
+        // A corrupt/hostile payload must not allocate `capacity` slots
+        // blindly (capacity == Int.max traps/OOMs). Bound it relative to
+        // what was actually persisted.
+        guard decodedCapacity <= 1_000_000 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .capacity,
+                in: container,
+                debugDescription: "BoundedBuffer capacity \(decodedCapacity) exceeds maximum"
+            )
+        }
         self.init(elements: decodedElements, capacity: decodedCapacity)
-        self.droppedCount = try container.decodeIfPresent(Int.self, forKey: .droppedCount) ?? 0
+        self.droppedCount = max(0, (try container.decodeIfPresent(Int.self, forKey: .droppedCount)) ?? 0)
     }
 
     public func encode(to encoder: any Encoder) throws {

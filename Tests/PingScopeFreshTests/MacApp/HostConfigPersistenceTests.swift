@@ -34,6 +34,68 @@ final class HostConfigPersistenceTests: XCTestCase {
         XCTAssertNotNil(defaults.data(forKey: SharedHostStoreKeys.macHosts))
     }
 
+    func testCloudflareMigrationGateLatchesAfterFirstSuccessfulSaveWithoutLegacyHost() throws {
+        let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let hosts = [HostConfig(id: UUID(), displayName: "Quad9", address: "9.9.9.9")]
+        let persistence = HostConfigPersistence(defaults: defaults)
+        _ = persistence.loadInitialConfiguration { _ in }
+
+        persistence.persist(
+            RuntimeSnapshot(hosts: hosts, primaryHostID: hosts[0].id, healthByHost: [:], samplesByHost: [:])
+        ) { _ in }
+
+        // No legacy host ever existed, yet the first successful save must
+        // latch the one-time gate so a deliberate re-add is never rewritten.
+        XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
+    }
+
+    func testLegacyCloudflareHostMigratesOnceAndReAddedTCPStaysTCP() throws {
+        let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let legacy = HostConfig(
+            id: UUID(),
+            displayName: "Cloudflare DNS",
+            address: "1.1.1.1",
+            method: .tcp,
+            port: 443
+        )
+        try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS).save(
+            SharedHostStoreState(hosts: [legacy], primaryHostID: legacy.id)
+        )
+        let persistence = HostConfigPersistence(defaults: defaults)
+
+        let loaded = persistence.loadInitialConfiguration { _ in }
+        XCTAssertEqual(loaded.hosts.first?.method, .https, "legacy TCP host must migrate on load")
+        persistence.persist(
+            RuntimeSnapshot(
+                hosts: loaded.hosts,
+                primaryHostID: loaded.primaryHostID,
+                healthByHost: [:],
+                samplesByHost: [:]
+            )
+        ) { _ in }
+        XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
+
+        // A legacy-shaped host deliberately saved after the latch (as if
+        // re-added by hand) keeps its TCP configuration: the gate is one-time.
+        let readded = [HostConfig(
+            id: UUID(),
+            displayName: "Cloudflare DNS",
+            address: "1.1.1.1",
+            method: .tcp,
+            port: 443
+        )]
+        try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS).save(
+            SharedHostStoreState(hosts: readded, primaryHostID: readded[0].id)
+        )
+        let secondPersistence = HostConfigPersistence(defaults: defaults)
+        let reloaded = secondPersistence.loadInitialConfiguration { _ in }
+        XCTAssertEqual(reloaded.hosts.first?.method, .tcp)
+    }
+
     func testPersistedDefaultGatewayPrimaryMovesToInternetHostOnce() throws {
         let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

@@ -122,6 +122,36 @@ window_bounds() {
 
 osascript -e 'tell application "System Events" to if not UI elements enabled then error "Accessibility is not enabled for this terminal"'
 
+# Snapshot real defaults + debug log; both are restored on exit.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+snapshot_pingscope_defaults
+PINGSCOPE_SMOKE_LOG_BACKUP=""
+if [[ -f "$LOG_PATH" ]]; then
+  PINGSCOPE_SMOKE_LOG_BACKUP="$(mktemp)"
+  cp "$LOG_PATH" "$PINGSCOPE_SMOKE_LOG_BACKUP"
+fi
+restore_smoke_state() {
+  restore_pingscope_defaults
+  if [[ -n "${PINGSCOPE_SMOKE_LOG_BACKUP:-}" ]]; then
+    # Stop the app first: its open debug-log handle seeks only on open, so
+    # copying the backup over a file it holds open lets the next write
+    # overwrite restored entries from the retained offset.
+    pkill -x PingScope 2>/dev/null || true
+    for _ in {1..30}; do
+      if ! pgrep -x PingScope >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+    if cp "$PINGSCOPE_SMOKE_LOG_BACKUP" "$LOG_PATH" 2>/dev/null; then
+      rm -f "$PINGSCOPE_SMOKE_LOG_BACKUP"
+    else
+      echo "WARN: debug-log restore failed; backup kept at ${PINGSCOPE_SMOKE_LOG_BACKUP}" >&2
+    fi
+  fi
+}
+trap restore_smoke_state EXIT
+
 rm -f "$LOG_PATH"
 pkill -x PingScope 2>/dev/null || true
 for _ in {1..30}; do

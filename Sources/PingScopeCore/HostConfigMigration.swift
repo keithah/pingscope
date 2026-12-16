@@ -13,9 +13,13 @@ public struct HostConfigMigrator: Sendable {
     public func migrate(_ hosts: [HostConfig]) -> [HostConfig] {
         hosts.map(migrate)
     }
+
+    public func requiresMigration(_ hosts: [HostConfig]) -> Bool {
+        hosts.contains { $0.isLegacyDefaultInternetTCPHost }
+    }
 }
 
-private extension HostConfig {
+extension HostConfig {
     var isLegacyDefaultInternetTCPHost: Bool {
         displayName == "Cloudflare DNS"
             && address == "1.1.1.1"

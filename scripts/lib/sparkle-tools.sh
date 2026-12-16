@@ -19,8 +19,22 @@ find_sparkle_tool() {
     [[ -x "${tool}" ]] && { printf '%s' "${tool}"; return 0; }
   done
 
-  tool=$(find .build -path "*/SourcePackages/artifacts/sparkle/Sparkle/bin/${tool_name}" -type f -perm -111 -print -quit 2>/dev/null || true)
-  [[ -n "${tool}" && -x "${tool}" ]] && { printf '%s' "${tool}"; return 0; }
+  # Fallback discovery must be unambiguous: picking the first hit in
+  # filesystem order among several Sparkle copies would make the signing
+  # tool nondeterministic on a well-used machine.
+  local candidates
+  candidates=$(find .build -path "*/SourcePackages/artifacts/sparkle/Sparkle/bin/${tool_name}" -type f -perm -111 -print 2>/dev/null | sort -u || true)
+  if [[ -n "${candidates}" ]]; then
+    local count
+    count=$(printf '%s\n' "${candidates}" | wc -l | tr -d ' ')
+    if [[ "${count}" -gt 1 ]]; then
+      echo "Multiple ${tool_name} candidates found; set ${env_name} explicitly:" >&2
+      printf '%s\n' "${candidates}" >&2
+      return 1
+    fi
+    tool="${candidates}"
+    [[ -x "${tool}" ]] && { printf '%s' "${tool}"; return 0; }
+  fi
 
   return 1
 }

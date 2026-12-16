@@ -199,15 +199,17 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
             PingScopeIOSHistoryLocationFixCandidate(
                 latitude: location.coordinate.latitude,
                 longitude: location.coordinate.longitude,
-                horizontalAccuracy: location.horizontalAccuracy
+                horizontalAccuracy: location.horizontalAccuracy,
+                timestamp: location.timestamp
             )
         }
-        let previous = snapshotStore.snapshot().fix
-        let fix = PingScopeIOSHistoryLocationFixReducer.latestValidFix(
+        let current = snapshotStore.snapshot()
+        let resolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
             from: candidates,
-            preserving: previous
+            preserving: current.fix,
+            preservingTimestamp: current.fixTimestamp
         )
-        snapshotStore.updateFix(fix)
+        snapshotStore.updateFix(resolved.fix, timestamp: resolved.timestamp)
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {

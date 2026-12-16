@@ -6,35 +6,35 @@ import PingScopeObjCExceptionBoundary
 import Security
 #endif
 
+/// Error summary safe for logs/status: CKError code only, no server/record
+/// payloads from full error descriptions in the shareable debug log.
+func cloudSyncErrorSummary(_ error: Error) -> String {
+    if let ckError = error as? CKError {
+        return "CKError code=\(ckError.code.rawValue)"
+    }
+    if let boundaryError = error as? CloudSyncBoundaryError {
+        switch boundaryError {
+        case .inactive: return "inactive"
+        case .missingContainerEntitlement(let containerID): return "missingContainerEntitlement(\(containerID))"
+        case .accountStatusTimedOut: return "accountStatusTimedOut"
+        }
+    }
+    // True NSError instances only: Swift enums bridge to NSError on cast
+    // (and Mirror still reports them as enums), and those should fall
+    // through to the case-name path below.
+    if Mirror(reflecting: error).displayStyle != .enum,
+       let nsError = error as? NSError {
+        return "NSError domain=\(nsError.domain) code=\(nsError.code)"
+    }
+    // Case-name only (strip any associated-value payload).
+    let description = String(describing: error)
+    return String(description.split(separator: "(").first ?? Substring(description))
+}
+
 enum CloudSyncBoundaryError: Error, Equatable {
     case inactive
     case missingContainerEntitlement(String)
     case accountStatusTimedOut
-}
-
-private enum CloudKitAccountStatusOutcome: @unchecked Sendable {
-    case status(CKAccountStatus)
-    case failure(Error)
-    case timedOut
-    case cancelled
-}
-
-private actor CloudKitAccountStatusRace {
-    private var outcome: CloudKitAccountStatusOutcome?
-    private var waiters: [CheckedContinuation<CloudKitAccountStatusOutcome, Never>] = []
-
-    func finish(_ outcome: CloudKitAccountStatusOutcome) {
-        guard self.outcome == nil else { return }
-        self.outcome = outcome
-        let waiters = waiters
-        self.waiters.removeAll()
-        waiters.forEach { $0.resume(returning: outcome) }
-    }
-
-    func value() async -> CloudKitAccountStatusOutcome {
-        if let outcome { return outcome }
-        return await withCheckedContinuation { waiters.append($0) }
-    }
 }
 
 struct CloudKitEngineHandle: Hashable, Sendable {
@@ -227,38 +227,16 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
     private func accountStatusWithTimeout(
         _ operation: @escaping @Sendable () async throws -> CKAccountStatus
     ) async throws -> CKAccountStatus {
-        let race = CloudKitAccountStatusRace()
-        let operationTask = Task {
-            do {
-                await race.finish(.status(try await operation()))
-            } catch is CancellationError {
-                await race.finish(.cancelled)
-            } catch {
-                await race.finish(.failure(error))
-            }
-        }
-        let timeout = accountStatusTimeout
-        let timeoutTask = Task {
-            do {
-                try await Task.sleep(for: timeout)
-                await race.finish(.timedOut)
-            } catch {
-                // The operation completed or the caller cancelled.
-            }
-        }
-        let outcome = await withTaskCancellationHandler {
-            await race.value()
-        } onCancel: {
-            operationTask.cancel()
-            timeoutTask.cancel()
-            Task { await race.finish(.cancelled) }
-        }
-        operationTask.cancel()
-        timeoutTask.cancel()
+        // Shared timeout race: synchronous cancellation claiming, bounded
+        // join of both children, so a hung container call cannot pin enable.
+        let outcome: TimeoutRaceOutcome<CKAccountStatus> = await TimeoutRace.run(
+            accountStatusTimeout,
+            operation: { try await operation() }
+        )
         switch outcome {
-        case let .status(status): return status
-        case let .failure(error): throw error
-        case .timedOut: throw CloudSyncBoundaryError.accountStatusTimedOut
+        case let .success(status): return status
+        case let .failure(failure): throw failure.error
+        case .timeout: throw CloudSyncBoundaryError.accountStatusTimedOut
         case .cancelled: throw CancellationError()
         }
     }
@@ -505,7 +483,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             try await engineHost.fetchChanges(on: engineHandle)
             DebugLog.write("CloudKit engine startup finished fetching changes")
         } catch {
-            DebugLog.write("CloudKit engine startup failed: \(error)")
+            DebugLog.write("CloudKit engine startup failed: \(cloudSyncErrorSummary(error))")
             await engineHost.cancelOperations(on: engineHandle)
             engineHost.releaseEngine(engineHandle)
             // A newer start() may have installed its own handle while this
@@ -522,7 +500,31 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         guard resourcesInitialized else { return }
         let completedDeferredCancellation: Bool
         if let delegate {
-            completedDeferredCancellation = await delegate.awaitDeferredCancellation()
+            // Bounded via the shared race: a hung engine cancellation must
+            // not hang disable or recovery forever, and both children are
+            // cancelled and joined (the hand-rolled pair leaked whichever
+            // lost). On timeout we proceed to cancelOperations and release.
+            let outcome = await TimeoutRace.run(.seconds(5)) {
+                await delegate.awaitDeferredCancellation()
+            }
+            switch outcome {
+            case .success(let completed):
+                completedDeferredCancellation = completed
+                if !completed {
+                    DebugLog.write("CloudKit deferred cancellation did not complete; proceeding with force cancel")
+                }
+            case .timeout:
+                completedDeferredCancellation = false
+                DebugLog.write("CloudKit deferred cancellation timed out; proceeding with force cancel")
+            case .cancelled:
+                completedDeferredCancellation = false
+                DebugLog.write("CloudKit deferred cancellation was cancelled; proceeding with force cancel")
+            case .failure(let failure):
+                completedDeferredCancellation = false
+                DebugLog.write(
+                    "CloudKit deferred cancellation failed: \(cloudSyncErrorSummary(failure.error)); proceeding with force cancel"
+                )
+            }
         } else {
             completedDeferredCancellation = false
         }
@@ -532,7 +534,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         do {
             try await tearDownSubscriptions()
         } catch {
-            DebugLog.write("CloudKit subscription teardown failed: \(error.localizedDescription)")
+            DebugLog.write("CloudKit subscription teardown failed: \(cloudSyncErrorSummary(error))")
         }
         if let engineHandle {
             engineHost.releaseEngine(engineHandle)

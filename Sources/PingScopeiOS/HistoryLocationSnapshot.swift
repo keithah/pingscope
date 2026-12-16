@@ -5,6 +5,9 @@ public struct PingScopeIOSHistoryLocationSnapshot: Equatable, Sendable {
     public var isTaggingEnabled: Bool
     public var isAuthorized: Bool
     public var fix: SampleLocation?
+    /// When `fix` was obtained. Nil = unknown age (legacy paths attach as
+    /// before); the enricher only stamps fixes within a freshness window.
+    public var fixTimestamp: Date?
     public var networkInterface: String?
     public var networkName: String?
     public var isVPN: Bool
@@ -13,6 +16,7 @@ public struct PingScopeIOSHistoryLocationSnapshot: Equatable, Sendable {
         isTaggingEnabled: Bool = false,
         isAuthorized: Bool = false,
         fix: SampleLocation? = nil,
+        fixTimestamp: Date? = nil,
         networkInterface: String? = nil,
         networkName: String? = nil,
         isVPN: Bool = false
@@ -20,6 +24,7 @@ public struct PingScopeIOSHistoryLocationSnapshot: Equatable, Sendable {
         self.isTaggingEnabled = isTaggingEnabled
         self.isAuthorized = isAuthorized
         self.fix = fix
+        self.fixTimestamp = fixTimestamp
         self.networkInterface = networkInterface
         self.networkName = networkName
         self.isVPN = isVPN
@@ -50,7 +55,17 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     }
 
     public func updateFix(_ fix: SampleLocation?) {
-        lock.withLock { value.fix = fix }
+        lock.withLock {
+            value.fix = fix
+            if fix == nil { value.fixTimestamp = nil }
+        }
+    }
+
+    public func updateFix(_ fix: SampleLocation?, timestamp: Date?) {
+        lock.withLock {
+            value.fix = fix
+            value.fixTimestamp = timestamp
+        }
     }
 
     public func updateNetwork(interface: String?, name: String?, isVPN: Bool) {
@@ -106,8 +121,15 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
 
             // A coordinate is only attached when tagging is enabled, authorized,
             // and a fix is available; otherwise only the network label is stamped.
+            // Stale fixes (older than 5 minutes at sample time) are not stamped:
+            // after travel they would pin current samples to an old coordinate.
+            let fixIsFresh = current.fixTimestamp.map {
+                let age = result.timestamp.timeIntervalSince($0)
+                return age >= -60 && age <= 300
+            } ?? true
             if current.isTaggingEnabled,
                current.isAuthorized,
+               fixIsFresh,
                let fix = current.fix,
                let location = SampleLocation(
                    latitude: fix.latitude,
@@ -128,11 +150,13 @@ public struct PingScopeIOSHistoryLocationFixCandidate: Equatable, Sendable {
     public var latitude: Double
     public var longitude: Double
     public var horizontalAccuracy: Double?
+    public var timestamp: Date?
 
-    public init(latitude: Double, longitude: Double, horizontalAccuracy: Double? = nil) {
+    public init(latitude: Double, longitude: Double, horizontalAccuracy: Double? = nil, timestamp: Date? = nil) {
         self.latitude = latitude
         self.longitude = longitude
         self.horizontalAccuracy = horizontalAccuracy
+        self.timestamp = timestamp
     }
 }
 
@@ -141,16 +165,24 @@ public enum PingScopeIOSHistoryLocationFixReducer {
         from candidates: [PingScopeIOSHistoryLocationFixCandidate],
         preserving previous: SampleLocation?
     ) -> SampleLocation? {
+        latestValidFixWithTimestamp(from: candidates, preserving: previous).fix
+    }
+
+    public static func latestValidFixWithTimestamp(
+        from candidates: [PingScopeIOSHistoryLocationFixCandidate],
+        preserving previous: SampleLocation?,
+        preservingTimestamp: Date? = nil
+    ) -> (fix: SampleLocation?, timestamp: Date?) {
         for candidate in candidates.reversed() {
             if let fix = SampleLocation(
                 latitude: candidate.latitude,
                 longitude: candidate.longitude,
                 horizontalAccuracy: candidate.horizontalAccuracy
             ) {
-                return fix
+                return (fix, candidate.timestamp)
             }
         }
-        return previous
+        return (previous, preservingTimestamp)
     }
 }
 

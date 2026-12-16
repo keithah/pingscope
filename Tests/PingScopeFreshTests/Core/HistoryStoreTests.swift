@@ -1089,6 +1089,60 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(text.contains("Timed out  Failed"))
     }
 
+    func testHistoryExporterJSONStripsLocationAndSSIDButKeepsNormalizedInterfaceAndVPN() throws {
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        let location = SampleLocation(latitude: 37.7749, longitude: -122.4194, horizontalAccuracy: 10, networkName: "HomeWiFi", networkInterface: "en0")
+        let sample = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(12),
+            timestamp: Date(timeIntervalSince1970: 2_000),
+            location: location,
+            networkInterface: "wifi",
+            networkName: "HomeWiFi",
+            isVPN: true
+        ).withHostMetadata(from: host)
+
+        let jsonData = try HistoryExporter.data(samples: [sample], host: host, format: .json)
+        let json = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+        XCTAssertFalse(json.contains("37.7749"), "JSON export must not leak precise latitude")
+        XCTAssertFalse(json.contains("-122.4194"), "JSON export must not leak precise longitude")
+        XCTAssertFalse(json.contains("HomeWiFi"), "JSON export must not leak SSID")
+        // By design the normalized interface category and VPN flag are kept:
+        // they are coarse labels, not raw interface names (the raw name is
+        // normalized at sample construction, e.g. en0 -> other).
+        XCTAssertTrue(json.contains("\"networkInterface\" : \"wifi\""))
+        XCTAssertTrue(json.contains("\"isVPN\" : true"))
+        // Sanity: the sample itself is present.
+        XCTAssertTrue(json.contains("\"latency\""))
+    }
+
+    func testHistoryExporterEscapesCSVFormulaCellsWithLeadingWhitespaceAndKeepsNumbers() {
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        let samples = [
+            PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(-12),
+                timestamp: Date(timeIntervalSince1970: 1_000),
+                metadata: ProbeMetadata(note: " =cmd")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_001),
+                metadata: ProbeMetadata(note: "\u{FEFF}@x")
+            ).withHostMetadata(from: host)
+        ]
+
+        let csv = HistoryExporter.csv(samples: samples, host: host)
+
+        // Leading space before a formula must still be neutralized; negative
+        // numbers must stay plain numbers (no leading apostrophe).
+        XCTAssertTrue(csv.contains(",' =cmd,"))
+        XCTAssertTrue(csv.contains(",'\u{FEFF}@x,"))
+        XCTAssertTrue(csv.contains(",-12,"))
+        XCTAssertFalse(csv.contains("'-12"))
+    }
+
     func testHistoryExporterEscapesCSVFormulaCells() {
         let host = HostConfig(displayName: "=HYPERLINK(\"https://example.com\")", address: "example.com")
         let sample = PingResult.success(

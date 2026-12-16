@@ -30,6 +30,13 @@ Separates Xcode infrastructure from Swift Package Manager source code, enabling 
     - `CFBundleVersion` → `$(CURRENT_PROJECT_VERSION)`
   - Managed by Xcode project, not manually edited
 
+### Other files in this directory
+
+- **Info-AppStore.plist / Info-iOS.plist / Info-LiveActivity.plist** — per-target Info plists (App Store macOS, iOS app, Live Activity extension).
+- **PingScope-iOS.entitlements / PingScope-LiveActivity.entitlements** — iOS app and Live Activity extension entitlements (widget uses its own target settings in the project).
+- **PrivacyInfo.xcprivacy** — privacy manifest shipped in the app, widget, and Live Activity bundles (required-reason APIs + collected-data declarations). Keep it in sync with PRIVACY.md.
+- **ExportOptions-AppStore.plist / ExportOptions-AppStoreUpload.plist** — archive export options for the App Store targets.
+
 ## Source of Truth
 
 - **Code:** Package.swift and Sources/ remain the source of truth

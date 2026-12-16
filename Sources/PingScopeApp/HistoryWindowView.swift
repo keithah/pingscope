@@ -6,7 +6,6 @@ import SwiftUI
 struct HistoryWindowView: View {
     @ObservedObject var model: PingScopeModel
     @State private var reportPresentation: MacHistoryReportPresentation?
-    @State private var loadLifecycle = MacHistoryWindowLoadLifecycle()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,9 +34,10 @@ struct HistoryWindowView: View {
         .frame(minWidth: 760, minHeight: 580)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
-            if loadLifecycle.consumeFirstAppearance() {
-                model.prepareHistorySurface()
-            }
+            // The window/controller is reused across closes, so refresh on
+            // every appearance (load-token guarded) rather than presenting
+            // the previous session's chart as current.
+            model.prepareHistorySurface()
         }
         .sheet(item: $reportPresentation) { report in
             MacHistoryReportSheet(report: report.content)
@@ -110,7 +110,14 @@ struct HistoryWindowView: View {
 
     private func content(_ presentation: MacHistorySurfacePresentation) -> some View {
         VStack(alignment: .leading, spacing: 22) {
-            if presentation.isCollecting {
+            if presentation.isTruncated {
+                Label(
+                    "Showing newest \(presentation.samples.count) samples; earlier data in this window is not loaded",
+                    systemImage: "arrow.up.circle"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            } else if presentation.isCollecting {
                 Label("Collecting data for the full selected range", systemImage: "clock.badge")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
@@ -315,41 +322,49 @@ private struct HistoryLatencyChart: View {
                     .foregroundStyle(.secondary)
             }
             GeometryReader { geometry in
-                let points = chartPoints(in: geometry.size)
+                // Gap-aware segments and timestamped failure markers from the
+                // shared presentation model: one continuous path and
+                // index-positioned markers misplot data across pauses and
+                // uneven bucket spacing.
+                let graph = PingScopeIOSHistoryGraphPresentation(reduction: presentation.chartReduction)
+                let allPoints = graph.averageLineSegments.flatMap { $0 }
+                let maximum = max(allPoints.map(\.latencyMilliseconds).max() ?? 1, 1)
+                let span = max(presentation.endingAt.timeIntervalSince(presentation.cutoff), 1)
                 ZStack {
                     RoundedRectangle(cornerRadius: 12).fill(.quaternary.opacity(0.18))
-                    if points.count > 1 {
-                        let line = Path(LatencyCurve.smoothedPath(points: points, closed: false))
-                        areaPath(from: line, points: points, height: geometry.size.height)
-                            .fill(LinearGradient(colors: [.green.opacity(0.28), .yellow.opacity(0.10), .clear], startPoint: .top, endPoint: .bottom))
-                        line.stroke(
-                            LinearGradient(colors: [.green, .yellow, .orange], startPoint: .leading, endPoint: .trailing),
-                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
-                        )
-                    }
-                    ForEach(Array(presentation.chartReduction.buckets.enumerated()), id: \.offset) { index, bucket in
-                        if bucket.failureCount > 0 {
-                            Capsule()
-                                .fill(.red)
-                                .frame(width: 3, height: 14)
-                                .position(x: xPosition(index: index, width: geometry.size.width), y: geometry.size.height - 10)
+                    ForEach(Array(graph.averageLineSegments.enumerated()), id: \.offset) { _, segment in
+                        let segmentPoints = segment.map {
+                            CGPoint(
+                                x: geometry.size.width * $0.timestamp.timeIntervalSince(presentation.cutoff) / span,
+                                y: geometry.size.height - 18 - (geometry.size.height - 30) * $0.latencyMilliseconds / maximum
+                            )
                         }
+                        if segmentPoints.count > 1 {
+                            let line = Path(LatencyCurve.smoothedPath(points: segmentPoints, closed: false))
+                            areaPath(from: line, points: segmentPoints, height: geometry.size.height)
+                                .fill(LinearGradient(colors: [.green.opacity(0.28), .yellow.opacity(0.10), .clear], startPoint: .top, endPoint: .bottom))
+                            line.stroke(
+                                LinearGradient(colors: [.green, .yellow, .orange], startPoint: .leading, endPoint: .trailing),
+                                style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+                            )
+                        } else if let point = segmentPoints.first {
+                            Circle()
+                                .fill(Color.green.opacity(0.8))
+                                .frame(width: 4, height: 4)
+                                .position(point)
+                        }
+                    }
+                    ForEach(Array(graph.failureMarkers.enumerated()), id: \.offset) { _, marker in
+                        Capsule()
+                            .fill(.red)
+                            .frame(width: 3, height: 14)
+                            .position(
+                                x: geometry.size.width * marker.timestamp.timeIntervalSince(presentation.cutoff) / span,
+                                y: geometry.size.height - 10
+                            )
                     }
                 }
             }
-        }
-    }
-
-    private func chartPoints(in size: CGSize) -> [CGPoint] {
-        let points = presentation.chartReduction.averageLinePoints
-        guard !points.isEmpty else { return [] }
-        let maximum = max(points.map(\.latencyMilliseconds).max() ?? 1, 1)
-        let span = max(presentation.endingAt.timeIntervalSince(presentation.cutoff), 1)
-        return points.map {
-            CGPoint(
-                x: size.width * $0.timestamp.timeIntervalSince(presentation.cutoff) / span,
-                y: size.height - 18 - (size.height - 30) * $0.latencyMilliseconds / maximum
-            )
         }
     }
 
@@ -359,11 +374,6 @@ private struct HistoryLatencyChart: View {
         path.addLine(to: CGPoint(x: points.first!.x, y: height))
         path.closeSubpath()
         return path
-    }
-
-    private func xPosition(index: Int, width: CGFloat) -> CGFloat {
-        let count = max(presentation.chartReduction.buckets.count - 1, 1)
-        return width * CGFloat(index) / CGFloat(count)
     }
 }
 

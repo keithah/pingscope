@@ -376,8 +376,26 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     private let retention: Duration
     private let logger: (@Sendable (String) -> Void)?
     private let connection = SQLiteConnection()
-    private let metadataEncoder = JSONEncoder()
-    private let metadataDecoder = JSONDecoder()
+    // Mirror the CloudKit coding context so non-finite Starlink floats
+    // round-trip instead of silently nulling metadata_json on write.
+    private let metadataEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "+Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        return encoder
+    }()
+    private let metadataDecoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "+Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        return decoder
+    }()
     private let pruneInterval: TimeInterval = 60
     private var lastPruneAttempt: Date?
     private var statementCache: [String: OpaquePointer] = [:]
@@ -404,7 +422,8 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     ) {
         self.queue = DispatchQueue(label: "PingScope.SQLiteHistoryStore.\(UUID().uuidString)", qos: .utility)
         self.url = url
-        self.retention = retention
+        // Clamp: zero/negative retention would wipe history on first prune.
+        self.retention = max(retention, .seconds(1))
         self.logger = logger
         self.sqliteVariableNumberLimitOverride = sqliteVariableNumberLimitOverride
         self.transactionObserver = transactionObserver
@@ -715,7 +734,14 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         do {
             try await performWithSQLiteRetry {
                 try self.openIfNeeded()
+                // TRUNCATE waits for readers (widget/other processes) and
+                // forces an fsync; only pay that when expired rows actually
+                // exist to reclaim — an empty prune runs every interval.
+                let hasExpired = try self.hasSamples(olderThan: cutoff)
                 _ = try self.pruneSync(olderThan: cutoff)
+                if hasExpired {
+                    _ = try? self.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                }
                 self.lastPruneAttempt = Date()
                 self.revision &+= 1
                 self.mutationRevision &+= 1
@@ -803,7 +829,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         do {
             sqlite3_busy_timeout(handle, 2_000)
             try execute("PRAGMA journal_mode=WAL;")
+            // synchronous=NORMAL trades a power-loss durability window for
+            // speed (documented SQLite tradeoff; app crash/kill is safe).
             try execute("PRAGMA synchronous=NORMAL;")
+            try execute("PRAGMA journal_size_limit=8388608;")
             try execute("""
             CREATE TABLE IF NOT EXISTS ping_samples (
                 id TEXT PRIMARY KEY,
@@ -828,7 +857,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try addColumnIfNeeded(table: "ping_samples", column: "network_name_top", definition: "TEXT")
             try addColumnIfNeeded(table: "ping_samples", column: "is_vpn", definition: "INTEGER")
             try addColumnIfNeeded(table: "ping_samples", column: "synced", definition: "INTEGER NOT NULL DEFAULT 0")
-            try execute("CREATE INDEX IF NOT EXISTS ping_samples_host_time ON ping_samples(host_id, timestamp);")
+            // ping_samples_host_time was a redundant prefix of host_time_id;
+            // drop it from existing databases (new ones never create it).
+            try execute("DROP INDEX IF EXISTS ping_samples_host_time;")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_host_time_id ON ping_samples(host_id, timestamp, id);")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_timestamp ON ping_samples(timestamp);")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_unsynced_time ON ping_samples(synced, timestamp DESC);")
@@ -1152,7 +1183,8 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                CASE WHEN json_valid(metadata_json)
                     THEN json_extract(metadata_json, '$.starlink.popPingDropRate')
                END,
-               network_interface_top, network_name_top
+               COALESCE(network_interface_top, network_interface),
+               COALESCE(network_name_top, network_name)
         FROM ping_samples
         WHERE host_id IN (\(placeholders)) AND timestamp >= ? AND timestamp <= ?
         ORDER BY host_id ASC, timestamp ASC, id ASC;
@@ -1228,6 +1260,13 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             }
         }
         return count
+    }
+
+    private func hasSamples(olderThan cutoff: Date) throws -> Bool {
+        try withStatement("SELECT 1 FROM ping_samples WHERE timestamp < ? LIMIT 1;") { statement in
+            sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
+            return sqlite3_step(statement) == SQLITE_ROW
+        }
     }
 
     private func pruneSync(olderThan cutoff: Date, excludingIDs: [UUID] = []) throws -> [UUID] {
@@ -1373,7 +1412,16 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             }
         }
         if !exists {
-            try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+            do {
+                try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+            } catch {
+                // Two processes opening a pre-migration DB concurrently can
+                // both observe the missing column; the loser's ALTER fails
+                // with "duplicate column name" — that is success for us.
+                if !String(describing: error).contains("duplicate column") {
+                    throw error
+                }
+            }
         }
     }
 
@@ -1539,9 +1587,12 @@ private enum SQLiteHistoryError: Error, CustomStringConvertible {
     var isTransient: Bool {
         switch self {
         case .openFailed:
-            false
+            return false
         case .prepareFailed(let code, _), .stepFailed(let code, _):
-            code == SQLITE_BUSY || code == SQLITE_LOCKED
+            // Extended result codes (SQLITE_BUSY_SNAPSHOT=517 etc.) share the
+            // primary code in the low byte.
+            let primaryCode = code & 0xFF
+            return primaryCode == SQLITE_BUSY || primaryCode == SQLITE_LOCKED
         }
     }
 }
