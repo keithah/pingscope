@@ -31,6 +31,15 @@ actor AsyncPermitPool {
         } onCancel: {
             Task { await cancelWaiter(id: id) }
         }
+        // Cancellation reaches cancelWaiter via an unstructured actor hop, so
+        // release() can win the race and resume this waiter successfully
+        // after the task was cancelled. Recheck and hand the permit on.
+        do {
+            try Task.checkCancellation()
+        } catch {
+            release()
+            throw error
+        }
     }
 
     func release() {

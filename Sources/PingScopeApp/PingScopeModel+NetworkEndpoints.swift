@@ -95,14 +95,17 @@ extension PingScopeModel {
     }
 
     func syncStarlinkHost(_ host: HostConfig) {
+        // Start from the existing host so user customisations (interval,
+        // timeout, thresholds, colour, tier, name) survive re-detection:
+        // only the dish identity fields follow the detector's preset.
         var starlinkHost = host
-        let preferredPrimaryID = preferredPrimaryAfterStarlinkSync(starlinkHost)
         if let existing = snapshot.hosts.first(where: {
             $0.method == .starlink || $0.displayName == host.displayName || ($0.address == host.address && $0.port == host.port)
         }) {
-            starlinkHost.id = existing.id
-            starlinkHost.isEnabled = existing.isEnabled
-            starlinkHost.notifications = existing.notifications
+            starlinkHost = existing
+            starlinkHost.address = host.address
+            starlinkHost.method = host.method
+            starlinkHost.port = host.port
         }
 
         if !allowsLocalNetworkProbes {
@@ -111,25 +114,40 @@ extension PingScopeModel {
 
         let isExisting = snapshot.hosts.contains { $0.id == starlinkHost.id }
         DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
+        // Deliberately no loadDraft for an in-progress edit of this host:
+        // reloading would silently discard the user's unsaved draft. Only
+        // the address follows the detector, so a later Save cannot write
+        // the stale address back over the detected dish.
         if editingHostID == starlinkHost.id {
-            loadDraft(from: starlinkHost)
+            draftHostAddress = starlinkHost.address
+            draftMethod = starlinkHost.method
+            draftPort = Int(starlinkHost.port ?? starlinkHost.method.defaultPort ?? 0)
         }
         if let existing = snapshot.hosts.first(where: { $0.id == starlinkHost.id }), existing == starlinkHost {
             return
         }
         performAutomaticHostMutation { runtime in
             await runtime.upsertHost(starlinkHost)
-            if let preferredPrimaryID {
+            // Compute the primary from the committed snapshot inside the
+            // queued mutation, not at enqueue time: a user explicitly
+            // choosing a primary in between must not be overridden.
+            let committed = await runtime.currentSnapshot()
+            if let preferredPrimaryID = Self.preferredPrimaryAfterStarlinkSync(starlinkHost, in: committed) {
                 await runtime.selectPrimaryHost(preferredPrimaryID)
             }
             DebugLog.write("starlink host upsert requested address=\(DebugLog.redacted(starlinkHost.address))")
         }
     }
 
-    func preferredPrimaryAfterStarlinkSync(_ starlinkHost: HostConfig) -> UUID? {
+    static func preferredPrimaryAfterStarlinkSync(_ starlinkHost: HostConfig, in snapshot: RuntimeSnapshot) -> UUID? {
         let gatewayHost = snapshot.hosts.first { $0.displayName == "Default Gateway" }
         if gatewayHost?.address == starlinkHost.address {
             return nil
+        }
+        if let primary = snapshot.primaryHost, primary.id == starlinkHost.id {
+            // The dish itself is the explicitly chosen primary; merely
+            // re-detecting it must not demote it to an earlier-listed host.
+            return primary.id
         }
         if let primary = snapshot.primaryHost, primary.method != .starlink {
             // A local-only primary is left to HostStore's takeover rule, which
@@ -171,13 +189,22 @@ extension PingScopeModel {
         } else {
             DebugLog.write("default gateway host added address=\(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
         }
+        // Deliberately no loadDraft for an in-progress edit of this host:
+        // reloading would discard the user's unsaved draft. Only the
+        // address follows the resolver, so Save cannot write it back stale.
         if editingHostID == updated.id {
-            loadDraft(from: updated)
+            draftHostAddress = updated.address
+            draftMethod = updated.method
+            draftPort = Int(updated.port ?? updated.method.defaultPort ?? 0)
+            draftNetworkTier = updated.tier
         }
-        let isPrimary = primaryHost?.id == updated.id
         performAutomaticHostMutation { runtime in
+            // Decide inside the queued mutation: capturing isPrimary at
+            // enqueue time would steal the primary back from a user who
+            // explicitly selected another host while this was queued.
+            let wasPrimary = await runtime.currentSnapshot().primaryHost?.id == updated.id
             await runtime.upsertHost(updated)
-            if isPrimary {
+            if wasPrimary {
                 await runtime.selectPrimaryHost(updated.id)
             }
         }

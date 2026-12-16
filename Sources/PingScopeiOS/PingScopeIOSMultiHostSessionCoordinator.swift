@@ -239,6 +239,12 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     private let lifecycleTransactions = PingScopeIOSMultiHostLifecycleTransactions()
     private var controllers: [UUID: ControllerEntry] = [:]
     private var orderedHostIDs: [UUID] = []
+    /// The topology readers are allowed to see. Replaced wholesale only at
+    /// reconcile commit/rollback, so concurrent snapshot/deadline readers
+    /// never observe a half-applied transaction (some hosts replaced, others
+    /// not yet). Transaction-internal writers keep using
+    /// controllers/orderedHostIDs directly.
+    private var visibleEntries: [ControllerEntry] = []
     private var aggregateSession: PingScopeIOSMultiHostSessionState?
     private var seriesPreservedForScopeRoundTrip: [UUID: SampleSeries] = [:]
     private var isSuspendedForScopeChange = false
@@ -339,7 +345,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
 
     private func suspendForScopeChangeTransaction() async {
-        let snapshots = await orderedSnapshots()
+        let snapshots = await orderedSnapshotsLocked()
         seriesPreservedForScopeRoundTrip = Dictionary(
             snapshots.map { ($0.host.id, $0.series) },
             uniquingKeysWith: { first, _ in first }
@@ -350,6 +356,9 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
 
     private func stopControllers(reason: MonitorSessionEndReason) async {
         let stoppedAt = now()
+        // Publish the aggregate end before the fan-out: readers must never
+        // observe a still-active aggregate over already-stopped controllers.
+        aggregateSession = aggregateSession?.ending(at: stoppedAt, reason: reason)
         let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
         await withTaskGroup(of: Void.self) { group in
             for entry in orderedEntries {
@@ -358,7 +367,6 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
                 }
             }
         }
-        aggregateSession = aggregateSession?.ending(at: stoppedAt, reason: reason)
     }
 
     public func session() -> PingScopeIOSMultiHostSessionState? {
@@ -366,8 +374,17 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
 
     /// Returns snapshots in the saved enabled-host order used for lifecycle fan-out.
+    /// Captures the published topology atomically at entry: a reconcile
+    /// committing mid-fetch cannot leak a mixed-generation result, and the
+    /// fetch itself deliberately does not queue behind lifecycle
+    /// transactions (callers may hold gates that only a later reconcile
+    /// releases).
     public func orderedSnapshots() async -> [LiveMonitorSessionSnapshot] {
-        let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
+        await orderedSnapshotsLocked()
+    }
+
+    private func orderedSnapshotsLocked() async -> [LiveMonitorSessionSnapshot] {
+        let orderedEntries = visibleEntries
         return await withTaskGroup(of: (Int, LiveMonitorSessionSnapshot).self, returning: [LiveMonitorSessionSnapshot].self) { group in
             for (index, entry) in orderedEntries.enumerated() {
                 group.addTask {
@@ -386,7 +403,12 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
                 guard let preserved = seriesPreservedForScopeRoundTrip[hostID] else { continue }
                 let merged = mergePreservedSeries(preserved, with: resolved[index].series)
                 resolved[index].series = merged
-                seriesPreservedForScopeRoundTrip[hostID] = merged
+                // Write back only while the host still exists: a concurrent
+                // reconcile may have removed it, and resurrecting its entry
+                // would merge stale series if the host is later re-added.
+                if controllers[hostID] != nil {
+                    seriesPreservedForScopeRoundTrip[hostID] = merged
+                }
             }
             return resolved
         }
@@ -408,7 +430,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
 
     public func nextProbeInterval() async -> Duration {
-        let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
+        let orderedEntries = visibleEntries
         guard !orderedEntries.isEmpty else { return MonitorSessionPolicy().probeInterval }
         return await withTaskGroup(of: Duration.self, returning: Duration.self) { group in
             for entry in orderedEntries {
@@ -423,7 +445,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
 
     public func nextProbeDeadline() async -> Date {
-        let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
+        let orderedEntries = visibleEntries
         guard !orderedEntries.isEmpty else {
             return Date().addingTimeInterval(MonitorSessionPolicy().probeInterval.seconds)
         }
@@ -528,7 +550,12 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
 
         guard await isStillCurrent() else { return await rollbackIfNeeded() }
         orderedHostIDs = enabledHosts.map(\.id)
+        publishVisibleTopology()
         return true
+    }
+
+    private func publishVisibleTopology() {
+        visibleEntries = orderedHostIDs.compactMap { controllers[$0] }
     }
 
     private func rollbackReconciliation(
@@ -543,6 +570,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         controllers = state.controllers
         orderedHostIDs = state.orderedHostIDs
         aggregateSession = state.aggregateSession
+        publishVisibleTopology()
         seriesPreservedForScopeRoundTrip = state.preservedSeries
         for hostID in stoppedPreviousHostIDs {
             guard let entry = state.controllers[hostID],

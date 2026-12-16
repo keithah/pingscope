@@ -49,6 +49,10 @@
 	<string>Copyright © 2024 Keith Herrington. All rights reserved.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PingScope needs local network access only when you enable monitoring for local devices such as your default gateway.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>PingScope uses location permission only to read the current Wi-Fi network name (SSID) for history labels. It never tracks your location on macOS.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>PingScope uses location permission only to read the current Wi-Fi network name (SSID) for history labels. It never tracks your location on macOS.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>PingScope needs network access to perform ping operations and monitor network connectivity to the hosts you configure.</string>
 	<key>NSPrincipalClass</key>

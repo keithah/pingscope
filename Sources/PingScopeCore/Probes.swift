@@ -368,7 +368,10 @@ public struct TimeoutProbe: PingProbe {
             measurementTask.task.cancel()
             timeoutTask.task.cancel()
         }
-        await BoundedTaskLifetime.cancelAndJoin([measurementTask, timeoutTask])
+        // The result is already decided (measurement, timeout, or cancel).
+        // Joining a probe that ignores cancellation without a bound would
+        // make this timeout advisory only and wedge stop/restart behind it.
+        await BoundedTaskLifetime.cancelAndJoin([measurementTask, timeoutTask], within: .seconds(2))
         return result
     }
 }
@@ -428,6 +431,80 @@ struct BoundedTaskLifetime: Sendable {
         lifetimes.forEach { $0.task.cancel() }
         for lifetime in lifetimes {
             await lifetime.waitForCompletion()
+        }
+    }
+
+    /// Bounded variant: cancels everything, then waits at most `timeout` for
+    /// the whole group to finish. A task that ignores cancellation must not
+    /// wedge its caller forever (scheduler stop, timeout-probe return); on
+    /// expiry the stragglers are abandoned — their handles stay alive in the
+    /// detached joiner until they eventually finish — and the abandonment is
+    /// logged instead of blocking silently.
+    static func cancelAndJoin(
+        _ lifetimes: [BoundedTaskLifetime],
+        within timeout: Duration,
+        log: @Sendable (String) -> Void = { _ in }
+    ) async {
+        lifetimes.forEach { $0.task.cancel() }
+        guard !lifetimes.isEmpty else { return }
+        let gate = JoinGate()
+        let timeoutTask = Task.detached { [gate] in
+            try? await Task.sleep(for: timeout)
+            gate.finish(finished: false)
+        }
+        // Don't leave the sleeper parked for the full timeout after a fast join.
+        gate.setOnFinish { timeoutTask.cancel() }
+        Task.detached { [gate] in
+            for lifetime in lifetimes {
+                await lifetime.waitForCompletion()
+            }
+            gate.finish(finished: true)
+        }
+        let finished = await gate.value()
+        if !finished {
+            log("cancelAndJoin abandoning \(lifetimes.count) task(s) after \(timeout)")
+        }
+    }
+
+    private final class JoinGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished: Bool?
+        private var continuations: [CheckedContinuation<Bool, Never>] = []
+        private var onFinish: (@Sendable () -> Void)?
+
+        /// Registers the hook under the lock; if the gate already finished,
+        /// runs it immediately (outside the lock).
+        func setOnFinish(_ handler: @escaping @Sendable () -> Void) {
+            let alreadyFinished = lock.withLock { () -> Bool in
+                onFinish = handler
+                return finished != nil
+            }
+            if alreadyFinished { handler() }
+        }
+
+        func finish(finished: Bool) {
+            let (waiting, hook) = lock.withLock { () -> ([CheckedContinuation<Bool, Never>], (@Sendable () -> Void)?) in
+                guard self.finished == nil else { return ([], nil) }
+                self.finished = finished
+                let waiting = continuations
+                continuations.removeAll()
+                return (waiting, onFinish)
+            }
+            hook?()
+            waiting.forEach { $0.resume(returning: finished) }
+        }
+
+        func value() async -> Bool {
+            await withCheckedContinuation { continuation in
+                let completed = lock.withLock { () -> Bool? in
+                    if let finished { return finished }
+                    continuations.append(continuation)
+                    return nil
+                }
+                if let completed {
+                    continuation.resume(returning: completed)
+                }
+            }
         }
     }
 }
@@ -553,13 +630,15 @@ public struct ProcessICMPProbe: PingProbe {
         #if APPSTORE || !os(macOS)
         return .failure(hostID: host.id, reason: .icmpUnavailable).withHostMetadata(from: host)
         #else
-        let start = ContinuousClock.now
+        // Clamp the (public-API) timeout so Duration arithmetic and Int
+        // conversion below can never trap on absurd values.
+        let effectiveTimeout = min(max(host.timeout, .milliseconds(250)), .seconds(60))
         do {
             let result = try await AsyncProcess.run(
                 executablePath: "/sbin/ping",
                 // macOS `ping -W` is milliseconds, not seconds.
-                arguments: ["-c", "1", "-W", "\(max(1, Int(host.timeout.milliseconds.rounded())))", "--", host.address],
-                timeout: host.timeout + .seconds(1)
+                arguments: ["-c", "1", "-W", "\(Int(effectiveTimeout.milliseconds.rounded()))", "--", host.address],
+                timeout: effectiveTimeout + .seconds(1)
             )
             if result.terminationStatus == 0 {
                 let output = String(data: result.standardOutput, encoding: .utf8) ?? ""
@@ -570,11 +649,20 @@ public struct ProcessICMPProbe: PingProbe {
                         metadata: ProbeMetadata(note: "ICMP echo reply")
                     ).withHostMetadata(from: host)
                 }
-                // ping exited 0 but the reply line was unparseable; the process
-                // lifetime is the only (over-)estimate left.
-                return .success(hostID: host.id, latency: start.duration(to: .now)).withHostMetadata(from: host)
+                // ping exited 0 but the reply line was unparseable (locale or
+                // format drift): report unknown rather than faking a latency
+                // from the process lifetime (fork/exec + DNS included).
+                return .failure(
+                    hostID: host.id,
+                    reason: .unknown,
+                    metadata: ProbeMetadata(note: "ICMP reply unparseable")
+                ).withHostMetadata(from: host)
             }
             return .failure(hostID: host.id, reason: .unknown).withHostMetadata(from: host)
+        } catch is CancellationError {
+            return .failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host)
+        } catch AsyncProcessError.timedOut {
+            return .failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host)
         } catch {
             return .failure(hostID: host.id, reason: .icmpUnavailable).withHostMetadata(from: host)
         }

@@ -28,6 +28,10 @@
     <true/>
     <key>LSMultipleInstancesProhibited</key>
     <true/>
+    <key>NSLocationUsageDescription</key>
+    <string>PingScope uses location permission only to read the current Wi-Fi network name (SSID) for history labels. It never tracks your location on macOS.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>PingScope uses location permission only to read the current Wi-Fi network name (SSID) for history labels. It never tracks your location on macOS.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>

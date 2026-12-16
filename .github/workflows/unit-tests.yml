@@ -1,0 +1,40 @@
+name: Unit Tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Include the calling workflow so a reusable invocation from TestFlight
+  # does not share (and cancel) the standalone push/PR runs' group.
+  group: unit-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift-test:
+    name: swift test (PingScopeFreshTests)
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      # The ~1,000 unit tests in Tests/PingScopeFreshTests were previously
+      # run by no CI job at all (ui-tests.yml runs only the XCUITest target;
+      # testflight.yml only archived), so regressions merged green until a
+      # manual local run caught them.
+      - name: Run unit tests
+        run: swift test

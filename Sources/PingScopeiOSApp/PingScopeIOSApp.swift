@@ -405,6 +405,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 historyStore: sqliteHistoryStore,
                 hostStore: UserDefaultsSharedHostStore(legacyPlatform: .iOS)
             )
+            sqliteHistoryStore.setRetentionPruneHandler { [weak service] ids in
+                await service?.deleteSamples(ids: ids)
+            }
             loadedHistoryStore = CloudSyncingHistoryStore(destination: sqliteHistoryStore, service: service)
             cloudSyncService = service
         } catch {
@@ -1057,6 +1060,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     func start(duration: MonitorSessionDuration) {
         initialSessionCoordinator.markExplicitSessionAction()
+        UserDefaults.standard.set(false, forKey: Self.monitoringStoppedByUserKey)
         runLifecycleTask { model, context in
             await model.startSession(duration: duration, context: context)
         }
@@ -1064,6 +1068,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     func startInitialSessionIfNeeded() {
         guard initialSessionCoordinator.shouldStartInitialSession else { return }
+        guard !UserDefaults.standard.bool(forKey: Self.monitoringStoppedByUserKey) else {
+            initialSessionCoordinator.markInitialSessionStarted()
+            return
+        }
         runLifecycleTask { model, context in
             guard await model.refreshDefaultGatewayHost(
                 shouldCreateIfMissing: false,
@@ -1118,6 +1126,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     func stop() {
         initialSessionCoordinator.markExplicitSessionAction()
+        UserDefaults.standard.set(true, forKey: Self.monitoringStoppedByUserKey)
         runLifecycleTask { model, context in
             model.cancelRefreshLoop()
             await model.backgroundRuntime.end()
@@ -1302,6 +1311,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     private static let backgroundKeepAliveEnabledKey = "PingScope.iOS.backgroundKeepAliveEnabled"
     private static let historyLocationTaggingEnabledKey = "PingScope.iOS.historyLocationTaggingEnabled"
+    /// Persisted last explicit monitoring intent. Without this a user Stop
+    /// followed by termination/jettison silently resurrects a continuous
+    /// session on next launch — the opposite of their last action.
+    private static let monitoringStoppedByUserKey = "PingScope.iOS.monitoringStoppedByUser"
+    /// Set when the OS background task expires, cleared when the expiration
+    /// cleanup actually runs. Covers the case where the cleanup op is
+    /// dropped (epoch revalidation/FIFO deadline) before it can flush.
+    private static let backgroundExpirationPendingKey = "PingScope.iOS.backgroundExpirationPending"
 
     private func startNetworkPathMonitoring() {
         let locationSnapshotStore = historyLocationService.snapshotStore
@@ -2140,6 +2157,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard let session = presentedSession, session.phase() != .ended else { return }
         await backgroundRuntime.begin { [weak self] in
             guard let self else { return }
+            // Record the expiration before enqueueing: the queued cleanup
+            // can be dropped (epoch revalidation when the user foregrounds,
+            // or suspension at the OS deadline), and the foreground path
+            // replays the flush from this flag.
+            UserDefaults.standard.set(true, forKey: Self.backgroundExpirationPendingKey)
             await self.lifecycleHarness.enqueueBackgroundExpiration(originatingAt: sceneEpoch) { [weak self] in
                 await self?.expireForBackgroundRuntime()
             }.value
@@ -2180,6 +2202,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 await self.refreshHistory(force: true)
             }
         )
+        UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
         guard isCurrentLifecycle(context) else { return }
         if plan.continueLiveActivityUpdates {
             return
@@ -2340,9 +2363,26 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private func restartContinuousSessionAfterBackgroundExpirationIfNeeded(context: LifecycleContext? = nil) async {
         await refreshSnapshot()
         guard isCurrentLifecycle(context) else { return }
-        guard let session = presentedSession,
-              session.duration == .continuous,
-              session.phase() == .ended,
+        if UserDefaults.standard.bool(forKey: Self.backgroundExpirationPendingKey) {
+            // The background-expiration cleanup never ran (dropped while
+            // queued); replay its history flush now that we are foregrounded.
+            UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
+            await refreshHistory(force: true)
+            guard isCurrentLifecycle(context) else { return }
+        }
+        guard let session = presentedSession else { return }
+        if session.duration != .continuous {
+            // A finite session that expired in the background paused its
+            // Live Activity for foregrounding; nothing resumes it, so end
+            // it instead of leaving it stale on the Lock Screen.
+            if session.phase() == .ended,
+               session.endReason == .backgroundRuntimeExpired,
+               liveActivityPausedForBackgroundRuntime {
+                await endLiveActivity()
+            }
+            return
+        }
+        guard session.phase() == .ended,
               session.endReason == .backgroundRuntimeExpired else {
             return
         }

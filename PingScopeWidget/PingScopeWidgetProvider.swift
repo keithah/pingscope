@@ -22,8 +22,7 @@ struct Provider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<WidgetEntry>) -> Void) {
         let now = Date()
-        let snapshot = loadSnapshotData()
-        let legacyData = snapshot == nil ? loadLegacyData() : nil
+        let (snapshot, legacyData) = resolvedSnapshotAndLegacy()
         let entryMappings = WidgetTimelineEntryMapper.entries(
             now: now,
             contentGeneratedAt: snapshot?.generatedAt ?? legacyData?.lastUpdate
@@ -40,14 +39,25 @@ struct Provider: TimelineProvider {
     }
 
     private func makeEntry(date: Date = Date()) -> WidgetEntry {
-        let snapshot = loadSnapshotData()
-        let legacyData = snapshot == nil ? loadLegacyData() : nil
+        let (snapshot, legacyData) = resolvedSnapshotAndLegacy()
         return WidgetEntry(
             date: date,
             data: legacyData,
             snapshot: snapshot,
             isStale: snapshot?.isStale(at: date) ?? legacyData?.isStale(at: date) ?? false
         )
+    }
+
+    /// Tolerant snapshot decoding can now "succeed" with an empty host list
+    /// for a corrupt/skewed blob. That must not hide the legacy fallback:
+    /// prefer legacy data when the decoded snapshot has no hosts.
+    private func resolvedSnapshotAndLegacy() -> (snapshot: WidgetSnapshotData?, legacy: WidgetData?) {
+        let snapshot = loadSnapshotData()
+        if let snapshot, !snapshot.hosts.isEmpty {
+            return (snapshot, nil)
+        }
+        let legacy = loadLegacyData()
+        return (legacy == nil ? snapshot : nil, legacy)
     }
 
     private func loadSnapshotData() -> WidgetSnapshotData? {
