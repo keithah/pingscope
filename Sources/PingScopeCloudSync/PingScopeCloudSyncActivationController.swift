@@ -142,9 +142,13 @@ public actor PingScopeCloudSyncActivationController {
         guard generation == activationGeneration else {
             return currentPersistedState()
         }
+        // Manual enables (nil count) are the user's explicit preference: a
+        // transient failure parks the runtime but must not silently turn
+        // the preference off — that is reserved for repeated AUTOMATIC
+        // startup failures reaching the threshold.
         let reachedAutomaticFailureThreshold = automaticFailureCount.map {
             $0 >= maximumAutomaticStartFailures
-        } ?? true
+        } ?? false
         defaults.set(
             !reachedAutomaticFailureThreshold,
             forKey: PingScopeCloudSyncPreference.enabledKey
@@ -156,8 +160,12 @@ public actor PingScopeCloudSyncActivationController {
         let action = reachedAutomaticFailureThreshold
             ? "was turned off because it failed to start"
             : "is paused after a startup failure and will retry next launch"
+        // The stored preference is kept on below the automatic-failure
+        // threshold (and for manual enables); report that preference so the
+        // toggle matches what will run next launch.
+        let reportedEnabled = !reachedAutomaticFailureThreshold
         return PingScopeCloudSyncActivationState(
-            isEnabled: false,
+            isEnabled: reportedEnabled,
             statusText: "iCloud sync \(action): \(message)"
         )
     }

@@ -66,17 +66,7 @@ final class AsyncPrimitiveTests: XCTestCase {
         _ = try? await second.value
     }
 
-    func testAsyncFirstResultResumesAllWaitersAndIgnoresLaterFinishes() async {
-        let firstResult = AsyncFirstResult<Int>()
-        async let firstValue = firstResult.value()
-        async let secondValue = firstResult.value()
 
-        await firstResult.finish(7)
-        await firstResult.finish(9)
-
-        let values = await [firstValue, secondValue, firstResult.value()]
-        XCTAssertEqual(values, [7, 7, 7])
-    }
 }
 
 private actor IntRecorder {

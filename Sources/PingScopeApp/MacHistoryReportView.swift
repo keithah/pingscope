@@ -185,6 +185,16 @@ struct MacHistoryReportCard: View {
                         ),
                         style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round)
                     )
+                } else if let point = points.first {
+                    // A single observation between gaps is a one-point segment;
+                    // draw a dot so it is not invisible in the report chart.
+                    let dot = Path(ellipseIn: CGRect(
+                        x: point.x - 3,
+                        y: point.y - 3,
+                        width: 6,
+                        height: 6
+                    ))
+                    context.fill(dot, with: .color(.blue))
                 }
             }
         }

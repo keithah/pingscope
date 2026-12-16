@@ -23,6 +23,175 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertNil(legacyObject["displayColor"])
     }
 
+    func testHostConfigPreservesForeignEnumValuesVerbatimAcrossReencodeAndSave() throws {
+        let host = HostConfig(displayName: "Future Host", address: "future.example")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "quic"
+        object["tier"] = "satellite"
+        object["notifications"] = "digest"
+        object.removeValue(forKey: "port")
+
+        let decoded = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+
+        // Coerced for running only; never dropped and never rewritten.
+        XCTAssertEqual(decoded.method, .tcp)
+        XCTAssertNil(decoded.tier)
+        XCTAssertEqual(decoded.notifications, .inherit)
+        XCTAssertNotNil(decoded.sanitizedForStorage())
+        let localTCP = HostConfig(
+            id: decoded.id,
+            displayName: decoded.displayName,
+            address: decoded.address,
+            method: .tcp,
+            port: decoded.port
+        )
+        XCTAssertFalse(decoded.isMeasurementSupported)
+        XCTAssertTrue(localTCP.isMeasurementSupported)
+        XCTAssertFalse(
+            decoded.hasSameProbeConfiguration(as: localTCP),
+            "switching between a supported hosted method and a foreign one must restart probing"
+        )
+        let presentationUpdated = localTCP.applyingPresentationMetadata(from: decoded)
+        XCTAssertEqual(presentationUpdated.preservedForeignTierRawValue, "satellite")
+        XCTAssertEqual(presentationUpdated.preservedForeignNotificationsRawValue, "digest")
+        let presentationEncoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(presentationUpdated)) as? [String: Any]
+        )
+        XCTAssertEqual(presentationEncoded["tier"] as? String, "satellite")
+        XCTAssertEqual(presentationEncoded["notifications"] as? String, "digest")
+
+        let reencoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any]
+        )
+        XCTAssertEqual(reencoded["method"] as? String, "quic")
+        XCTAssertEqual(reencoded["tier"] as? String, "satellite")
+        XCTAssertEqual(reencoded["notifications"] as? String, "digest")
+        XCTAssertNil(reencoded["port"])
+
+        let sanitized = try XCTUnwrap(decoded.sanitizedForStorage())
+        let sanitizedObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(sanitized)) as? [String: Any]
+        )
+        XCTAssertEqual(sanitizedObject["method"] as? String, "quic")
+        XCTAssertEqual(sanitizedObject["tier"] as? String, "satellite")
+        XCTAssertEqual(sanitizedObject["notifications"] as? String, "digest")
+    }
+
+    func testHostConfigRejectsMalformedPresentFieldsInsteadOfRewritingDefaults() throws {
+        let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
+        let malformed: [String: Any] = [
+            "method": 123,
+            "tier": 42,
+            "port": "443",
+            "isEnabled": "yes",
+            "thresholds": "oops",
+            "notifications": 5
+        ]
+
+        for (key, value) in malformed {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+            object[key] = value
+            let data = try JSONSerialization.data(withJSONObject: object)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(HostConfig.self, from: data),
+                "a malformed present \(key) must be rejected, not silently defaulted"
+            )
+        }
+    }
+
+    func testHostConfigDefaultsAbsentLegacyFields() throws {
+        let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        for key in ["tier", "port", "interval", "timeout", "thresholds", "isEnabled", "notifications"] {
+            object.removeValue(forKey: key)
+        }
+
+        let decoded = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+
+        XCTAssertNil(decoded.tier)
+        XCTAssertEqual(decoded.method, .tcp)
+        XCTAssertNil(decoded.port)
+        XCTAssertEqual(decoded.interval, HostConfig(displayName: "Default", address: "example.com").interval)
+        XCTAssertEqual(decoded.timeout, .seconds(2))
+        XCTAssertEqual(decoded.thresholds, .defaults)
+        XCTAssertTrue(decoded.isEnabled)
+        XCTAssertEqual(decoded.notifications, .inherit)
+    }
+
+    func testHostConfigRejectsMissingMethodInsteadOfCoercingToTCP() throws {
+        let host = HostConfig(id: UUID(), displayName: "DNS", address: "1.1.1.1", method: .udp, port: 53)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object.removeValue(forKey: "method")
+
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                HostConfig.self,
+                from: JSONSerialization.data(withJSONObject: object)
+            ),
+            "a truncated host blob without method must not become a normal TCP host"
+        )
+    }
+
+    func testPingResultWithHostMetadataPreservesForeignMethodRawValue() throws {
+        let future = HostConfig(id: UUID(), displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(future)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let result = PingResult.failure(hostID: foreign.id, reason: .unsupportedMethod)
+            .withHostMetadata(from: foreign)
+        XCTAssertEqual(result.method, .tcp)
+        XCTAssertEqual(result.methodRawValue, "quic")
+        XCTAssertEqual(result.preservedForeignMethodRawValue, "quic")
+    }
+
+    func testUnsupportedHostSampleKeepsHostForeignMethodRawValue() throws {
+        let future = HostConfig(id: UUID(), displayName: "Future", address: "future.example")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(future)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let sample = PingResult.failure(hostID: foreign.id, reason: .unsupportedMethod)
+            .withHostMetadata(from: foreign)
+        XCTAssertEqual(sample.method, .tcp)
+        XCTAssertEqual(sample.methodRawValue, "quic")
+        XCTAssertEqual(sample.preservedForeignMethodRawValue, "quic")
+    }
+
+    func testSampleSeriesDecodingClampsOversizedLegacyCapacity() throws {
+        let series = SampleSeries(hostID: UUID())
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(series)) as? [String: Any])
+        object["capacity"] = BoundedBuffer<PingResult>.maximumDecodedCapacity + 1
+
+        let decoded = try JSONDecoder().decode(
+            SampleSeries.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        XCTAssertEqual(decoded.capacity, BoundedBuffer<PingResult>.maximumDecodedCapacity)
+    }
+
+    func testSampleSeriesRuntimeCapacityIsClampedToDecodableBound() throws {
+        let maximum = BoundedBuffer<PingResult>.maximumDecodedCapacity
+        var series = SampleSeries(hostID: UUID(), capacity: maximum + 100)
+        XCTAssertEqual(series.capacity, maximum)
+        series.capacity = maximum + 500
+        XCTAssertEqual(series.capacity, maximum)
+        var decoded = try JSONDecoder().decode(SampleSeries.self, from: JSONEncoder().encode(series))
+        XCTAssertEqual(decoded.capacity, maximum)
+        decoded.capacity = maximum + 1
+        XCTAssertEqual(decoded.capacity, maximum)
+    }
+
     func testHostConfigRetainsInvalidDisplayColorWithoutTreatingItAsUsable() throws {
         let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
@@ -240,6 +409,54 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertNil(decoded.location)
     }
 
+    func testPingResultDecodingMapsUnknownEnumStringsToSafeFallbacks() throws {
+        let original = PingResult.success(hostID: UUID(), latency: .milliseconds(12))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        object["method"] = "quic"
+        object["failureReason"] = "exploded"
+
+        let decoded = try JSONDecoder().decode(
+            PingResult.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+
+        XCTAssertEqual(decoded.method, .tcp)
+        XCTAssertEqual(decoded.failureReason, .unknown)
+        XCTAssertFalse(decoded.isSuccess)
+
+        object["failureReason"] = 42
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(PingResult.self, from: JSONSerialization.data(withJSONObject: object)),
+            "a malformed non-string enum value is corrupt data and must still throw"
+        )
+    }
+
+    func testNewFailureReasonsRoundTripThroughCodableWithConcreteCase() throws {
+        let sample = PingResult.failure(
+            hostID: UUID(),
+            reason: .httpError,
+            metadata: ProbeMetadata(note: "HTTP 500 response")
+        )
+        let encoded = try JSONEncoder().encode(sample)
+        let json = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(json.contains("\"failureReason\":\"httpError\""))
+
+        let decoded = try JSONDecoder().decode(PingResult.self, from: encoded)
+        XCTAssertEqual(decoded.failureReason, .httpError)
+        XCTAssertEqual(decoded.metadata.note, "HTTP 500 response")
+    }
+
+    func testPingResultRejectsMissingMethodInsteadOfCoercingToTCP() throws {
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(12))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(sample)) as? [String: Any])
+        object.removeValue(forKey: "method")
+
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(PingResult.self, from: JSONSerialization.data(withJSONObject: object)),
+            "a truncated sample without method must be rejected like a corrupt host blob"
+        )
+    }
+
     func testPingResultDecodesInvalidNestedLocationAsNil() throws {
         let original = PingResult.success(hostID: UUID(), latency: .milliseconds(12))
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
@@ -388,6 +605,30 @@ final class DomainBehaviorTests: XCTestCase {
 
         XCTAssertEqual(migrator.migrate(legacy).method, .https)
         XCTAssertEqual(migrator.migrate(customTCP).method, .tcp)
+    }
+
+    func testHostConfigMigratorLeavesForeignMethodHostsUntouched() throws {
+        let host = HostConfig(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000003")!,
+            displayName: "Cloudflare DNS",
+            address: "1.1.1.1",
+            method: .tcp,
+            port: 443
+        )
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let migrator = HostConfigMigrator()
+
+        XCTAssertFalse(migrator.requiresMigration([foreign]))
+        let migrated = migrator.migrate(foreign)
+        let reencoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(migrated)) as? [String: Any]
+        )
+        XCTAssertEqual(reencoded["method"] as? String, "quic")
     }
 
     func testHealthRequiresConsecutiveFailuresBeforeDown() {
@@ -543,6 +784,42 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertEqual(session.phase(at: startedAt.addingTimeInterval(20)), .stale)
     }
 
+    func testMonitorSessionUpdateTakesNewestArrivalEvenWhenClockStepsBack() {
+        let hostID = UUID()
+        let startedAt = Date(timeIntervalSince1970: 2_000)
+        let policy = MonitorSessionPolicy()
+        let first = PingResult.success(
+            hostID: hostID,
+            latency: .milliseconds(12),
+            timestamp: startedAt.addingTimeInterval(4)
+        )
+        let session = MonitorSessionState(
+            hostID: hostID,
+            duration: .oneMinute,
+            startedAt: startedAt,
+            latestResult: first,
+            policy: policy
+        )
+
+        // The probe loop is sequential: a completion stamped slightly
+        // earlier (wall clock stepped back) is still the newest sample and
+        // must not be rejected until the clock catches up.
+        let steppedBack = PingResult.success(
+            hostID: hostID,
+            latency: .milliseconds(15),
+            timestamp: startedAt.addingTimeInterval(2)
+        )
+        XCTAssertEqual(session.updating(with: steppedBack).latestResult?.id, steppedBack.id)
+
+        // A result for another host never enters this session.
+        let foreign = PingResult.success(
+            hostID: UUID(),
+            latency: .milliseconds(9),
+            timestamp: startedAt.addingTimeInterval(9)
+        )
+        XCTAssertEqual(session.updating(with: foreign).latestResult?.id, first.id)
+    }
+
     func testMonitorSessionEndsAtSelectedDuration() {
         let hostID = UUID()
         let startedAt = Date(timeIntervalSince1970: 2_000)
@@ -654,6 +931,223 @@ final class DomainBehaviorTests: XCTestCase {
 
         let sustained = PingResult.success(hostID: hostID, latency: .milliseconds(150), timestamp: base.addingTimeInterval(9))
         XCTAssertEqual(engine.evaluate(result: sustained, previousStatus: .degraded, currentStatus: .degraded), .highLatency(hostID: hostID))
+    }
+
+    func testBackwardClockStepUsesMonotonicCooldownForNewHostDownAlert() {
+        let hostID = UUID()
+        let rules = NotificationRuleSet(
+            isEnabled: true,
+            cooldown: .seconds(300),
+            alertTypes: [.hostDown, .recovered],
+            notifyOnRecovery: true
+        )
+        let clock = TestMonotonicClock()
+        var engine = AlertDecisionEngine(rules: rules, monotonicNow: { clock.now })
+
+        XCTAssertEqual(
+            engine.evaluate(
+                result: .failure(hostID: hostID, reason: .timeout, timestamp: Date(timeIntervalSince1970: 1_000)),
+                previousStatus: .healthy,
+                currentStatus: .down
+            ),
+            .hostDown(hostID: hostID)
+        )
+        XCTAssertEqual(
+            engine.evaluate(
+                result: .success(hostID: hostID, latency: .milliseconds(5), timestamp: Date(timeIntervalSince1970: 1_400)),
+                previousStatus: .down,
+                currentStatus: .healthy
+            ),
+            .recovered(hostID: hostID)
+        )
+        // Wall clock stepped backward to 500; 10 real seconds after the first
+        // alert (less than the 300s cooldown) must still be suppressed.
+        clock.advance(by: .seconds(10))
+        XCTAssertNil(
+            engine.evaluate(
+                result: .failure(hostID: hostID, reason: .timeout, timestamp: Date(timeIntervalSince1970: 502)),
+                previousStatus: .healthy,
+                currentStatus: .down
+            ),
+            "backward wall-clock step must not bypass the cooldown before monotonic time elapses"
+        )
+        // Once 300 real seconds have elapsed, the new outage alerts even
+        // though wall-clock timestamps remain behind the prior alert.
+        clock.advance(by: .seconds(291))
+        XCTAssertEqual(
+            engine.evaluate(
+                result: .failure(hostID: hostID, reason: .timeout, timestamp: Date(timeIntervalSince1970: 502)),
+                previousStatus: .healthy,
+                currentStatus: .down
+            ),
+            .hostDown(hostID: hostID)
+        )
+    }
+
+    func testCooldownUsesMonotonicTimeAcrossBackwardThenForwardWallSteps() {
+        let clock = TestMonotonicClock()
+        var engine = AlertDecisionEngine(
+            rules: NotificationRuleSet(
+                isEnabled: true,
+                cooldown: .seconds(300),
+                alertTypes: [.networkChange]
+            ),
+            monotonicNow: { clock.now }
+        )
+        XCTAssertNotNil(
+            engine.evaluateNetworkChange(
+                previousGateway: "a",
+                currentGateway: "b",
+                at: Date(timeIntervalSince1970: 1_000)
+            )
+        )
+        clock.advance(by: .seconds(300))
+        XCTAssertNotNil(
+            engine.evaluateNetworkChange(
+                previousGateway: "b",
+                currentGateway: "a",
+                at: Date(timeIntervalSince1970: 400)
+            ),
+            "five real minutes elapsed after a backward wall-clock step"
+        )
+        // Clock corrected forward by ~13 minutes one second after the second
+        // alert: monotonic cooldown must still suppress the third.
+        clock.advance(by: .seconds(1))
+        XCTAssertNil(
+            engine.evaluateNetworkChange(
+                previousGateway: "a",
+                currentGateway: "c",
+                at: Date(timeIntervalSince1970: 1_200)
+            ),
+            "forward wall-clock correction must not bypass the remaining monotonic cooldown"
+        )
+    }
+
+    func testDiagnosisIgnoresHTTP5xxForConnectivityTierStatus() {
+        let gateway = HostConfig(displayName: "Gateway", address: "192.168.1.1", tier: .localGateway, method: .tcp, port: 80)
+        let healthyWeb = HostConfig(displayName: "Web A", address: "a.example", tier: .remoteService, method: .https, port: 443)
+        let failingWeb = HostConfig(
+            displayName: "Web B",
+            address: "b.example",
+            tier: .remoteService,
+            method: .https,
+            port: 443,
+            thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        )
+        let date = Date(timeIntervalSince1970: 5_100)
+        let healthyGateway = PingResult.success(hostID: gateway.id, latency: .milliseconds(5), timestamp: date)
+            .withHostMetadata(from: gateway)
+        let healthyA = PingResult.success(hostID: healthyWeb.id, latency: .milliseconds(20), timestamp: date)
+            .withHostMetadata(from: healthyWeb)
+        let httpB = PingResult.failure(hostID: failingWeb.id, reason: .httpError, timestamp: date)
+            .withHostMetadata(from: failingWeb)
+
+        func health(for host: HostConfig, result: PingResult) -> HostHealth {
+            var health = HostHealth(hostID: host.id, thresholds: host.thresholds)
+            health.ingest(result)
+            return health
+        }
+        let rules = NotificationRuleSet(isEnabled: true, cooldown: .zero, alertTypes: [.internetLoss])
+        let diagnoser = NetworkPerspectiveDiagnoser()
+
+        let httpHealth: [UUID: HostHealth] = [
+            gateway.id: health(for: gateway, result: healthyGateway),
+            healthyWeb.id: health(for: healthyWeb, result: healthyA),
+            failingWeb.id: health(for: failingWeb, result: httpB),
+        ]
+        let httpDiagnosis = diagnoser.diagnose(hosts: [gateway, healthyWeb, failingWeb], healthByHost: httpHealth)
+        XCTAssertEqual(httpDiagnosis.scope, .allReachable)
+        XCTAssertEqual(httpDiagnosis.evidenceNote, "3/3 monitored hosts healthy")
+        XCTAssertTrue(httpDiagnosis.detail.contains("3 monitored hosts responding"), httpDiagnosis.detail)
+        var engine = AlertDecisionEngine(rules: rules)
+        XCTAssertNil(
+            engine.diagnosisAlertCandidate(httpDiagnosis, at: date),
+            "HTTP 5xx service failure must not produce an internet-loss diagnosis alert: \(httpDiagnosis)"
+        )
+
+        let degradedWeb = HostConfig(
+            displayName: "Web C",
+            address: "c.example",
+            tier: .remoteService,
+            method: .https,
+            port: 443,
+            thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 5)
+        )
+        let httpC = PingResult.failure(hostID: degradedWeb.id, reason: .httpError, timestamp: date)
+            .withHostMetadata(from: degradedWeb)
+        var degradedHealth = HostHealth(hostID: degradedWeb.id, thresholds: degradedWeb.thresholds)
+        degradedHealth.ingest(httpC)
+        XCTAssertEqual(degradedHealth.status, .degraded)
+        let degradedDiagnosis = diagnoser.diagnose(
+            hosts: [degradedWeb],
+            healthByHost: [degradedWeb.id: degradedHealth]
+        )
+        XCTAssertEqual(
+            degradedDiagnosis.scope,
+            .allReachable,
+            "an HTTP 5xx before the down threshold must not trigger path-degradation diagnosis: \(degradedDiagnosis)"
+        )
+        XCTAssertEqual(degradedDiagnosis.evidenceNote, "1/1 monitored hosts healthy")
+        XCTAssertTrue(degradedDiagnosis.detail.contains("1 monitored host responding"), degradedDiagnosis.detail)
+
+        let connB = PingResult.failure(hostID: failingWeb.id, reason: .networkUnavailable, timestamp: date)
+            .withHostMetadata(from: failingWeb)
+        let connHealth = httpHealth.merging([failingWeb.id: health(for: failingWeb, result: connB)]) { _, new in new }
+        let connDiagnosis = diagnoser.diagnose(hosts: [gateway, healthyWeb, failingWeb], healthByHost: connHealth)
+        var positiveEngine = AlertDecisionEngine(rules: rules)
+        XCTAssertEqual(
+            positiveEngine.diagnosisAlertCandidate(connDiagnosis, at: date)?.decision,
+            .internetLoss
+        )
+    }
+
+    func testHTTP5xxResponsesDoNotCountAsInternetLossConnectivityFailures() {
+        let hostA = HostConfig(displayName: "HTTPS A", address: "a.example", method: .https, port: 443)
+        let hostB = HostConfig(displayName: "HTTPS B", address: "b.example", method: .https, port: 443)
+        let date = Date(timeIntervalSince1970: 5_000)
+        let rules = NotificationRuleSet(isEnabled: true, cooldown: .zero, alertTypes: [.internetLoss])
+        let httpA = PingResult.failure(hostID: hostA.id, reason: .httpError, timestamp: date)
+            .withHostMetadata(from: hostA)
+        let httpB = PingResult.failure(hostID: hostB.id, reason: .httpError, timestamp: date)
+            .withHostMetadata(from: hostB)
+
+        func health(for host: HostConfig, result: PingResult) -> HostHealth {
+            var health = HostHealth(hostID: host.id, thresholds: host.thresholds)
+            health.ingest(result)
+            return health
+        }
+        var coordinator = BroadOutageAlertCoordinator()
+        XCTAssertNil(
+            coordinator.aggregateCandidate(
+                hosts: [hostA, hostB],
+                healthByHost: [
+                    hostA.id: health(for: hostA, result: httpA),
+                    hostB.id: health(for: hostB, result: httpB),
+                ],
+                rules: rules
+            ),
+            "HTTP 5xx responses prove connectivity and must not aggregate as internet loss"
+        )
+        var engine = AlertDecisionEngine(rules: rules)
+        XCTAssertNil(engine.evaluateInternetLoss(results: [httpA, httpB], at: date))
+
+        let connA = PingResult.failure(hostID: hostA.id, reason: .networkUnavailable, timestamp: date)
+            .withHostMetadata(from: hostA)
+        let connB = PingResult.failure(hostID: hostB.id, reason: .networkUnavailable, timestamp: date)
+            .withHostMetadata(from: hostB)
+        var connectionCoordinator = BroadOutageAlertCoordinator()
+        guard case let .internetLoss(connectionResults) = connectionCoordinator.aggregateCandidate(
+            hosts: [hostA, hostB],
+            healthByHost: [
+                hostA.id: health(for: hostA, result: connA),
+                hostB.id: health(for: hostB, result: connB),
+            ],
+            rules: rules
+        ) else {
+            return XCTFail("failed connections must aggregate as internet loss")
+        }
+        XCTAssertEqual(Set(connectionResults.map(\.hostID)), [hostA.id, hostB.id])
+        XCTAssertEqual(engine.evaluateInternetLoss(results: [connA, connB], at: date), .internetLoss)
     }
 
     func testTransitionAlertCooldownIsScopedPerHost() {
@@ -1419,5 +1913,22 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertEqual(evidence.map(\.healthyCount), expected.map(\.healthy), file: file, line: line)
         XCTAssertEqual(evidence.map(\.degradedCount), expected.map(\.degraded), file: file, line: line)
         XCTAssertEqual(evidence.map(\.downCount), expected.map(\.down), file: file, line: line)
+    }
+}
+
+private final class TestMonotonicClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: ContinuousClock.Instant
+
+    init(start: ContinuousClock.Instant = ContinuousClock.now) {
+        current = start
+    }
+
+    var now: ContinuousClock.Instant {
+        lock.withLock { current }
+    }
+
+    func advance(by duration: Duration) {
+        lock.withLock { current = current.advanced(by: duration) }
     }
 }

@@ -10,6 +10,8 @@ import PingScopeCore
 @MainActor
 final class MacPowerActivityMonitor {
     private let onChange: (CadenceInputs) -> Void
+    private let screenLockedProvider: () -> Bool
+    private let screenAsleepProvider: () -> Bool
     private var screenAsleep = false
     private var screenLocked = false
     private var uiVisible = true
@@ -17,7 +19,13 @@ final class MacPowerActivityMonitor {
     private var lastReported: CadenceInputs?
     private var hasStarted = false
 
-    init(onChange: @escaping (CadenceInputs) -> Void) {
+    init(
+        screenLockedProvider: @escaping () -> Bool = MacPowerActivityMonitor.currentScreenLocked,
+        screenAsleepProvider: @escaping () -> Bool = MacPowerActivityMonitor.currentScreenAsleep,
+        onChange: @escaping (CadenceInputs) -> Void
+    ) {
+        self.screenLockedProvider = screenLockedProvider
+        self.screenAsleepProvider = screenAsleepProvider
         self.onChange = onChange
     }
 
@@ -35,6 +43,9 @@ final class MacPowerActivityMonitor {
         NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged), name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
 
+        // Register observers before sampling initial state so a transition
+        // between the sample and registration cannot be missed.
+        seedInitialScreenState()
         installPowerSourceObserver()
         report()
     }
@@ -64,6 +75,49 @@ final class MacPowerActivityMonitor {
         guard uiVisible != visible else { return }
         uiVisible = visible
         report()
+    }
+
+    /// Seed from current state before listening: a menu-bar agent launched
+    /// via LoginItem while the screen is already locked/asleep otherwise
+    /// reports UI-obscured=false (full cadence) until the next transition.
+    private func seedInitialScreenState() {
+        screenAsleep = screenAsleepProvider()
+        screenLocked = screenLockedProvider()
+    }
+
+    nonisolated static func screenAsleep(
+        onlineDisplayCount: UInt32,
+        mainDisplayID: CGDirectDisplayID,
+        isMainDisplayActive: Bool
+    ) -> Bool {
+        // A headless Mac has no online/main display: never seed asleep, or
+        // no wake notification can ever clear the obscured cadence.
+        guard onlineDisplayCount > 0, mainDisplayID != 0 else { return false }
+        return !isMainDisplayActive
+    }
+
+    nonisolated private static func currentScreenAsleep() -> Bool {
+        var onlineCount: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &onlineCount) == .success else { return false }
+        let mainDisplayID = CGMainDisplayID()
+        return screenAsleep(
+            onlineDisplayCount: onlineCount,
+            mainDisplayID: mainDisplayID,
+            isMainDisplayActive: CGDisplayIsActive(mainDisplayID) != 0
+        )
+    }
+
+    nonisolated private static func currentScreenLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            // The session dictionary itself is unavailable; log this rather
+            // than silently assuming unlocked. An absent lock key inside a
+            // valid dictionary is normal for an unlocked screen.
+            DebugLog.write("power monitor: CGSession dictionary unavailable; assuming unlocked")
+            return false
+        }
+        if let locked = session["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let locked = session["kCGSSessionScreenIsLocked"] as? Bool { return locked }
+        return false
     }
 
     @objc func screenDidSleep() { screenAsleep = true; report() }

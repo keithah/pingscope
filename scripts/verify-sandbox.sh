@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
+set -uo pipefail
 # verify-sandbox.sh - Validate App Store build compliance
 #
 # Usage: verify-sandbox.sh /path/to/PingScope.app [appstore]
 # Pass "appstore" to require the sandbox entitlement to be enabled; without it a
 # Developer ID (unsandboxed) build is also accepted.
+# (No `set -e`: checks accumulate into EXIT_CODE for full diagnostics;
+# PlistBuddy probes legitimately exit non-zero for missing keys.)
 
-APP_PATH="$1"
+APP_PATH="${1:-}"
 EXPECTED_FLAVOR="${2:-}"
 
 if [ -z "$APP_PATH" ]; then
@@ -87,6 +90,47 @@ if [ -f "$PRIVACY_MANIFEST" ]; then
         echo "✓ Reason Code CA92.1: PRESENT (app-only UserDefaults)"
     else
         echo "✗ Reason Code CA92.1: MISSING (ERROR - required for UserDefaults access)"
+        EXIT_CODE=1
+    fi
+
+    # 5b. Check SystemBootTime declaration (systemUptime required-reason API).
+    # Parse the manifest structurally so the reason must belong to the
+    # SystemBootTime entry, not merely appear elsewhere in the file.
+    echo
+    echo "5b. Checking SystemBootTime API declaration..."
+    if python3 - "$PRIVACY_MANIFEST" <<'PRIVACY_CHECK'
+import plistlib
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as handle:
+        manifest = plistlib.load(handle)
+except Exception:
+    raise SystemExit(1)
+
+entries = manifest.get("NSPrivacyAccessedAPITypes", [])
+ok = any(
+    isinstance(entry, dict)
+    and entry.get("NSPrivacyAccessedAPIType") == "NSPrivacyAccessedAPICategorySystemBootTime"
+    and "35F9.1" in (entry.get("NSPrivacyAccessedAPITypeReasons") or [])
+    for entry in entries
+)
+raise SystemExit(0 if ok else 1)
+PRIVACY_CHECK
+    then
+        echo "✓ SystemBootTime API: DECLARED (35F9.1)"
+    else
+        echo "✗ SystemBootTime API: NOT DECLARED (ERROR - systemUptime requires 35F9.1)"
+        EXIT_CODE=1
+    fi
+
+    # 5c. Check collected-data declarations
+    echo
+    echo "5c. Checking collected-data declarations..."
+    if grep -q "NSPrivacyCollectedDataTypePreciseLocation" "$PRIVACY_MANIFEST"; then
+        echo "✓ PreciseLocation collected data: DECLARED"
+    else
+        echo "✗ PreciseLocation collected data: NOT DECLARED (ERROR - location tagging stores coordinates)"
         EXIT_CODE=1
     fi
 else

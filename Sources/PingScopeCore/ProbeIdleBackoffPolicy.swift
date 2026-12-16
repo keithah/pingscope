@@ -8,9 +8,14 @@ public enum ProbeIdleBackoffPolicy {
         baseInterval: Duration
     ) -> Duration {
         guard confirmedDownFailureCount > 1 else { return baseInterval }
-        let exponent = confirmedDownFailureCount - 1
+        guard baseInterval > .zero else { return maximumInterval }
+        // Clamp the exponent: pow(2, 1024+) is inf, and inf * 0/negative
+        // would trap in Duration.seconds. Any exponent past the cap is
+        // indistinguishable after the min() below.
+        let exponent = min(confirmedDownFailureCount - 1, 30)
         let capSeconds = max(baseInterval.seconds, maximumInterval.seconds)
         let intervalSeconds = min(baseInterval.seconds * pow(2, Double(exponent)), capSeconds)
+        guard intervalSeconds.isFinite else { return maximumInterval }
         return .seconds(intervalSeconds)
     }
 }

@@ -218,7 +218,6 @@ final class MacHistorySurfaceTests: XCTestCase {
             store: MacHistoryTestStore(results: samples),
             hostID: host.id,
             range: .h1,
-            host: host,
             allHosts: [host],
             now: now
         )
@@ -242,7 +241,6 @@ final class MacHistorySurfaceTests: XCTestCase {
             store: store,
             hostID: host.id,
             range: .h1,
-            host: host,
             allHosts: [host],
             now: now
         )
@@ -250,7 +248,6 @@ final class MacHistorySurfaceTests: XCTestCase {
             store: store,
             hostID: host.id,
             range: .d30,
-            host: host,
             allHosts: [host],
             now: now.addingTimeInterval(1)
         )
@@ -261,14 +258,6 @@ final class MacHistorySurfaceTests: XCTestCase {
         let latestQueryCount = await store.latestQueryCount()
         XCTAssertEqual(weeklyDigestQueryCount, 2)
         XCTAssertEqual(latestQueryCount, 2)
-    }
-
-    @MainActor
-    func testHistoryWindowFirstAppearanceTriggersPreparationOnlyOnce() {
-        var lifecycle = MacHistoryWindowLoadLifecycle()
-
-        XCTAssertTrue(lifecycle.consumeFirstAppearance())
-        XCTAssertFalse(lifecycle.consumeFirstAppearance())
     }
 
     func testSurfaceLoaderDropsSupersededHostAndRangeResult() async throws {
@@ -355,7 +344,7 @@ final class MacHistorySurfaceTests: XCTestCase {
             isCollecting: false
         )
 
-        let surface = MacHistorySurfacePresentation(loadResult: loadResult, host: host)
+        let surface = MacHistorySurfacePresentation(loadResult: loadResult)
         let report = try XCTUnwrap(MacHistoryReportPresentation.make(host: host, surface: surface))
 
         XCTAssertEqual(surface.mapPresentation.points.count, 1)
@@ -501,6 +490,30 @@ final class MacHistorySurfaceTests: XCTestCase {
         XCTAssertEqual(samples.count, 1)
         XCTAssertEqual(try XCTUnwrap(samples.first).timestamp.timeIntervalSince(now), 0, accuracy: 0.001)
     }
+
+    func testTruncatedLoadResultSurfacesDistinctlyOnMacPresentation() {
+        let hostID = UUID()
+        let now = Date(timeIntervalSince1970: 9_000_000)
+        let sample = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: now)
+        let presentation = MacHistorySurfacePresentation(loadResult: PingScopeIOSHistoryLoadResult(
+            hostID: hostID,
+            range: .d30,
+            cutoff: now.addingTimeInterval(-86_400),
+            endingAt: now,
+            samples: [sample],
+            chartReduction: HistoryChartReduction(samples: [sample]),
+            isCollecting: false,
+            isTruncated: true
+        ))
+
+        XCTAssertTrue(presentation.isTruncated)
+        XCTAssertFalse(presentation.isCollecting)
+        XCTAssertEqual(
+            presentation.truncatedText,
+            PingScopeIOSHistoryPresentation.truncatedText(sampleCount: 1)
+        )
+        XCTAssertEqual(presentation.graphPresentation, PingScopeIOSHistoryGraphPresentation(reduction: presentation.chartReduction))
+    }
 }
 
 private final class MacHistoryTestStore: PingHistoryStore, @unchecked Sendable {
@@ -527,7 +540,6 @@ private actor MacControlledHistorySurfaceLoader: MacHistorySurfaceLoading {
         store: any PingHistoryStore,
         hostID: UUID,
         range: HistoryRange,
-        host: HostConfig?,
         allHosts: [HostConfig],
         now: Date
     ) async -> MacHistorySurfacePresentation? {

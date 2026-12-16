@@ -20,7 +20,11 @@ enum RecentSamplesLayout {
         let maximumRows = max(sampleCount, minimumVisibleRows)
         guard let availableHeight else { return minimumVisibleRows }
         guard availableHeight.isFinite else { return maximumRows }
-        return min(max(Int(availableHeight / rowHeight), minimumVisibleRows), maximumRows)
+        // Clamp before Int conversion: finite-but-enormous heights (e.g.
+        // CGFloat.greatestFiniteMagnitude as an unspecified-dimension
+        // stand-in) would trap Int(Double).
+        let clampedHeight = min(max(availableHeight, 0), 1_000_000)
+        return min(max(Int(clampedHeight / rowHeight), minimumVisibleRows), maximumRows)
     }
 }
 

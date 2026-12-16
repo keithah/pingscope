@@ -2,7 +2,7 @@ import AppKit
 import PingScopeCore
 import SwiftUI
 
-final class OverlayWindow: NSWindow {
+final class OverlayWindow: NSPanel {
     /// Pointer travel before a press becomes a drag rather than a click.
     static let dragThreshold: CGFloat = 4
 
@@ -15,7 +15,7 @@ final class OverlayWindow: NSWindow {
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.titled, .fullSizeContentView, .resizable],
+            styleMask: [.titled, .fullSizeContentView, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -27,6 +27,9 @@ final class OverlayWindow: NSWindow {
         standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
         level = .normal
+        // NSPanel defaults this to true (NSWindow defaults false); the
+        // persistent overlay must stay visible when PingScope deactivates.
+        hidesOnDeactivate = false
         collectionBehavior = [.fullScreenAuxiliary]
         isMovableByWindowBackground = false
         ignoresMouseEvents = false
@@ -42,7 +45,11 @@ final class OverlayWindow: NSWindow {
         resizeIncrements = NSSize(width: 1, height: 1)
     }
 
-    override var canBecomeKey: Bool { false }
+    // Key-capable so Full Keyboard Access/Tab can reach the host selector
+    // and buttons inside the overlay (mouse-only interaction made them
+    // keyboard-inaccessible). Dragging is intercepted in sendEvent before
+    // AppKit hit-testing, so this does not affect move behavior.
+    override var canBecomeKey: Bool { true }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .rightMouseDown,
@@ -110,8 +117,15 @@ private protocol OverlayContextMenuPresenting: AnyObject {
     func presentOverlayContextMenu(with event: NSEvent)
 }
 
+/// Hosting view that accepts the first mouse click while the window is
+/// inactive, so making the overlay window key-capable (keyboard access)
+/// does not swallow the first click into window activation.
+private final class OverlayHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class OverlayContainerView: NSView {
-    private let hostingView: NSHostingView<AnyView>
+    private let hostingView: OverlayHostingView<AnyView>
     private let isCompact: () -> Bool
     private let hostOptions: () -> [(UUID, String, Bool)]
     private let onToggleCompact: () -> Void
@@ -142,7 +156,7 @@ final class OverlayContainerView: NSView {
         showsLegend: @escaping () -> Bool,
         onToggleLegend: @escaping () -> Void
     ) {
-        self.hostingView = NSHostingView(rootView: AnyView(rootView))
+        self.hostingView = OverlayHostingView(rootView: AnyView(rootView))
         self.isCompact = isCompact
         self.hostOptions = hostOptions
         self.onToggleCompact = onToggleCompact

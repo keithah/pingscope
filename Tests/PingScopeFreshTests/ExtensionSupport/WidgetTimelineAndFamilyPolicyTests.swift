@@ -212,7 +212,8 @@ final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
 
         let missing = WidgetTimelineEntryMapper.entries(now: now, contentGeneratedAt: nil)
         XCTAssertEqual(missing.map(\.date), beyondHorizon.map(\.date))
-        XCTAssertTrue(missing.allSatisfy { !$0.isStale })
+        // No content at all is stale, not live.
+        XCTAssertTrue(missing.allSatisfy { $0.isStale })
     }
 
     func testWidgetFamilyGraphPolicyIsConsistentForEveryFamilyWithRoom() {

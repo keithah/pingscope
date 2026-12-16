@@ -40,7 +40,7 @@ struct BroadOutageAlertCoordinator {
             .compactMap(\.latestResult)
         guard latestResults.count == alertableHostIDs.count else { return nil }
 
-        let failedHostIDs = Set(latestResults.filter { !$0.isSuccess }.map(\.hostID))
+        let failedHostIDs = Set(latestResults.filter(\.isConnectivityFailure).map(\.hostID))
         let failureRatio = Double(failedHostIDs.count) / Double(latestResults.count)
         let isOutage = failureRatio >= rules.internetLossFailureRatio
 
@@ -147,7 +147,7 @@ struct BroadOutageAlertCoordinator {
         let alertableHostIDs = alertableHostIDs(hosts)
         return Set(healthByHost.values.compactMap { health in
             guard alertableHostIDs.contains(health.hostID),
-                  health.latestResult?.isSuccess == false else {
+                  health.latestResult?.isConnectivityFailure == true else {
                 return nil
             }
             return health.hostID
@@ -155,6 +155,8 @@ struct BroadOutageAlertCoordinator {
     }
 
     private static func alertableHostIDs(_ hosts: [HostConfig]) -> Set<UUID> {
-        Set(hosts.filter { $0.isEnabled && $0.notifications != .muted }.map(\.id))
+        Set(hosts.filter {
+            $0.isEnabled && $0.notifications != .muted && $0.isMeasurementSupported
+        }.map(\.id))
     }
 }

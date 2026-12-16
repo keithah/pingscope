@@ -39,7 +39,7 @@ final class PingScopeIOSHistoryLoaderTests: XCTestCase {
             XCTAssertEqual(query.method, .latestSamples)
             XCTAssertEqual(query.hostID, hostID)
             XCTAssertEqual(query.since, range.cutoff(endingAt: now))
-            XCTAssertEqual(query.limit, range.queryLimit)
+            XCTAssertEqual(query.limit, range.queryLimit + 1)
         }
     }
 
@@ -103,15 +103,37 @@ final class PingScopeIOSHistoryLoaderTests: XCTestCase {
         XCTAssertEqual(late?.isCollecting, true)
 
         let atLimit = (0..<HistoryRange.h1.queryLimit).map { index in
-            sample(hostID: hostID, at: cutoff.addingTimeInterval(Double(index)), latency: 10)
+            sample(hostID: hostID, at: cutoff.addingTimeInterval(Double(index + 1)), latency: 10)
         }
-        let limited = await PingScopeIOSHistoryLoader().load(
+        let exactWindow = await PingScopeIOSHistoryLoader().load(
             store: HistoryQueryRecordingStore(results: atLimit),
             hostID: hostID,
             range: .h1,
             now: now
         )
-        XCTAssertEqual(limited?.isCollecting, true)
+        XCTAssertEqual(exactWindow?.isTruncated, false, "filling the window exactly is not truncation")
+        XCTAssertEqual(exactWindow?.isCollecting, false)
+        XCTAssertEqual(exactWindow?.samples.count, HistoryRange.h1.queryLimit)
+
+        let oldestInsideRange = sample(hostID: hostID, at: cutoff, latency: 9)
+        let overLimit = [oldestInsideRange] + atLimit
+        let limited = await PingScopeIOSHistoryLoader().load(
+            store: HistoryQueryRecordingStore(results: overLimit),
+            hostID: hostID,
+            range: .h1,
+            now: now
+        )
+        // With an extra qualifying in-range sample present the window is
+        // truncated (not "collecting"); retain the newest queryLimit samples.
+        XCTAssertEqual(limited?.isCollecting, false)
+        XCTAssertEqual(limited?.isTruncated, true)
+        XCTAssertEqual(limited?.samples.count, HistoryRange.h1.queryLimit)
+        XCTAssertEqual(
+            limited?.samples.map(\.id),
+            atLimit.map(\.id),
+            "the extra oldest in-range sample must be dropped from the presented window"
+        )
+        XCTAssertEqual(late?.isTruncated, false)
     }
 
     func testHistoryRefreshPolicyNeverTurnsOperationalRefreshIntoRangedQuery() {

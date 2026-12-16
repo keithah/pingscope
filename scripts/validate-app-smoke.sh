@@ -3,6 +3,7 @@ set -euo pipefail
 
 APP_PATH="${1:-/Applications/PingScope.app}"
 LOG_PATH="${HOME}/Library/Caches/PingScope/pingscope-debug.log"
+ROTATED_LOG_PATH="${LOG_PATH%.log}.1.log"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -122,7 +123,62 @@ window_bounds() {
 
 osascript -e 'tell application "System Events" to if not UI elements enabled then error "Accessibility is not enabled for this terminal"'
 
-rm -f "$LOG_PATH"
+# Snapshot real defaults + debug log (current and rotated); all are restored
+# on exit, including removing run-created logs when none existed before.
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+snapshot_pingscope_defaults
+PINGSCOPE_SMOKE_LOG_BACKUP=""
+PINGSCOPE_SMOKE_LOG_EXISTED=0
+if [[ -f "$LOG_PATH" ]]; then
+  PINGSCOPE_SMOKE_LOG_EXISTED=1
+  PINGSCOPE_SMOKE_LOG_BACKUP="$(mktemp)"
+  cp "$LOG_PATH" "$PINGSCOPE_SMOKE_LOG_BACKUP"
+fi
+PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP=""
+PINGSCOPE_SMOKE_ROTATED_LOG_EXISTED=0
+if [[ -f "$ROTATED_LOG_PATH" ]]; then
+  PINGSCOPE_SMOKE_ROTATED_LOG_EXISTED=1
+  PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP="$(mktemp)"
+  cp "$ROTATED_LOG_PATH" "$PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP"
+fi
+restore_log_file() {
+  local target="$1"
+  local existed="$2"
+  local backup="$3"
+  if [[ "${existed}" -eq 1 ]]; then
+    if cp "${backup}" "${target}" 2>/dev/null; then
+      rm -f "${backup}"
+    else
+      echo "WARN: debug-log restore failed; backup kept at ${backup}" >&2
+      return 1
+    fi
+  else
+    rm -f "${target}"
+  fi
+  return 0
+}
+restore_smoke_state() {
+  local original_status=$?
+  local restore_failed=0
+  # Stop the app before any restore: it can rewrite its preferences until
+  # it exits, and its open debug-log handle would overwrite restored entries.
+  if stop_pingscope_and_wait; then
+    restore_pingscope_defaults || restore_failed=1
+    restore_log_file "$LOG_PATH" "$PINGSCOPE_SMOKE_LOG_EXISTED" "$PINGSCOPE_SMOKE_LOG_BACKUP" || restore_failed=1
+    restore_log_file "$ROTATED_LOG_PATH" "$PINGSCOPE_SMOKE_ROTATED_LOG_EXISTED" "$PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP" || restore_failed=1
+  else
+    restore_failed=1
+    [[ -n "$PINGSCOPE_SMOKE_LOG_BACKUP" ]] && echo "WARN: PingScope exit was not confirmed; debug-log backup kept at ${PINGSCOPE_SMOKE_LOG_BACKUP}" >&2
+    [[ -n "$PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP" ]] && echo "WARN: PingScope exit was not confirmed; rotated debug-log backup kept at ${PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP}" >&2
+  fi
+  if [[ "${restore_failed}" -ne 0 && "${original_status}" -eq 0 ]]; then
+    exit 1
+  fi
+  exit "${original_status}"
+}
+trap restore_smoke_state EXIT
+
+rm -f "$LOG_PATH" "$ROTATED_LOG_PATH"
 pkill -x PingScope 2>/dev/null || true
 for _ in {1..30}; do
   if ! pgrep -x PingScope >/dev/null 2>&1; then

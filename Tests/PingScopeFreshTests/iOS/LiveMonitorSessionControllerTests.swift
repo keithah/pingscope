@@ -140,6 +140,33 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNotEqual(PingScopeIOSRunControlAction.selectionChanged(to: .oneMinute), .stop)
     }
 
+    func testIOSRunControlStopTapClearsPendingEndedSessionButRepeatStartIsNoop() {
+        XCTAssertEqual(
+            PingScopeIOSRunControlAction.action(
+                selecting: nil,
+                currentSessionEnded: true,
+                currentDuration: .oneMinute
+            ),
+            .stop,
+            "tapping the already-selected Stop segment must still deliver a Stop to clear a pending zero-host start"
+        )
+        XCTAssertNil(
+            PingScopeIOSRunControlAction.action(
+                selecting: .oneMinute,
+                currentSessionEnded: false,
+                currentDuration: .oneMinute
+            )
+        )
+        XCTAssertEqual(
+            PingScopeIOSRunControlAction.action(
+                selecting: .continuous,
+                currentSessionEnded: false,
+                currentDuration: .oneMinute
+            ),
+            .start(.continuous)
+        )
+    }
+
     func testIOSLiveActivityDecisionDoesNothingWithoutActiveSession() {
         let hostID = UUID()
 
@@ -728,6 +755,16 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(events, ["ended"])
     }
 
+    func testWidgetNetworkStatusCacheStaysConnectedUntilFirstPathDelivery() {
+        let cache = PingScopeIOSWidgetNetworkStatusCache()
+        XCTAssertEqual(cache.current(), .connected)
+        XCTAssertTrue(cache.record(.notConnected))
+        XCTAssertEqual(cache.current(), .notConnected)
+        XCTAssertFalse(cache.record(.notConnected))
+        XCTAssertTrue(cache.record(.noInternet))
+        XCTAssertEqual(cache.current(), .noInternet)
+    }
+
     @MainActor
     func testLiveActivityOwnershipCoordinatorEndsRequestCompletedAfterDisableAndDoesNotResurrectAfterReenable() async {
         let coordinator = PingScopeIOSLiveActivityOwnershipCoordinator<String>(masterEnabled: true)
@@ -1297,6 +1334,47 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertFalse(enriched.isVPN)
     }
 
+    func testHistoryLocationProviderKeepsStationaryFixWhileLocationUpdatesAreActive() throws {
+        let store = PingScopeIOSHistoryLocationSnapshotStore()
+        let fix = try XCTUnwrap(SampleLocation(latitude: 37.7749, longitude: -122.4194, horizontalAccuracy: 12))
+        let sampleTime = Date(timeIntervalSince1970: 10_000)
+        store.update(PingScopeIOSHistoryLocationSnapshot(
+            isTaggingEnabled: true,
+            isAuthorized: true,
+            fix: fix,
+            // Core Location's distance filter suppresses callbacks on a
+            // stationary device, so a fix older than the stale window is
+            // still the device's current coordinate while updates are active.
+            fixTimestamp: sampleTime.addingTimeInterval(-3_600),
+            areLocationUpdatesActive: true
+        ))
+
+        let enriched = store.makeHistorySampleEnricher()(
+            .success(hostID: UUID(), latency: .milliseconds(18), timestamp: sampleTime)
+        )
+
+        XCTAssertEqual(enriched.location?.latitude, fix.latitude)
+        XCTAssertEqual(enriched.location?.longitude, fix.longitude)
+    }
+
+    func testHistoryLocationProviderRejectsStaleFixWhenUpdatesAreInactive() throws {
+        let store = PingScopeIOSHistoryLocationSnapshotStore()
+        let fix = try XCTUnwrap(SampleLocation(latitude: 37.7749, longitude: -122.4194, horizontalAccuracy: 12))
+        let sampleTime = Date(timeIntervalSince1970: 10_000)
+        store.update(PingScopeIOSHistoryLocationSnapshot(
+            isTaggingEnabled: true,
+            isAuthorized: true,
+            fix: fix,
+            fixTimestamp: sampleTime.addingTimeInterval(-3_600)
+        ))
+
+        let enriched = store.makeHistorySampleEnricher()(
+            .success(hostID: UUID(), latency: .milliseconds(18), timestamp: sampleTime)
+        )
+
+        XCTAssertNil(enriched.location)
+    }
+
     func testHistoryLocationProviderCapturesNetworkWithoutLocationFix() {
         let original = PingResult.success(hostID: UUID(), latency: .milliseconds(18))
         let store = PingScopeIOSHistoryLocationSnapshotStore()
@@ -1399,6 +1477,64 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(enriched.networkName, "Wi-Fi")
     }
 
+    func testStaleFetchedWiFiNameFromSupersededPathIsDroppedAndEmptyRefetchClears() {
+        let store = PingScopeIOSHistoryLocationSnapshotStore()
+        store.updateNetwork(interface: "wifi", name: nil, isVPN: false)
+        let oldGeneration = store.currentNetworkGeneration()
+        store.updateNetwork(interface: "wifi", name: nil, isVPN: false)
+        let newGeneration = store.currentNetworkGeneration()
+        XCTAssertNotEqual(oldGeneration, newGeneration)
+
+        store.updateFetchedWiFiName(
+            "Old Network",
+            hasWiFiInfoEntitlement: true,
+            authorization: .always,
+            expectedNetworkGeneration: oldGeneration
+        )
+        var snapshot = store.snapshot()
+        XCTAssertNil(snapshot.networkName, "a fetch from a superseded Wi-Fi path must be ignored")
+
+        store.updateFetchedWiFiName(
+            "New Network",
+            hasWiFiInfoEntitlement: true,
+            authorization: .always,
+            expectedNetworkGeneration: newGeneration
+        )
+        snapshot = store.snapshot()
+        XCTAssertEqual(snapshot.networkName, "New Network")
+
+        store.updateNetwork(interface: "wifi", name: nil, isVPN: false)
+        let currentGeneration = store.currentNetworkGeneration()
+        store.updateFetchedWiFiName(
+            "Stale Again",
+            hasWiFiInfoEntitlement: true,
+            authorization: .always,
+            expectedNetworkGeneration: newGeneration
+        )
+        XCTAssertNil(store.snapshot().networkName)
+        store.updateFetchedWiFiName(
+            "Fresh",
+            hasWiFiInfoEntitlement: true,
+            authorization: .always,
+            expectedNetworkGeneration: currentGeneration
+        )
+        XCTAssertEqual(store.snapshot().networkName, "Fresh")
+        store.clearNetworkName(
+            ifInterfaceMatches: "wifi",
+            expectedNetworkGeneration: newGeneration
+        )
+        XCTAssertEqual(
+            store.snapshot().networkName,
+            "Fresh",
+            "a stale empty fetch must not clear the current network name"
+        )
+        store.clearNetworkName(
+            ifInterfaceMatches: "wifi",
+            expectedNetworkGeneration: currentGeneration
+        )
+        XCTAssertNil(store.snapshot().networkName)
+    }
+
     func testLateFetchedWiFiNameIsDroppedAfterAuthorizationRevocation() {
         let store = PingScopeIOSHistoryLocationSnapshotStore()
         store.updateNetwork(interface: "wifi", name: "Private SSID", isVPN: false)
@@ -1432,6 +1568,45 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         )
         XCTAssertEqual(enriched.networkInterface, "wifi")
         XCTAssertEqual(enriched.networkName, "Authorized SSID")
+    }
+
+    func testHistoryLocationFixCandidatesRequireActiveSessionStartAndDropOlderFixes() {
+        let sessionStart = Date(timeIntervalSince1970: 1_000)
+        let candidates = [
+            PingScopeIOSHistoryLocationFixCandidate(
+                latitude: 1,
+                longitude: 2,
+                timestamp: sessionStart.addingTimeInterval(-0.001)
+            ),
+            PingScopeIOSHistoryLocationFixCandidate(
+                latitude: 3,
+                longitude: 4,
+                timestamp: sessionStart
+            ),
+            PingScopeIOSHistoryLocationFixCandidate(
+                latitude: 5,
+                longitude: 6,
+                timestamp: nil
+            ),
+            PingScopeIOSHistoryLocationFixCandidate(
+                latitude: 7,
+                longitude: 8,
+                timestamp: sessionStart.addingTimeInterval(1)
+            ),
+        ]
+
+        XCTAssertTrue(
+            PingScopeIOSHistoryLocationFixReducer.sessionCandidates(
+                candidates,
+                sessionStartedAt: nil
+            ).isEmpty,
+            "late callbacks after a stop have no active session and must be dropped"
+        )
+        let filtered = PingScopeIOSHistoryLocationFixReducer.sessionCandidates(
+            candidates,
+            sessionStartedAt: sessionStart
+        )
+        XCTAssertEqual(filtered.map(\.latitude), [3, 7])
     }
 
     func testLatestValidHistoryLocationFixUsesNewestValidCandidate() throws {
@@ -1923,6 +2098,322 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(sharedState, SharedHostStoreState(hosts: hosts, selectedHostID: hosts[1].id))
     }
 
+    func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
+        let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let hosts = [
+            HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1"),
+            HostConfig(id: UUID(), displayName: "Google", address: "8.8.8.8"),
+        ]
+        PingScopeIOSHostStore(defaults: legacyDefaults, defaultHosts: hosts)
+            .save(hosts: hosts, selectedHostID: hosts[1].id)
+
+        let coldReadOnlyStore = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: [.defaultInternet],
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        _ = coldReadOnlyStore.loadHostsReadOnly()
+        XCTAssertNil(
+            sharedDefaults.data(forKey: SharedHostStoreKeys.current),
+            "read-only host lookup on a cold shared suite must not seed stored hosts"
+        )
+        XCTAssertNil(sharedDefaults.data(forKey: SharedHostStoreKeys.iOSHosts))
+
+        let store = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: [.defaultInternet],
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        let state = store.load()
+        XCTAssertEqual(state.hosts.map(\.id), hosts.map(\.id))
+        XCTAssertEqual(state.selectedHost.id, hosts[1].id)
+        // Keep the legacy `.standard` copy for rollback: downgrading to a
+        // build that only reads `.standard` must still find the user's hosts.
+        XCTAssertNotNil(legacyDefaults.data(forKey: SharedHostStoreKeys.iOSHosts))
+        XCTAssertNotNil(legacyDefaults.data(forKey: SharedHostStoreKeys.current))
+        let legacyState = legacyDefaults.data(forKey: SharedHostStoreKeys.current)
+            .flatMap { try? SharedHostStoreCodec.decode($0) }
+        XCTAssertEqual(legacyState?.hosts.map(\.id), hosts.map(\.id))
+        // Read-only load sees the migrated hosts without seeding anything.
+        XCTAssertEqual(store.loadHostsReadOnly().map(\.id), hosts.map(\.id))
+    }
+
+    func testIOSHostStoreRetriesUnreadableLegacyBlobAfterFallbackSave() {
+        let legacySuite = "PingScopeIOSHostRecoveryLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostRecoveryShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let fallbackHosts = [
+            HostConfig(id: UUID(), displayName: "Fallback One", address: "one.example"),
+            HostConfig(id: UUID(), displayName: "Fallback Two", address: "two.example")
+        ]
+        legacyDefaults.set(Data("not a host envelope".utf8), forKey: SharedHostStoreKeys.current)
+        legacyDefaults.set("allHosts", forKey: "PingScope.iOS.hostScope")
+
+        let first = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        let fallbackState = first.load()
+        XCTAssertEqual(fallbackState.hosts.map(\.id), fallbackHosts.map(\.id))
+        XCTAssertEqual(
+            fallbackState.hostScope,
+            .allHosts,
+            "an unreadable legacy blob must still preserve the legacy monitoring scope"
+        )
+        XCTAssertNotNil(
+            sharedDefaults.data(forKey: SharedHostStoreKeys.current),
+            "fallback defaults must persist once so their IDs stay stable across launches"
+        )
+        // Selection/scope-only saves must not discard the pending recovery.
+        _ = first.save(hosts: fallbackHosts, selectedHostID: fallbackHosts[1].id, hostScope: .allHosts)
+
+        // The legacy blob becomes readable on a later launch (e.g. after an
+        // app update can decode it); the pending recovery marker must still
+        // migrate it even though the new suite now exists.
+        let legacyHosts = [
+            HostConfig(id: UUID(), displayName: "Legacy Cloudflare", address: "1.1.1.1"),
+            HostConfig(id: UUID(), displayName: "Legacy Google", address: "8.8.8.8"),
+        ]
+        try! UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: legacyHosts, selectedHostID: legacyHosts[1].id))
+        legacyDefaults.set("focused", forKey: "PingScope.iOS.hostScope")
+
+        let second = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        let recovered = second.load()
+        XCTAssertEqual(recovered.hosts.map(\.id), legacyHosts.map(\.id))
+        XCTAssertEqual(recovered.selectedHost.id, legacyHosts[1].id)
+        XCTAssertEqual(recovered.hostScope, .allHosts, "newer shared scope must survive legacy recovery")
+    }
+
+    func testIOSHostStoreAcceptedCommitWithUnchangedHostsKeepsPendingLegacyRecovery() throws {
+        let legacySuite = "PingScopeIOSHostRecoverySameAcceptLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostRecoverySameAcceptShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let fallbackHosts = [HostConfig(id: UUID(), displayName: "Fallback", address: "fallback.example")]
+        legacyDefaults.set(Data("not a host envelope".utf8), forKey: SharedHostStoreKeys.current)
+        let store = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        _ = store.load()
+        store.commitAcceptedHostState(
+            SharedHostStoreState(hosts: fallbackHosts, selectedHostID: fallbackHosts[0].id)
+        )
+
+        let legacyHosts = [HostConfig(id: UUID(), displayName: "Legacy", address: "legacy.example")]
+        try UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: legacyHosts, selectedHostID: legacyHosts[0].id))
+
+        let second = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        XCTAssertEqual(
+            second.load().hosts.map(\.id),
+            legacyHosts.map(\.id),
+            "a same-host accepted commit must not discard the pending recovery"
+        )
+    }
+
+    func testIOSHostStoreLegacyRecoverySurvivesUnreadableSharedStore() throws {
+        let legacySuite = "PingScopeIOSHostRecoveryUnreadableLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostRecoveryUnreadableShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let fallbackHosts = [HostConfig(id: UUID(), displayName: "Fallback", address: "fallback.example")]
+        legacyDefaults.set(Data("not a host envelope".utf8), forKey: SharedHostStoreKeys.current)
+        let first = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        _ = first.load()
+        let baselineData = try XCTUnwrap(sharedDefaults.data(forKey: SharedHostStoreKeys.current))
+
+        // A transiently unreadable shared store must not look like a changed
+        // host list and discard the pending legacy recovery.
+        sharedDefaults.set(Data("corrupt shared blob".utf8), forKey: SharedHostStoreKeys.current)
+        let duringOutage = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        XCTAssertEqual(duringOutage.load().hosts.map(\.id), fallbackHosts.map(\.id))
+        _ = duringOutage.save(
+            hosts: fallbackHosts,
+            selectedHostID: fallbackHosts[0].id,
+            hostScope: .focused
+        )
+
+        let legacyHosts = [HostConfig(id: UUID(), displayName: "Legacy", address: "legacy.example")]
+        try UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: legacyHosts, selectedHostID: legacyHosts[0].id))
+        sharedDefaults.set(baselineData, forKey: SharedHostStoreKeys.current)
+
+        let afterRecovery = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        XCTAssertEqual(
+            afterRecovery.load().hosts.map(\.id),
+            legacyHosts.map(\.id),
+            "legacy recovery must still run once the shared store is readable again"
+        )
+    }
+
+    func testIOSHostStoreLegacyRecoveryDoesNotOverwriteChangedSharedState() throws {
+        let legacySuite = "PingScopeIOSHostRecoveryBaselineLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostRecoveryBaselineShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let fallbackHosts = [HostConfig(id: UUID(), displayName: "Fallback", address: "fallback.example")]
+        legacyDefaults.set(Data("not a host envelope".utf8), forKey: SharedHostStoreKeys.current)
+        let store = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        _ = store.load()
+
+        // Simulate a CloudKit host save that persists shared state without
+        // reaching commitAcceptedHostState before the app exits.
+        let syncedHosts = [HostConfig(id: UUID(), displayName: "Synced", address: "synced.example")]
+        try UserDefaultsSharedHostStore(defaults: sharedDefaults, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: syncedHosts, selectedHostID: syncedHosts[0].id))
+        // A selection-only save after the external host-list change must not
+        // rebase recovery onto that newer list.
+        _ = store.save(hosts: syncedHosts, selectedHostID: syncedHosts[0].id)
+
+        let legacyHosts = [HostConfig(id: UUID(), displayName: "Legacy", address: "legacy.example")]
+        try UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: legacyHosts, selectedHostID: legacyHosts[0].id))
+
+        let second = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        XCTAssertEqual(
+            second.load().hosts.map(\.id),
+            syncedHosts.map(\.id),
+            "legacy recovery must not overwrite shared state changed since the fallback was written"
+        )
+    }
+
+    func testIOSHostStoreUserSaveClearsPendingLegacyRecovery() throws {
+        let legacySuite = "PingScopeIOSHostRecoveryClearSaveLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostRecoveryClearSaveShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let fallbackHosts = [HostConfig(id: UUID(), displayName: "Fallback", address: "fallback.example")]
+        legacyDefaults.set(Data("not a host envelope".utf8), forKey: SharedHostStoreKeys.current)
+        let store = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        _ = store.load()
+        let editedHosts = [HostConfig(id: UUID(), displayName: "Edited", address: "edited.example")]
+        _ = store.save(hosts: editedHosts, selectedHostID: editedHosts[0].id)
+
+        let legacyHosts = [HostConfig(id: UUID(), displayName: "Legacy", address: "legacy.example")]
+        try UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: legacyHosts, selectedHostID: legacyHosts[0].id))
+
+        let second = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        XCTAssertEqual(second.load().hosts.map(\.id), editedHosts.map(\.id))
+    }
+
+    func testIOSHostStoreAcceptedCommitClearsPendingLegacyRecovery() throws {
+        let legacySuite = "PingScopeIOSHostRecoveryClearAcceptLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostRecoveryClearAcceptShared.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        let sharedDefaults = UserDefaults(suiteName: sharedSuite)!
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let fallbackHosts = [HostConfig(id: UUID(), displayName: "Fallback", address: "fallback.example")]
+        legacyDefaults.set(Data("not a host envelope".utf8), forKey: SharedHostStoreKeys.current)
+        let store = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        _ = store.load()
+        let acceptedHosts = [HostConfig(id: UUID(), displayName: "Accepted", address: "accepted.example")]
+        let acceptedState = SharedHostStoreState(hosts: acceptedHosts, selectedHostID: acceptedHosts[0].id)
+        try UserDefaultsSharedHostStore(defaults: sharedDefaults, legacyPlatform: .iOS).save(acceptedState)
+        store.commitAcceptedHostState(acceptedState)
+
+        let legacyHosts = [HostConfig(id: UUID(), displayName: "Legacy", address: "legacy.example")]
+        try UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: legacyHosts, selectedHostID: legacyHosts[0].id))
+
+        let second = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: fallbackHosts,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        XCTAssertEqual(second.load().hosts.map(\.id), acceptedHosts.map(\.id))
+    }
+
     func testIOSHostStorePersistsAllHostsIndependentlyFromConcreteSelection() {
         let suite = "PingScopeIOSHostScopeTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -2139,6 +2630,87 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(finalized.thresholds.degradedMilliseconds, 125)
         XCTAssertEqual(finalized.thresholds.downAfterFailures, 4)
         XCTAssertTrue(draft.validationErrors.isEmpty)
+    }
+
+    func testIOSHostDraftPreservesForeignMethodAcrossUnrelatedEdits() throws {
+        let host = HostConfig(displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "quic"
+        object["tier"] = "satellite"
+        object["notifications"] = "digest"
+        object.removeValue(forKey: "port")
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+
+        var draft = PingScopeIOSHostDraft(host: foreign)
+        draft.displayName = "Renamed"
+        let edited = draft.finalizedHost
+        XCTAssertEqual(edited.preservedForeignMethodRawValue, "quic")
+        XCTAssertEqual(edited.preservedForeignTierRawValue, "satellite")
+        XCTAssertEqual(edited.preservedForeignNotificationsRawValue, "digest")
+        XCTAssertNil(edited.port)
+        let encoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(edited)) as? [String: Any]
+        )
+        XCTAssertEqual(encoded["method"] as? String, "quic")
+        XCTAssertEqual(encoded["tier"] as? String, "satellite")
+        XCTAssertEqual(encoded["notifications"] as? String, "digest")
+
+        draft.apply(method: .udp)
+        XCTAssertNil(draft.finalizedHost.preservedForeignMethodRawValue)
+    }
+
+    func testIOSHostDraftExplicitNoneOrInheritClearsPreservedForeignValues() throws {
+        let host = HostConfig(displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["tier"] = "satellite"
+        object["notifications"] = "digest"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+
+        var clearTier = PingScopeIOSHostDraft(host: foreign)
+        clearTier.apply(tier: nil)
+        XCTAssertNil(clearTier.finalizedHost.preservedForeignTierRawValue)
+        XCTAssertEqual(clearTier.finalizedHost.preservedForeignNotificationsRawValue, "digest")
+
+        var clearNotifications = PingScopeIOSHostDraft(host: foreign)
+        clearNotifications.apply(notifications: .inherit)
+        XCTAssertNil(clearNotifications.finalizedHost.preservedForeignNotificationsRawValue)
+        XCTAssertEqual(clearNotifications.finalizedHost.preservedForeignTierRawValue, "satellite")
+    }
+
+    func testUnsupportedMethodSessionExplainsInsteadOfSilentlyCompleting() async throws {
+        let host = HostConfig(displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let probe = RecordingProbe(results: [
+            .success(hostID: foreign.id, latency: .milliseconds(5))
+        ])
+        let controller = LiveMonitorSessionController(
+            host: foreign,
+            probeFactory: StaticProbeFactory(probe: probe)
+        )
+
+        await controller.start(duration: .continuous)
+        var snapshot = await controller.snapshot()
+        for _ in 0..<100 where snapshot.session?.phase(at: Date()) != .ended {
+            try await Task.sleep(for: .milliseconds(5))
+            snapshot = await controller.snapshot()
+        }
+
+        XCTAssertEqual(snapshot.session?.endReason, .unsupportedMethod)
+        XCTAssertEqual(snapshot.health.latestResult?.failureReason, .unsupportedMethod)
+        XCTAssertEqual(snapshot.health.latestResult?.failureReason?.userMessage, "Unsupported method")
+        let measurements = await probe.measurementCount
+        XCTAssertEqual(measurements, 0)
     }
 
     func testIOSHostDraftPreservesDisabledStateWhenFinalized() {
@@ -3290,6 +3862,182 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(endedIDs, [LiveMonitorBackgroundTaskID(rawValue: 1)])
     }
 
+    func testBackgroundRuntimeEndDuringSuspendedBeginEndsOrphanedTask() async {
+        let client = SuspendedBeginBackgroundTaskClient()
+        let runtime = LiveMonitorBackgroundRuntime(client: client)
+
+        let beginTask = Task { await runtime.begin {} }
+        let started = await client.waitForBeginStart()
+        guard started else {
+            await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9))
+            beginTask.cancel()
+            await beginTask.value
+            await runtime.end()
+            return XCTFail("the background begin did not start before the readiness deadline")
+        }
+        // User stops the monitor while the OS has not yet returned a task ID.
+        await runtime.end()
+        await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9))
+        await beginTask.value
+
+        let endedIDs = await client.endedIDsSnapshot()
+        XCTAssertEqual(
+            endedIDs,
+            [LiveMonitorBackgroundTaskID(rawValue: 9)],
+            "a begin suspended across end() must end the orphaned OS task instead of leaking it"
+        )
+    }
+
+    func testHistoryWriteBufferJoinsTimedOutDrainInsteadOfOverlappingNextFlush() async throws {
+        let store = SerializedBatchHistoryStore()
+        let buffer = LiveHistoryWriteBuffer(
+            store: store,
+            maxBatchSize: 2,
+            flushDelay: .seconds(60),
+            flushDeadline: .milliseconds(60)
+        )
+        let host = HostConfig(displayName: "Example", address: "example.com")
+        let samples = (0..<3).map { index in
+            PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(Double(index + 1)),
+                timestamp: Date(timeIntervalSince1970: Double(index))
+            )
+        }
+
+        do {
+            await buffer.append(samples[0])
+            await buffer.append(samples[1])
+
+            let firstFlush = Task {
+                await buffer.flushNow()
+                return true
+            }
+            for _ in 0..<200 {
+                if await store.appendCallsSnapshot().count >= 1 { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let callsBeforeTimeout = await store.appendCallsSnapshot()
+            XCTAssertEqual(callsBeforeTimeout.count, 1)
+            guard await awaitIOSWatchdog(firstFlush, timeout: .seconds(1)) == true else {
+                await store.releaseFirstAppend()
+                return XCTFail("first timed flush did not return before watchdog deadline")
+            }
+            await buffer.append(samples[2])
+
+            let timeoutWaitTracker = FlushJoinWaitTracker()
+            await buffer.setFlushWaitObserverForTesting { await timeoutWaitTracker.recordWait() }
+            let secondFlush = Task {
+                await buffer.flushNow()
+                return true
+            }
+            let joinedTimedOutDrain = await timeoutWaitTracker.waitForCount(1, timeout: .seconds(1))
+            guard joinedTimedOutDrain else {
+                await store.releaseFirstAppend()
+                return XCTFail("second flush did not enter the join path for the timed-out drain")
+            }
+            await buffer.setFlushWaitObserverForTesting(nil)
+            guard await awaitIOSWatchdog(secondFlush, timeout: .seconds(1)) == true else {
+                await store.releaseFirstAppend()
+                return XCTFail("second timed flush did not return before watchdog deadline")
+            }
+            let beforeRelease = await store.appendCallsSnapshot()
+            XCTAssertEqual(
+                beforeRelease.count,
+                1,
+                "a second flush after a timeout must join the active drain, not append a second batch concurrently"
+            )
+
+            await store.releaseFirstAppend()
+            var calls = beforeRelease
+            for _ in 0..<200 {
+                calls = await store.appendCallsSnapshot()
+                if calls.count >= 2 { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(calls.map { $0.map(\.id) }, [
+                [samples[0].id, samples[1].id],
+                [samples[2].id],
+            ])
+            let maxConcurrent = await store.maxConcurrentAppends()
+            XCTAssertEqual(maxConcurrent, 1)
+        } catch {
+            await store.releaseFirstAppend()
+            throw error
+        }
+    }
+
+    func testHistoryWriteBufferSecondFlushWaitsForActiveDrainBeforeDeadline() async throws {
+        let store = SerializedBatchHistoryStore()
+        let buffer = LiveHistoryWriteBuffer(
+            store: store,
+            maxBatchSize: 10,
+            flushDelay: .seconds(60),
+            flushDeadline: .seconds(1)
+        )
+        let host = HostConfig(displayName: "Example", address: "example.com")
+        let samples = (0..<2).map { index in
+            PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(Double(index + 1)),
+                timestamp: Date(timeIntervalSince1970: Double(index))
+            )
+        }
+        do {
+            await buffer.append(samples[0])
+            await buffer.append(samples[1])
+            let firstFlush = Task {
+                await buffer.flushNow()
+                return true
+            }
+            for _ in 0..<200 {
+                if await store.appendCallsSnapshot().count >= 1 { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let startedCalls = await store.appendCallsSnapshot()
+            XCTAssertEqual(startedCalls.count, 1)
+
+            let secondFlushDone = IOSAllHostsCompletion()
+            let waitTracker = FlushJoinWaitTracker()
+            await buffer.setFlushWaitObserverForTesting { await waitTracker.recordWait() }
+            let secondFlush = Task {
+                await buffer.flushNow()
+                await secondFlushDone.markComplete()
+                return true
+            }
+            let joinedSecondWait = await waitTracker.waitForCount(1, timeout: .seconds(1))
+            guard joinedSecondWait else {
+                await store.releaseFirstAppend()
+                return XCTFail("the second flush did not enter the join path for the active drain")
+            }
+            // Keep the append blocked for a bounded window shorter than the
+            // flush deadline; a flush that returns early must complete here.
+            try await Task.sleep(for: .milliseconds(100))
+            let completedEarly = await secondFlushDone.isComplete
+            XCTAssertFalse(
+                completedEarly,
+                "a second flush must keep waiting for the active drain while the deadline remains"
+            )
+
+            await buffer.setFlushWaitObserverForTesting(nil)
+            await store.releaseFirstAppend()
+            guard await awaitIOSWatchdog(firstFlush, timeout: .seconds(2)) == true,
+                  await awaitIOSWatchdog(secondFlush, timeout: .seconds(2)) == true else {
+                await store.releaseFirstAppend()
+                return XCTFail("flushes did not complete before watchdog deadline")
+            }
+            let completed = await secondFlushDone.isComplete
+            XCTAssertTrue(completed)
+            let calls = await store.appendCallsSnapshot()
+            XCTAssertEqual(calls.map { $0.map(\.id) }, [[samples[0].id, samples[1].id]])
+            let maxConcurrent = await store.maxConcurrentAppends()
+            XCTAssertEqual(maxConcurrent, 1)
+        } catch {
+            await store.releaseFirstAppend()
+            throw error
+        }
+    }
+
     func testIOSAllHostsCoordinatorFansOutToEnabledHostsInSavedOrder() async {
         let enabledA = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
         let disabledB = HostConfig(id: UUID(), displayName: "Disabled", address: "8.8.8.8", isEnabled: false)
@@ -3324,6 +4072,74 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(session?.duration, .oneMinute)
         XCTAssertEqual(session?.startedAt, startedAt)
         XCTAssertEqual(session?.remainingDuration(at: startedAt), .seconds(60))
+    }
+
+    func testHistoryWriteBufferFlushNowDrainsEvenWhenCallerCancelled() async throws {
+        let store = SerializedBatchHistoryStore(blockNext: false)
+        let buffer = LiveHistoryWriteBuffer(
+            store: store,
+            maxBatchSize: 10,
+            flushDelay: .seconds(60),
+            flushDeadline: .seconds(1)
+        )
+        let host = HostConfig(displayName: "Example", address: "example.com")
+        let sample = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(5),
+            timestamp: Date(timeIntervalSince1970: 10)
+        )
+        await buffer.append(sample)
+
+        let gate = DeferredFlushStartGate()
+        let task = Task { () -> Bool in
+            await gate.wait()
+            let wasCancelled = Task.isCancelled
+            await buffer.flushNow()
+            return wasCancelled
+        }
+        await gate.waitUntilStarted()
+        task.cancel()
+        await gate.release()
+        let wasCancelledBeforeFlush = await task.value
+        XCTAssertTrue(wasCancelledBeforeFlush, "the child must be cancelled before entering flushNow()")
+
+        let calls = await store.appendCallsSnapshot()
+        XCTAssertEqual(calls.map { $0.map(\.id) }, [[sample.id]])
+    }
+
+    func testIOSAllHostsCoordinatorStartsHostEnabledAfterZeroHostStart() async {
+        let factory = RecordingIOSAllHostsControllerFactory()
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 20_500))
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(
+            controllerFactory: factory,
+            now: { clock.currentDate }
+        )
+
+        await coordinator.reconcile(hosts: [])
+        await coordinator.start(duration: .oneMinute)
+        let emptySession = await coordinator.session()
+        XCTAssertEqual(emptySession?.endReason, .completed)
+        let emptyStarted = await factory.startedHostIDs
+        XCTAssertTrue(emptyStarted.isEmpty)
+
+        // Advance past the original empty start's one-minute deadline: a host
+        // enabled later intentionally starts a fresh full-duration session at
+        // reconciliation time.
+        clock.advance(by: .seconds(90))
+        // The app reports the zero-host completion through stop(.completed);
+        // that must not erase the pending Start intent.
+        await coordinator.stop(reason: .completed)
+        let host = HostConfig(id: UUID(), displayName: "Later", address: "later.example")
+        await coordinator.reconcile(hosts: [host])
+        let reconciledAt = clock.currentDate
+
+        let startedHostIDs = await factory.startedHostIDs
+        XCTAssertEqual(startedHostIDs, [host.id])
+        let session = await coordinator.session()
+        XCTAssertEqual(session?.duration, .oneMinute)
+        XCTAssertEqual(session?.startedAt, reconciledAt)
+        XCTAssertEqual(session?.isActive(at: reconciledAt), true)
+        XCTAssertEqual(session?.isActive(at: reconciledAt.addingTimeInterval(60)), false)
     }
 
     func testIOSAllHostsScopeRoundTripPreservesEveryHostsGraphSeries() async {
@@ -4249,6 +5065,34 @@ private actor IOSRealAllHostsControllerFactory: PingScopeIOSMultiHostSessionCont
     }
 }
 
+private actor DeferredFlushStartGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var started = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+
+    func wait() async {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func waitUntilStarted() async {
+        guard !started else { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let pending = continuation
+        continuation = nil
+        pending?.resume()
+    }
+}
+
 private actor IOSSuspendedHistoryCommitGate {
     private var commitStarted = false
     private var isReleased = false
@@ -4370,6 +5214,104 @@ private actor RecordingBackgroundTaskClient: LiveMonitorBackgroundTaskClient {
 
     func startedNamesSnapshot() -> [String] {
         startedNames
+    }
+
+    func endedIDsSnapshot() -> [LiveMonitorBackgroundTaskID] {
+        endedIDs
+    }
+}
+
+private actor SerializedBatchHistoryStore: PingHistoryStore {
+    private var calls: [[PingResult]] = []
+    private var active = 0
+    private var maxActive = 0
+    private var blockNext = true
+    private var releaseRequested = false
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    init(blockNext: Bool = true) {
+        self.blockNext = blockNext
+    }
+
+    func append(_ result: PingResult) async {}
+
+    func appendAndWait(_ results: [PingResult]) async throws {
+        active += 1
+        maxActive = max(maxActive, active)
+        calls.append(results)
+        if blockNext {
+            blockNext = false
+            if !releaseRequested {
+                await withCheckedContinuation { continuation in
+                    if releaseRequested {
+                        continuation.resume()
+                    } else {
+                        releaseContinuation = continuation
+                    }
+                }
+            }
+        }
+        active -= 1
+    }
+
+    func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
+    func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
+    func prune(olderThan cutoff: Date) async {}
+    func deleteAll() async {}
+
+    func appendCallsSnapshot() -> [[PingResult]] { calls }
+    func maxConcurrentAppends() -> Int { maxActive }
+
+    func releaseFirstAppend() {
+        releaseRequested = true
+        let continuation = releaseContinuation
+        releaseContinuation = nil
+        continuation?.resume()
+    }
+}
+
+private actor SuspendedBeginBackgroundTaskClient: LiveMonitorBackgroundTaskClient {
+    private var began = false
+    private var continuation: CheckedContinuation<LiveMonitorBackgroundTaskID?, Never>?
+    private var pendingResumeTaskID: LiveMonitorBackgroundTaskID?
+    private var endedIDs: [LiveMonitorBackgroundTaskID] = []
+
+    func beginBackgroundTask(named name: String, expirationHandler: @escaping @Sendable () -> Void) async -> LiveMonitorBackgroundTaskID? {
+        began = true
+        if let pendingResumeTaskID {
+            self.pendingResumeTaskID = nil
+            return pendingResumeTaskID
+        }
+        return await withCheckedContinuation { continuation in
+            if let pendingResumeTaskID {
+                self.pendingResumeTaskID = nil
+                continuation.resume(returning: pendingResumeTaskID)
+            } else {
+                self.continuation = continuation
+            }
+        }
+    }
+
+    func endBackgroundTask(_ id: LiveMonitorBackgroundTaskID) async {
+        endedIDs.append(id)
+    }
+
+    func waitForBeginStart() async -> Bool {
+        for _ in 0..<200 {
+            if began { return true }
+            if Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return began
+    }
+
+    func resumeBegin(taskID: LiveMonitorBackgroundTaskID) {
+        if let continuation {
+            continuation.resume(returning: taskID)
+            self.continuation = nil
+        } else {
+            pendingResumeTaskID = taskID
+        }
     }
 
     func endedIDsSnapshot() -> [LiveMonitorBackgroundTaskID] {
@@ -4810,4 +5752,66 @@ private actor IOSAllHostsCompletion {
     func markComplete() {
         isComplete = true
     }
+}
+
+private actor FlushJoinWaitTracker {
+    private var count = 0
+
+    func recordWait() {
+        count += 1
+    }
+
+    func waitForCount(_ expected: Int, timeout: Duration) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while count < expected {
+            if ContinuousClock.now >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return true
+    }
+}
+
+private actor IOSAwaitTimeoutBox<T: Sendable> {
+    private var finished = false
+    private var value: T?
+    private var continuation: CheckedContinuation<T?, Never>?
+
+    func finish(_ value: T?) {
+        guard !finished else { return }
+        finished = true
+        self.value = value
+        let continuation = continuation
+        self.continuation = nil
+        continuation?.resume(returning: value)
+    }
+
+    func wait() async -> T? {
+        if finished { return value }
+        return await withCheckedContinuation { continuation in
+            if finished {
+                continuation.resume(returning: value)
+            } else {
+                self.continuation = continuation
+            }
+        }
+    }
+}
+
+private func awaitIOSWatchdog<T: Sendable>(
+    _ task: Task<T, Never>,
+    timeout: Duration
+) async -> T? {
+    let box = IOSAwaitTimeoutBox<T>()
+    let waiter = Task {
+        let value = await task.value
+        await box.finish(value)
+    }
+    let timer = Task {
+        try? await Task.sleep(for: timeout)
+        await box.finish(nil)
+    }
+    let result = await box.wait()
+    waiter.cancel()
+    timer.cancel()
+    return result
 }

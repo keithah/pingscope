@@ -24,15 +24,36 @@ enum NotificationPermissionState: String {
     }
 }
 
+protocol MacNotificationDispatching: Sendable {
+    func deliver(_ decision: AlertDecision, hosts: [HostConfig]) async
+    func deliver(_ decisions: [AlertDecision], hosts: [HostConfig]) async
+    func permissionState() async -> NotificationPermissionState
+    func requestAuthorization() async -> Bool
+    func sendTestNotification() async -> Bool
+}
+
+/// Injectable seam around `UNUserNotificationCenter` (which is final and has
+/// no public initializer usable in tests).
+struct MacNotificationBackend: Sendable {
+    let authorizationStatus: @Sendable () async -> UNAuthorizationStatus?
+    let requestAuthorization: @Sendable () async -> Bool
+    let add: @Sendable (UNNotificationRequest) async throws -> Void
+}
+
 final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     // The dispatcher's nonisolated async methods run concurrently; `center` is
     // the only mutable state, so the lock is what makes @unchecked Sendable true.
     private let centerLock = NSLock()
     private var center: UNUserNotificationCenter?
     private let logger: (@Sendable (String) -> Void)?
+    private let backend: MacNotificationBackend?
 
-    init(logger: (@Sendable (String) -> Void)? = DebugLog.write) {
+    init(
+        logger: (@Sendable (String) -> Void)? = DebugLog.write,
+        backend: MacNotificationBackend? = nil
+    ) {
         self.logger = logger
+        self.backend = backend
         super.init()
     }
 
@@ -42,14 +63,35 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
 
     func deliver(_ decisions: [AlertDecision], hosts: [HostConfig]) async {
         guard !decisions.isEmpty else { return }
-        guard await ensureAuthorization() else { return }
-        guard let center = notificationCenterIfAvailable() else { return }
+        // Check-only: never fire a system permission prompt from a background
+        // alert path (it can appear at arbitrary moments). Permission is
+        // requested from the settings toggle/test actions, plus a single
+        // launch-time check in PingScopeModel.refreshNotificationPermission()
+        // when alerts are enabled and status is still undetermined.
+        guard let authorizationStatus = await currentAuthorizationStatus() else {
+            logger?("notification alert dropped permission=unavailable count=\(decisions.count)")
+            return
+        }
+        guard Self.isAuthorized(authorizationStatus) else {
+            logger?("notification alert dropped permission=\(Self.permissionState(for: authorizationStatus).rawValue) count=\(decisions.count)")
+            return
+        }
+        let addRequest: @Sendable (UNNotificationRequest) async throws -> Void
+        if let backend {
+            addRequest = { try await backend.add($0) }
+        } else if let center = notificationCenterIfAvailable() {
+            let box = UncheckedNotificationCenter(center: center)
+            addRequest = { try await box.center.add($0) }
+        } else {
+            return
+        }
 
         await withTaskGroup(of: Void.self) { group in
             for decision in decisions {
-                group.addTask { [logger] in
+                group.addTask { [logger, addRequest] in
                     do {
-                        try await center.add(Self.notificationRequest(for: decision, hosts: hosts))
+                        let request = Self.notificationRequest(for: decision, hosts: hosts)
+                        try await addRequest(request)
                     } catch {
                         logger?("notification delivery failed alert=\(decision) error=\(error.localizedDescription)")
                     }
@@ -79,10 +121,30 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         [.banner, .list, .sound]
     }
 
+    private func currentAuthorizationStatus() async -> UNAuthorizationStatus? {
+        if let backend {
+            return await backend.authorizationStatus()
+        }
+        guard let center = notificationCenterIfAvailable() else { return nil }
+        return await center.notificationSettings().authorizationStatus
+    }
+
     func permissionState() async -> NotificationPermissionState {
-        guard let center = notificationCenterIfAvailable() else { return .unavailable }
-        let settings = await center.notificationSettings()
-        switch settings.authorizationStatus {
+        guard let status = await currentAuthorizationStatus() else { return .unavailable }
+        return Self.permissionState(for: status)
+    }
+
+    private static func isAuthorized(_ status: UNAuthorizationStatus) -> Bool {
+        switch status {
+        case .authorized, .provisional, .ephemeral:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func permissionState(for status: UNAuthorizationStatus) -> NotificationPermissionState {
+        switch status {
         case .authorized:
             return .authorized
         case .provisional, .ephemeral:
@@ -97,6 +159,9 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     }
 
     func requestAuthorization() async -> Bool {
+        if let backend {
+            return await backend.requestAuthorization()
+        }
         guard let center = notificationCenterIfAvailable() else { return false }
         do {
             return try await center.requestAuthorization(options: [.alert, .sound])
@@ -108,7 +173,13 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
 
     func sendTestNotification() async -> Bool {
         guard await ensureAuthorization() else { return false }
-        guard let center = notificationCenterIfAvailable() else { return false }
+        let center: UNUserNotificationCenter?
+        if backend == nil {
+            guard let existing = notificationCenterIfAvailable() else { return false }
+            center = existing
+        } else {
+            center = nil
+        }
 
         let content = UNMutableNotificationContent()
         content.title = "PingScope Notifications"
@@ -124,7 +195,11 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         )
 
         do {
-            try await center.add(request)
+            if let backend {
+                try await backend.add(request)
+            } else if let center {
+                try await center.add(request)
+            }
             return true
         } catch {
             logger?("test notification delivery failed error=\(error.localizedDescription)")
@@ -132,10 +207,14 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         }
     }
 
+    func hasAuthorization() async -> Bool {
+        guard let status = await currentAuthorizationStatus() else { return false }
+        return Self.isAuthorized(status)
+    }
+
     func ensureAuthorization() async -> Bool {
-        guard let center = notificationCenterIfAvailable() else { return false }
-        let settings = await center.notificationSettings()
-        switch settings.authorizationStatus {
+        guard let status = await currentAuthorizationStatus() else { return false }
+        switch status {
         case .authorized, .provisional, .ephemeral:
             return true
         case .notDetermined:
@@ -163,6 +242,12 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         center = created
         return created
     }
+}
+
+extension MacNotificationDispatcher: MacNotificationDispatching {}
+
+private struct UncheckedNotificationCenter: @unchecked Sendable {
+    let center: UNUserNotificationCenter
 }
 
 private struct NotificationMessage {

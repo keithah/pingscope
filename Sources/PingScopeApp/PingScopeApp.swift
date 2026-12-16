@@ -145,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 defer: false
             )
             window.title = "PingScope Settings"
+            window.minSize = NSSize(width: 680, height: 500)
             PingScopePrimaryWindowConfiguration.apply(to: window)
             window.delegate = self
             window.contentView = NSHostingView(rootView: view)
@@ -174,6 +175,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.center()
             historyWindowController = NSWindowController(window: window)
         }
+        // The window/controller is reused across closes and AppKit may order
+        // it out without removing the SwiftUI view, so onAppear does not fire
+        // on reopen. Refresh every time instead of showing the old chart.
+        model.prepareHistorySurface()
         historyWindowController?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         historyWindowController?.window?.makeKeyAndOrderFront(nil)
@@ -207,9 +212,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             overlayController = NSWindowController(window: window)
         }
         model.overlayVisible = true
+        // Refresh before showing: tick-driven refreshes skip the hidden
+        // overlay, so without this it displays the previous host/latency
+        // until the next probe snapshot lands.
+        overlayViewModel.refresh()
         applyOverlayBehavior()
         constrainOverlayToVisibleScreen()
-        overlayController?.showWindow(nil)
+        // Order without making key: launch restoration must not steal keyboard
+        // focus; the panel remains key-capable for user-initiated clicks/tabs.
+        overlayController?.window?.orderFrontRegardless()
         updatePowerMonitorUIVisibility()
         DebugLog.write("overlay shown frame=\(String(describing: overlayController?.window?.frame))")
     }
@@ -234,6 +245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             minVisible: CGSize(width: 60, height: 24)
         ) else { return }
         DebugLog.write("overlay frame off-screen; constrained to \(frame)")
+        // Cancel any pending debounced persist of the pre-clamp frame, or it
+        // would fire after this write and restore the off-screen frame.
+        model.cancelPendingOverlayFramePersist()
         window.setFrame(frame, display: true)
         model.overlayFrame = frame
         UITestingEnvironment.defaults.overlayFrame = frame
@@ -247,8 +261,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func resetOverlayFrame() {
+        model.cancelPendingOverlayFramePersist()
         let frame = NSRect(x: 80, y: 620, width: 240, height: 96)
         model.overlayFrame = frame
+        UITestingEnvironment.defaults.overlayFrame = frame
         overlayController?.window?.setFrame(frame, display: true)
     }
 
@@ -500,7 +516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             makeContent: { [unowned self] in makeStatusContentController() },
             contentSize: { [unowned self] screen in preferredStatusContentSize(on: screen) }
         )
-        controller.hasOtherVisibleWindow = { [unowned self] in hasVisiblePrimaryWindow }
+        controller.hasOtherVisibleWindow = { [unowned self] in hasFocusHoldingWindow }
         controller.makeDetachedWindow = { [unowned self] in
             let window = makeDetachedStatusWindow()
             detachedPopoverWindow = window
@@ -625,11 +641,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Windows that can hold keyboard focus; the overlay never becomes key.
+    /// Other windows that can hold keyboard focus, independent of the overlay.
     private var hasVisiblePrimaryWindow: Bool {
         detachedPopoverWindow?.isVisible == true
             || settingsWindowController?.window?.isVisible == true
             || historyWindowController?.window?.isVisible == true
+    }
+
+    /// A window currently holding keyboard focus. The persistent overlay is
+    /// only counted when it is actually key (the user clicked/tabbed into it),
+    /// so an always-on overlay does not stop a closing popover from returning
+    /// focus to the previously frontmost app.
+    private var hasFocusHoldingWindow: Bool {
+        hasVisiblePrimaryWindow || overlayController?.window?.isKeyWindow == true
     }
 
     private func updatePowerMonitorUIVisibility() {

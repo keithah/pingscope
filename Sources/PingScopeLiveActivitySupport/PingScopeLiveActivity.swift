@@ -107,10 +107,12 @@ public struct PingScopeLiveActivityHostRow: Codable, Hashable, Sendable {
             hostID: try container.decode(UUID.self, forKey: .hostID),
             displayName: try container.decode(String.self, forKey: .displayName),
             endpointCaption: try container.decode(String.self, forKey: .endpointCaption),
-            status: try container.decode(PingScopeLiveActivityHealthStatus.self, forKey: .status),
+            // Lossy on unknown status (a future build's case must not make
+            // a persisted activity unrenderable by this build).
+            status: (try? container.decodeIfPresent(PingScopeLiveActivityHealthStatus.self, forKey: .status)) ?? nil ?? .noData,
             latestLatencyMilliseconds: try container.decodeIfPresent(Int.self, forKey: .latestLatencyMilliseconds),
-            samples: try container.decode([Int].self, forKey: .samples),
-            isStale: try container.decode(Bool.self, forKey: .isStale),
+            samples: (try? container.decodeIfPresent([Int].self, forKey: .samples)) ?? nil ?? [],
+            isStale: (try? container.decodeIfPresent(Bool.self, forKey: .isStale)) ?? nil ?? true,
             isDefaultGateway: try container.decodeIfPresent(Bool.self, forKey: .isDefaultGateway) ?? false,
             identityColor: (try? container.decodeIfPresent(WidgetGraphDisplayColor.self, forKey: .identityColor)) ?? nil
         )
@@ -184,7 +186,7 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
             self.showsDynamicIslandDetails = showsDynamicIslandDetails
         }
 
-        private enum CodingKeys: String, CodingKey {
+        enum CodingKeys: String, CodingKey {
             case latencyMilliseconds
             case status
             case lastUpdatedAt
@@ -200,13 +202,13 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.init(
                 latencyMilliseconds: try container.decodeIfPresent(Int.self, forKey: .latencyMilliseconds),
-                status: try container.decode(PingScopeLiveActivityHealthStatus.self, forKey: .status),
+                status: (try? container.decodeIfPresent(PingScopeLiveActivityHealthStatus.self, forKey: .status)) ?? nil ?? .noData,
                 lastUpdatedAt: try container.decodeIfPresent(Date.self, forKey: .lastUpdatedAt),
-                remainingSeconds: try container.decode(Int.self, forKey: .remainingSeconds),
-                isStale: try container.decode(Bool.self, forKey: .isStale),
+                remainingSeconds: (try? container.decodeIfPresent(Int.self, forKey: .remainingSeconds)) ?? nil ?? 0,
+                isStale: (try? container.decodeIfPresent(Bool.self, forKey: .isStale)) ?? nil ?? true,
                 failureMessage: try container.decodeIfPresent(String.self, forKey: .failureMessage),
-                mode: try container.decodeIfPresent(PingScopeLiveActivityMode.self, forKey: .mode) ?? .focused,
-                hostRows: try container.decodeIfPresent([PingScopeLiveActivityHostRow].self, forKey: .hostRows) ?? [],
+                mode: (try? container.decodeIfPresent(PingScopeLiveActivityMode.self, forKey: .mode)) ?? nil ?? .focused,
+                hostRows: LossyHostRows.decode(from: container, forKey: .hostRows),
                 showsDynamicIslandDetails: try container.decodeIfPresent(Bool.self, forKey: .showsDynamicIslandDetails) ?? true
             )
         }
@@ -258,10 +260,55 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
             hostID: try container.decode(UUID.self, forKey: .hostID),
             hostName: try container.decode(String.self, forKey: .hostName),
             address: try container.decode(String.self, forKey: .address),
-            method: try container.decode(PingScopeLiveActivityMethod.self, forKey: .method),
-            duration: try container.decode(PingScopeLiveActivityDuration.self, forKey: .duration),
+            method: (try? container.decodeIfPresent(PingScopeLiveActivityMethod.self, forKey: .method)) ?? nil ?? .tcp,
+            duration: (try? container.decodeIfPresent(PingScopeLiveActivityDuration.self, forKey: .duration)) ?? nil ?? .continuous,
             identityColor: (try? container.decodeIfPresent(WidgetGraphDisplayColor.self, forKey: .identityColor)) ?? nil
         )
+    }
+}
+
+/// Per-row lossy decode: one malformed/foreign host row must not kill the
+/// whole ContentState.
+private enum LossyHostRows {
+    static func decode(
+        from container: KeyedDecodingContainer<PingScopeLiveActivityAttributes.ContentState.CodingKeys>,
+        forKey key: PingScopeLiveActivityAttributes.ContentState.CodingKeys
+    ) -> [PingScopeLiveActivityHostRow] {
+        guard var unkeyed = try? container.nestedUnkeyedContainer(forKey: key) else { return [] }
+        var rows: [PingScopeLiveActivityHostRow] = []
+        while !unkeyed.isAtEnd {
+            if let row = try? unkeyed.decode(PingScopeLiveActivityHostRow.self) {
+                rows.append(row)
+            } else if (try? unkeyed.decode(FlexibleValue.self)) == nil {
+                break
+            }
+        }
+        return rows
+    }
+
+    private enum FlexibleValue: Decodable {
+        case scalar, array, object
+        init(from decoder: any Decoder) throws {
+            if let single = try? decoder.singleValueContainer() {
+                if single.decodeNil() { self = .scalar; return }
+                if (try? single.decode(Bool.self)) != nil { self = .scalar; return }
+                if (try? single.decode(Double.self)) != nil { self = .scalar; return }
+                if (try? single.decode(String.self)) != nil { self = .scalar; return }
+            }
+            if var nested = try? decoder.unkeyedContainer() {
+                while !nested.isAtEnd, (try? nested.decode(FlexibleValue.self)) != nil {}
+                self = .array
+                return
+            }
+            _ = try decoder.container(keyedBy: FlexibleKeys.self)
+            self = .object
+        }
+        private struct FlexibleKeys: CodingKey {
+            var stringValue: String
+            var intValue: Int?
+            init?(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { stringValue = String(intValue); self.intValue = intValue }
+        }
     }
 }
 

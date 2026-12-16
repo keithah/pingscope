@@ -17,6 +17,7 @@ struct MacHistorySurfacePresentation: Equatable, Sendable {
     let endingAt: Date
     let samples: [PingResult]
     let chartReduction: HistoryChartReduction
+    let graphPresentation: PingScopeIOSHistoryGraphPresentation
     let metrics: HistoryMetrics
     let sessions: [HistorySession]
     let mapPresentation: HistoryMapPresentation
@@ -24,10 +25,13 @@ struct MacHistorySurfacePresentation: Equatable, Sendable {
     let incidentLog: HistoryIncidentLog
     let weeklyDigest: HistoryWeeklyDigest?
     let isCollecting: Bool
+    /// The loader hit the range's query limit: the window shows only the
+    /// newest samples and must be labelled distinctly from "collecting".
+    let isTruncated: Bool
+    let loadedSampleCount: Int
 
     nonisolated init(
         loadResult: PingScopeIOSHistoryLoadResult,
-        host: HostConfig? = nil,
         weeklyDigest: HistoryWeeklyDigest? = nil
     ) {
         hostID = loadResult.hostID
@@ -36,19 +40,24 @@ struct MacHistorySurfacePresentation: Equatable, Sendable {
         endingAt = loadResult.endingAt
         samples = loadResult.samples
         chartReduction = loadResult.chartReduction
+        graphPresentation = PingScopeIOSHistoryGraphPresentation(reduction: loadResult.chartReduction)
         metrics = HistoryMetrics(samples: loadResult.samples)
         sessions = HistorySession.sessionize(loadResult.samples)
         mapPresentation = HistoryMapPresentation(samples: loadResult.samples)
         networkTable = MacHistoryNetworkTablePresentation(samples: loadResult.samples)
         incidentLog = HistoryIncidentLog(samples: loadResult.samples, endingAt: loadResult.endingAt)
-        self.weeklyDigest = weeklyDigest ?? host.flatMap {
-            HistoryWeeklyDigest.make(
-                hosts: [$0],
-                samplesByHost: [$0.id: loadResult.samples],
-                endingAt: loadResult.endingAt
-            )
-        }
+        // No fabricated weekly digest from ranged samples (mirrors the iOS
+        // rule): the loader supplies a real 7-day digest or nil; computing
+        // one from the selected range would label 1H/4H/24H metrics as a
+        // 7-day window.
+        self.weeklyDigest = weeklyDigest
         isCollecting = loadResult.isCollecting
+        isTruncated = loadResult.isTruncated
+        loadedSampleCount = loadResult.loadedSampleCount
+    }
+
+    var truncatedText: String? {
+        isTruncated ? PingScopeIOSHistoryPresentation.truncatedText(sampleCount: loadedSampleCount) : nil
     }
 }
 
@@ -97,7 +106,6 @@ protocol MacHistorySurfaceLoading: Sendable {
         store: any PingHistoryStore,
         hostID: UUID,
         range: HistoryRange,
-        host: HostConfig?,
         allHosts: [HostConfig],
         now: Date
     ) async -> MacHistorySurfacePresentation?
@@ -111,7 +119,6 @@ actor MacHistorySurfaceLoader: MacHistorySurfaceLoading {
         store: any PingHistoryStore,
         hostID: UUID,
         range: HistoryRange,
-        host: HostConfig? = nil,
         allHosts: [HostConfig] = [],
         now: Date = Date()
     ) async -> MacHistorySurfacePresentation? {
@@ -123,17 +130,7 @@ actor MacHistorySurfaceLoader: MacHistorySurfaceLoading {
             hosts: allHosts,
             endingAt: now
         )
-        return MacHistorySurfacePresentation(loadResult: result, host: host, weeklyDigest: digest)
-    }
-}
-
-struct MacHistoryWindowLoadLifecycle {
-    private var hasAppeared = false
-
-    mutating func consumeFirstAppearance() -> Bool {
-        guard !hasAppeared else { return false }
-        hasAppeared = true
-        return true
+        return MacHistorySurfacePresentation(loadResult: result, weeklyDigest: digest)
     }
 }
 
@@ -164,7 +161,6 @@ extension PingScopeModel {
             return
         }
         let range = historySurfaceRange
-        let host = historySurfaceHost
         let allHosts = configuredHosts
         isLoadingHistorySurface = true
         historySurfaceTask = Task { [weak self, historySurfaceLoader] in
@@ -172,7 +168,6 @@ extension PingScopeModel {
                 store: store,
                 hostID: hostID,
                 range: range,
-                host: host,
                 allHosts: allHosts,
                 now: Date()
             )

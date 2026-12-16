@@ -26,7 +26,7 @@ final class IOSNotificationEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             PingScopeIOSNotificationRequest(decision: .internetLoss, hosts: hosts),
-            .init(title: "Internet connection lost", body: "All enabled hosts are currently failing.")
+            .init(title: "Internet connection lost", body: "All measurable enabled hosts are currently failing.")
         )
     }
 
@@ -59,10 +59,12 @@ final class IOSNotificationEngineTests: XCTestCase {
         let center = RecordingIOSNotificationCenter(authorization: .authorized)
         var muted = makeHost()
         muted.notifications = .muted
+        let clock = NotificationTestMonotonicClock()
         let engine = PingScopeIOSNotificationEngine(
             center: center,
             rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
-            hosts: [muted]
+            hosts: [muted],
+            monotonicNow: { clock.now }
         )
         let start = Date(timeIntervalSince1970: 1_000)
 
@@ -74,8 +76,13 @@ final class IOSNotificationEngineTests: XCTestCase {
         enabled.notifications = .inherit
         await engine.update(hosts: [enabled], includesAllHosts: false)
         await engine.ingest(failure(host: enabled, at: start), previousStatus: .healthy, currentStatus: .down)
-        await engine.ingest(failure(host: enabled, at: start.addingTimeInterval(30)), previousStatus: .healthy, currentStatus: .down)
-        await engine.ingest(failure(host: enabled, at: start.addingTimeInterval(301)), previousStatus: .healthy, currentStatus: .down)
+        // Jump the wall-clock timestamp far ahead without advancing the
+        // injected monotonic clock: cooldown must still suppress.
+        await engine.ingest(failure(host: enabled, at: start.addingTimeInterval(400)), previousStatus: .healthy, currentStatus: .down)
+        var requestsDuringWallJump = await center.requests()
+        XCTAssertEqual(requestsDuringWallJump.map(\.title), ["Test Host is down"])
+        clock.advance(by: .seconds(300))
+        await engine.ingest(failure(host: enabled, at: start.addingTimeInterval(400)), previousStatus: .healthy, currentStatus: .down)
 
         requests = await center.requests()
         XCTAssertEqual(requests.map(\.title), ["Test Host is down", "Test Host is down"])
@@ -346,6 +353,643 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testFailedScheduleDoesNotBurnCooldownAndLaterSuccessCommits() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
+            hosts: [host]
+        )
+        let start = Date(timeIntervalSince1970: 4_000)
+
+        await engine.ingest(
+            failure(host: host, at: start),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let afterFailure = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterFailure, 1)
+        let requestsAfterFailure = await center.recordedRequests()
+        XCTAssertTrue(requestsAfterFailure.isEmpty)
+
+        // A later success inside the cooldown window must still schedule
+        // because the failed attempt did not commit a cooldown.
+        await center.setFailSchedules(false)
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(30)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let afterSuccess = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterSuccess, 2)
+        let recorded = await center.recordedRequests()
+        XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+
+        // The success committed the cooldown: a third attempt is suppressed.
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(60)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let afterCooldown = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterCooldown, 2)
+        let authorizationCalls = await center.authorizationStatusCallCount()
+        XCTAssertEqual(
+            authorizationCalls,
+            2,
+            "a failed schedule clears the cached authorization; the next ingest re-reads it once"
+        )
+    }
+
+    func testOverlappingDuplicateScheduleOnlySchedulesOnce() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
+            hosts: [host]
+        )
+        await engine.refreshAuthorization()
+        let start = Date(timeIntervalSince1970: 4_100)
+        let firstResult = failure(host: host, at: start)
+        let engineForTask = engine
+
+        let first = Task {
+            await engineForTask.ingest(
+                firstResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("the first schedule never started")
+        }
+        // A duplicate transition arrives while the first schedule is in flight.
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(1)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1, "the in-flight key must dedupe overlapping schedules")
+        let recorded = await center.recordedRequests()
+        XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+    }
+
+    func testMembershipChangeDuringInternetLossAttemptRejectsStaleHostDownCandidate() async throws {
+        let center = ControlledIOSNotificationCenter(
+            authorization: .authorized,
+            failSchedules: true,
+            blockNextSchedule: true
+        )
+        let measurable = makeHost(id: UUID(), name: "Measurable")
+        let future = HostConfig(id: UUID(), displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(future)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .hostDown],
+                latencyThreshold: .milliseconds(250)
+            ),
+            hosts: [measurable, foreign],
+            includesAllHosts: true
+        )
+        let firstResult = failure(host: measurable, at: Date(timeIntervalSince1970: 3_100))
+        let first = Task {
+            await engine.ingest(
+                firstResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        await engine.update(hosts: [], includesAllHosts: false)
+        await engine.update(hosts: [measurable, foreign], includesAllHosts: true)
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(
+            attempts,
+            1,
+            "a host-down candidate from a retired membership generation must not schedule"
+        )
+    }
+
+    func testFailedInternetLossScheduleFallsThroughToHostDownCandidate() async throws {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)
+        let measurable = makeHost(id: UUID(), name: "Measurable")
+        let future = HostConfig(id: UUID(), displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(future)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .hostDown],
+                latencyThreshold: .milliseconds(250)
+            ),
+            hosts: [measurable, foreign],
+            includesAllHosts: true
+        )
+
+        await engine.ingest(
+            failure(host: measurable, at: Date(timeIntervalSince1970: 3_000)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(
+            attempts,
+            2,
+            "a failed internet-loss request must fall through to the host-down request"
+        )
+        let attemptedTitles = await center.attemptedRequestTitlesSnapshot()
+        XCTAssertEqual(attemptedTitles, ["Internet connection lost", "Measurable is down"])
+        let recorded = await center.recordedRequests()
+        XCTAssertTrue(recorded.isEmpty)
+    }
+
+    func testMutingHostDuringInternetLossAttemptSuppressesHostDownFallback() async throws {
+        let center = ControlledIOSNotificationCenter(
+            authorization: .authorized,
+            failSchedules: true,
+            blockNextSchedule: true
+        )
+        let measurable = makeHost(id: UUID(), name: "Measurable")
+        let future = HostConfig(id: UUID(), displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(future)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .hostDown],
+                latencyThreshold: .milliseconds(250)
+            ),
+            hosts: [measurable, foreign],
+            includesAllHosts: true
+        )
+        let result = failure(host: measurable, at: Date(timeIntervalSince1970: 3_200))
+        let first = Task {
+            await engine.ingest(result, previousStatus: .healthy, currentStatus: .down)
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        var muted = measurable
+        muted.notifications = .muted
+        await engine.update(hosts: [muted, foreign], includesAllHosts: true)
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1, "a host muted during the await must not receive the host-down fallback")
+    }
+
+    func testDisablingHostDownRulesDuringInternetLossAttemptSuppressesFallback() async throws {
+        let center = ControlledIOSNotificationCenter(
+            authorization: .authorized,
+            failSchedules: true,
+            blockNextSchedule: true
+        )
+        let measurable = makeHost(id: UUID(), name: "Measurable")
+        let future = HostConfig(id: UUID(), displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(future)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .hostDown],
+                latencyThreshold: .milliseconds(250)
+            ),
+            hosts: [measurable, foreign],
+            includesAllHosts: true
+        )
+        let result = failure(host: measurable, at: Date(timeIntervalSince1970: 3_300))
+        let first = Task {
+            await engine.ingest(result, previousStatus: .healthy, currentStatus: .down)
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        await engine.update(rules: NotificationRuleSet(
+            cooldown: .zero,
+            alertTypes: [.internetLoss],
+            latencyThreshold: .milliseconds(250)
+        ))
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1, "host-down removed during the await must not schedule fallback")
+    }
+
+    func testDisablingRecoveryRuleDuringInternetLossAttemptSuppressesRecoveryFallback() async throws {
+        let center = ControlledIOSNotificationCenter(
+            authorization: .authorized,
+            failSchedules: true,
+            blockNextSchedule: true
+        )
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .recovered],
+                notifyOnRecovery: true
+            ),
+            hosts: [host],
+            includesAllHosts: true
+        )
+        let result = failure(host: host, at: Date(timeIntervalSince1970: 3_400))
+        let first = Task {
+            await engine.ingest(result, previousStatus: .down, currentStatus: .degraded)
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        await engine.update(rules: NotificationRuleSet(
+            cooldown: .zero,
+            alertTypes: [.internetLoss, .recovered],
+            notifyOnRecovery: false
+        ))
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(
+            attempts,
+            1,
+            "a recovery preference disabled during the await must suppress the recovery fallback"
+        )
+        let recorded = await center.recordedRequests()
+        XCTAssertTrue(recorded.isEmpty)
+    }
+
+    func testStaleHostDownCandidateRechecksCooldownAfterFailedInternetLossAwait() async throws {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized)
+        let clock = NotificationTestMonotonicClock()
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .seconds(10),
+                alertTypes: [.hostDown, .internetLoss]
+            ),
+            hosts: [host],
+            includesAllHosts: false,
+            monotonicNow: { clock.now }
+        )
+        let start = Date(timeIntervalSince1970: 3_450)
+        await engine.ingest(
+            failure(host: host, at: start),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        var recorded = await center.recordedRequests()
+        XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+        clock.advance(by: .seconds(10))
+        await engine.update(hosts: [host], includesAllHosts: true)
+        await center.armBlockingFailure()
+
+        let originalResult = failure(host: host, at: start.addingTimeInterval(1))
+        let engineForTask = engine
+        let first = Task {
+            await engineForTask.ingest(
+                originalResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        let started = await center.waitForScheduleAttemptCount(2, timeout: .seconds(1))
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        // Raising the cooldown while the outage request is suspended must
+        // suppress the stale host-down candidate without changing the result.
+        await engine.update(rules: NotificationRuleSet(
+            cooldown: .seconds(300),
+            alertTypes: [.hostDown, .internetLoss]
+        ))
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 2, "the stale host-down candidate must recheck the current cooldown")
+        recorded = await center.recordedRequests()
+        XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+    }
+
+    func testStaleHighLatencyCandidateRechecksThresholdAfterFailedInternetLossAwait() async throws {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized)
+        await center.armBlockingFailure()
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .highLatency],
+                latencyThreshold: .milliseconds(250),
+                highLatencyConsecutiveSamples: 1
+            ),
+            hosts: [host],
+            includesAllHosts: true
+        )
+        let result = PingResult(
+            id: UUID(),
+            hostID: host.id,
+            address: host.address,
+            method: host.method,
+            port: host.port,
+            timestamp: Date(timeIntervalSince1970: 3_460),
+            latency: .milliseconds(300),
+            failureReason: .timeout
+        ).withHostMetadata(from: host)
+        let engineForTask = engine
+        let first = Task {
+            await engineForTask.ingest(
+                result,
+                previousStatus: .healthy,
+                currentStatus: .healthy
+            )
+        }
+        let started = await center.waitForScheduleAttemptCount(1, timeout: .seconds(1))
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        await engine.update(rules: NotificationRuleSet(
+            cooldown: .zero,
+            alertTypes: [.internetLoss, .highLatency],
+            latencyThreshold: .milliseconds(500),
+            highLatencyConsecutiveSamples: 1
+        ))
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1, "raising the latency threshold during the await must suppress the stale candidate")
+    }
+
+    func testDisablingHostDuringInternetLossAttemptSuppressesHostDownFallback() async throws {
+        let center = ControlledIOSNotificationCenter(
+            authorization: .authorized,
+            failSchedules: true,
+            blockNextSchedule: true
+        )
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .hostDown]
+            ),
+            hosts: [host],
+            includesAllHosts: true
+        )
+        let firstResult = failure(host: host, at: Date(timeIntervalSince1970: 3_470))
+        let engineForTask = engine
+        let first = Task {
+            await engineForTask.ingest(
+                firstResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        var disabled = host
+        disabled.isEnabled = false
+        await engine.update(hosts: [disabled], includesAllHosts: true)
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1, "a host disabled during the outage await must not receive a host-down fallback")
+    }
+
+    func testStaleHostDownCandidateIsSuppressedAfterNewerRecoveryResult() async throws {
+        let center = ControlledIOSNotificationCenter(
+            authorization: .authorized,
+            failSchedules: true,
+            blockNextSchedule: true
+        )
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .zero,
+                alertTypes: [.internetLoss, .hostDown]
+            ),
+            hosts: [host],
+            includesAllHosts: true
+        )
+        let failedResult = failure(host: host, at: Date(timeIntervalSince1970: 3_490))
+        let engineForTask = engine
+        let first = Task {
+            await engineForTask.ingest(
+                failedResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("internet-loss schedule did not start")
+        }
+        let recovered = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(20),
+            timestamp: Date(timeIntervalSince1970: 3_491)
+        )
+        await engine.ingest(
+            recovered,
+            previousStatus: .down,
+            currentStatus: .healthy
+        )
+        await center.releaseSchedule()
+        await first.value
+
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(
+            attempts,
+            1,
+            "a newer result for the host must suppress the stale host-down fallback after recovery"
+        )
+        let recorded = await center.recordedRequests()
+        XCTAssertTrue(recorded.isEmpty)
+    }
+
+    func testAllHostsInternetLossIgnoresEnabledUnsupportedMethodHost() async throws {
+        let center = RecordingIOSNotificationCenter(authorization: .authorized)
+        let measurable = makeHost(id: UUID(), name: "Measurable")
+        let future = HostConfig(id: UUID(), displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(future)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(0), alertTypes: [.internetLoss]),
+            hosts: [measurable, foreign],
+            includesAllHosts: true
+        )
+        let date = Date(timeIntervalSince1970: 3_000)
+
+        await engine.ingest(
+            failure(host: measurable, at: date),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+
+        let requests = await center.requests()
+        XCTAssertEqual(
+            requests.filter { $0.title == "Internet connection lost" }.count,
+            1,
+            "an unmeasurable foreign-method host must not block internet-loss evaluation"
+        )
+    }
+
+    func testReaddedHostBeforeLateScheduleDoesNotRestoreOldCooldown() async throws {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
+            hosts: [host]
+        )
+        await engine.refreshAuthorization()
+        let start = Date(timeIntervalSince1970: 3_600)
+        let firstResult = failure(host: host, at: start)
+        let engineForTask = engine
+        let first = Task {
+            await engineForTask.ingest(
+                firstResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("the first schedule never started")
+        }
+        await engine.update(hosts: [], includesAllHosts: false)
+        // Re-add the same UUID before the old schedule returns: it is a new
+        // membership generation, so the stale candidate must not commit.
+        await engine.update(hosts: [host], includesAllHosts: false)
+        await center.releaseSchedule()
+        await first.value
+
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(30)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 2, "an old membership generation must not restore cooldown onto a re-added host")
+    }
+
+    func testLateScheduleCompletionAfterHostRemovalDoesNotRestoreCooldown() async throws {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
+            hosts: [host]
+        )
+        await engine.refreshAuthorization()
+        let start = Date(timeIntervalSince1970: 3_500)
+        let firstResult = failure(host: host, at: start)
+        let engineForTask = engine
+
+        let first = Task {
+            await engineForTask.ingest(
+                firstResult,
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+        }
+        let started = await center.waitForScheduleStart()
+        guard started else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("the first schedule never started")
+        }
+        // Scope update removes the host while its schedule is suspended.
+        await engine.update(hosts: [], includesAllHosts: false)
+        await center.releaseSchedule()
+        await first.value
+
+        // Re-add the host and fire a new transition inside the old cooldown.
+        await engine.update(hosts: [host], includesAllHosts: false)
+        await engine.ingest(
+            failure(host: host, at: start.addingTimeInterval(30)),
+            previousStatus: .healthy,
+            currentStatus: .down
+        )
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(
+            attempts,
+            2,
+            "a late commit must not recreate a pruned host's cooldown"
+        )
+    }
+
     private func makeHost(id: UUID = UUID(), name: String = "Test Host") -> HostConfig {
         HostConfig(id: id, displayName: name, address: "1.1.1.1")
     }
@@ -406,5 +1050,122 @@ private actor RecordingIOSNotificationCenter: PingScopeIOSNotificationScheduling
 
     func setAuthorization(_ authorization: PingScopeIOSNotificationAuthorization) {
         self.authorization = authorization
+    }
+}
+
+private enum ControlledNotificationError: Error {
+    case scheduleFailed
+}
+
+private actor ControlledIOSNotificationCenter: PingScopeIOSNotificationScheduling {
+    private var authorization: PingScopeIOSNotificationAuthorization
+    private var authorizationStatusCount = 0
+    private var scheduleAttempts = 0
+    private var requests: [PingScopeIOSNotificationRequest] = []
+    private var failSchedules: Bool
+    private var blockNextSchedule: Bool
+    private var scheduleGate: CheckedContinuation<Void, Never>?
+    private var attemptedRequestTitles: [String] = []
+
+    init(
+        authorization: PingScopeIOSNotificationAuthorization,
+        failSchedules: Bool = false,
+        blockNextSchedule: Bool = false
+    ) {
+        self.authorization = authorization
+        self.failSchedules = failSchedules
+        self.blockNextSchedule = blockNextSchedule
+    }
+
+    func authorizationStatus() async -> PingScopeIOSNotificationAuthorization {
+        authorizationStatusCount += 1
+        return authorization
+    }
+
+    func requestAuthorization() async -> Bool {
+        true
+    }
+
+    func schedule(_ request: PingScopeIOSNotificationRequest) async throws {
+        scheduleAttempts += 1
+        attemptedRequestTitles.append(request.title)
+        let shouldFail = failSchedules
+        if blockNextSchedule {
+            blockNextSchedule = false
+            await withCheckedContinuation { continuation in
+                scheduleGate = continuation
+            }
+        }
+        if shouldFail {
+            throw ControlledNotificationError.scheduleFailed
+        }
+        requests.append(request)
+    }
+
+    func scheduleAttemptCount() -> Int {
+        scheduleAttempts
+    }
+
+    func authorizationStatusCallCount() -> Int {
+        authorizationStatusCount
+    }
+
+    func recordedRequests() -> [PingScopeIOSNotificationRequest] {
+        requests
+    }
+
+    func attemptedRequestTitlesSnapshot() -> [String] {
+        attemptedRequestTitles
+    }
+
+    func setFailSchedules(_ value: Bool) {
+        failSchedules = value
+    }
+
+    func armBlockingFailure() {
+        failSchedules = true
+        blockNextSchedule = true
+    }
+
+    func waitForScheduleAttemptCount(_ count: Int, timeout: Duration = .seconds(1)) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while scheduleAttempts < count {
+            if ContinuousClock.now >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return true
+    }
+
+    func waitForScheduleStart() async -> Bool {
+        for _ in 0..<200 {
+            if scheduleAttempts > 0 { return true }
+            if Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return scheduleAttempts > 0
+    }
+
+    func releaseSchedule() {
+        blockNextSchedule = false
+        let continuation = scheduleGate
+        scheduleGate = nil
+        continuation?.resume()
+    }
+}
+
+private final class NotificationTestMonotonicClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: ContinuousClock.Instant
+
+    init(start: ContinuousClock.Instant = ContinuousClock.now) {
+        current = start
+    }
+
+    var now: ContinuousClock.Instant {
+        lock.withLock { current }
+    }
+
+    func advance(by duration: Duration) {
+        lock.withLock { current = current.advanced(by: duration) }
     }
 }

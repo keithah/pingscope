@@ -26,6 +26,22 @@ scripts/validate-app-smoke.sh "${APP_PATH}"
 
 echo
 echo "== Widget bundle/shared data =="
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+snapshot_pingscope_defaults
+cleanup_roadmap() {
+  local original_status=$?
+  local cleanup_failed=0
+  if stop_pingscope_and_wait; then
+    restore_pingscope_defaults || cleanup_failed=1
+  else
+    cleanup_failed=1
+  fi
+  if [[ "${cleanup_failed}" -ne 0 && "${original_status}" -eq 0 ]]; then
+    exit 1
+  fi
+  exit "${original_status}"
+}
+trap cleanup_roadmap EXIT
 defaults write com.hadm.PingScope widgetsEnabled -bool true
 pkill -x PingScope 2>/dev/null || true
 open "${APP_PATH}"

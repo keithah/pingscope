@@ -134,6 +134,7 @@ final class StatusPopoverControllerTests: XCTestCase {
         let otherApplication = NSWorkspace.shared.runningApplications.first { $0 != .current }
         var activations = 0
         var isActive = true
+        var frontmostIsSelf = false
         var focusReturnedTo: [NSRunningApplication] = []
         var now: TimeInterval = 100
         var contentSize = NSSize(width: 200, height: 150)
@@ -151,8 +152,13 @@ final class StatusPopoverControllerTests: XCTestCase {
             anchorWindow.orderFrontRegardless()
 
             var system = StatusPopoverController.System()
-            system.frontmostApplication = { [unowned self] in otherApplication }
-            system.activate = { [unowned self] in activations += 1 }
+            system.frontmostApplication = { [unowned self] in
+                frontmostIsSelf ? NSRunningApplication.current : otherApplication
+            }
+            system.activate = { [unowned self] in
+                activations += 1
+                frontmostIsSelf = true
+            }
             system.isActive = { [unowned self] in isActive }
             system.returnFocus = { [unowned self] in focusReturnedTo.append($0) }
             system.uptime = { [unowned self] in now }
@@ -194,6 +200,25 @@ final class StatusPopoverControllerTests: XCTestCase {
         XCTAssertTrue(fixture.controller.isShown)
         XCTAssertEqual(fixture.activations, 1, "an inactive app never hears about clicks outside its popover")
         XCTAssertEqual(fixture.registry.handlers.count, 1)
+    }
+
+    func testReplacingAnOpenPopoverKeepsOriginalApplicationForFocusReturn() {
+        let fixture = Fixture()
+        defer { fixture.tearDown() }
+        XCTAssertNotNil(fixture.otherApplication)
+        fixture.clickStatusItem()
+
+        // Simulate opening the popover again while it is already shown (e.g.
+        // overlay graph click): PingScope is now frontmost.
+        fixture.controller.show(relativeTo: fixture.anchorView)
+        fixture.settle()
+        XCTAssertTrue(fixture.controller.isShown)
+
+        fixture.controller.close()
+        fixture.settle()
+
+        XCTAssertFalse(fixture.controller.isShown)
+        XCTAssertEqual(fixture.focusReturnedTo, [fixture.otherApplication].compactMap { $0 })
     }
 
     func testClickingInAnotherAppClosesThePopover() {

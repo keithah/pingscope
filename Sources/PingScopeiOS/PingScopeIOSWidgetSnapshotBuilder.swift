@@ -13,7 +13,8 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         scope: WidgetMonitoringScope,
         generatedAt: Date,
         isMonitoringActive: Bool,
-        includeRecentSamples: Bool = true
+        includeRecentSamples: Bool = true,
+        networkStatus: NetworkConnectivityStatus = .connected
     ) -> WidgetSnapshot {
         let hosts = HostConfig.sanitizedHosts(savedHosts).filter(\.isEnabled)
         let liveByHostID = liveSnapshots.reduce(into: [UUID: LiveMonitorSessionSnapshot]()) {
@@ -42,7 +43,7 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
             )
         }
         let health = hosts.map { host in
-            if let live = liveByHostID[host.id] {
+            if let live = liveByHostID[host.id], Self.sameEndpoint(live.host, host) {
                 return WidgetHostHealth(
                     hostID: host.id,
                     status: live.health.status,
@@ -80,8 +81,10 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
             for sample in cachedSamples where sample.hostID == host.id {
                 samplesByID[sample.id] = sample
             }
-            for sample in liveByHostID[host.id]?.series.samples ?? [] where sample.hostID == host.id {
-                samplesByID[sample.id] = sample
+            if let live = liveByHostID[host.id], Self.sameEndpoint(live.host, host) {
+                for sample in live.series.samples where sample.hostID == host.id {
+                    samplesByID[sample.id] = sample
+                }
             }
             result[host.id] = samplesByID.values.sorted(by: Self.sampleOrdering)
         }
@@ -93,7 +96,7 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
             hosts: widgetHosts,
             health: health,
             recentSamples: recentSamples,
-            networkStatus: .connected,
+            networkStatus: networkStatus,
             generatedAt: generatedAt,
             monitoring: WidgetMonitoringContext(isActive: isMonitoringActive, scope: scope)
         )
@@ -130,5 +133,11 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
     private static func sampleOrdering(_ lhs: PingResult, _ rhs: PingResult) -> Bool {
         if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
         return lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    private static func sameEndpoint(_ liveHost: HostConfig, _ savedHost: HostConfig) -> Bool {
+        liveHost.address == savedHost.address
+            && liveHost.port == savedHost.port
+            && liveHost.probeConfigurationMethodKey == savedHost.probeConfigurationMethodKey
     }
 }

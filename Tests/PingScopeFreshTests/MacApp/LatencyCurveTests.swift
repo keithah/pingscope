@@ -4,6 +4,34 @@ import CoreGraphics
 import XCTest
 
 final class LatencyCurveTests: XCTestCase {
+    func testMultiHostSeriesAlignByTimestampNotIndex() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        func sample(_ offset: Double) -> PingResult {
+            .success(hostID: UUID(), latency: .milliseconds(20), timestamp: start.addingTimeInterval(offset))
+        }
+        let early = HostLatencyGraphSeries(
+            host: HostConfig(displayName: "Early", address: "early.example"),
+            samples: [sample(0), sample(10), sample(20)],
+            isPrimary: true
+        )
+        let late = HostLatencyGraphSeries(
+            host: HostConfig(displayName: "Late", address: "late.example"),
+            samples: [sample(10), sample(20)],
+            isPrimary: false
+        )
+
+        let data = MultiHostLatencyGraphData(series: [early, late])
+        let earlyPoints = data.drawableSeries[0].points
+        let latePoints = data.drawableSeries[1].points
+
+        // Shared domain is t=0...20: a sample at t=10 sits at fraction 0.5
+        // for both series regardless of its ordinal index in that series.
+        XCTAssertEqual(earlyPoints[0].xFraction ?? -1, 0.0, accuracy: 0.000_1)
+        XCTAssertEqual(earlyPoints[1].xFraction ?? -1, 0.5, accuracy: 0.000_1)
+        XCTAssertEqual(latePoints[0].xFraction ?? -1, 0.5, accuracy: 0.000_1)
+        XCTAssertEqual(latePoints[1].xFraction ?? -1, 1.0, accuracy: 0.000_1)
+    }
+
     func testCachedGraphPathMatchesDirectSmoothedCurveAndReusesPath() throws {
         let samples = [12.0, 35.0, 18.0, 42.0, 24.0].enumerated().map { index, latency in
             PingResult.success(

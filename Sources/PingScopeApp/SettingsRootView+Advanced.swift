@@ -14,6 +14,11 @@ extension SettingsRootView {
                         .foregroundStyle(.secondary)
                 }
                 SettingsToggleRow(systemImage: "power.circle.fill", tint: .green, title: "Start on login", isOn: $model.startsAtLogin)
+                if let errorText = model.startAtLoginErrorText {
+                    Text(errorText)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
                 SettingsToggleRow(systemImage: "rectangle.inset.filled.and.person.filled", tint: .purple, title: "Share data with widgets", isOn: $model.widgetsEnabled)
             }
 

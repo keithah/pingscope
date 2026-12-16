@@ -8,16 +8,7 @@ import Security
 
 extension PingScopeModel {
     nonisolated static func networkStatus(from path: NWPath) -> NetworkConnectivityStatus {
-        switch path.status {
-        case .satisfied:
-            .connected
-        case .requiresConnection:
-            .noInternet
-        case .unsatisfied:
-            path.availableInterfaces.isEmpty ? .notConnected : .noIPAddress
-        @unknown default:
-            .notConnected
-        }
+        NetworkConnectivityStatus(path: path)
     }
 
     nonisolated static func networkPathSignature(from path: NWPath) -> String {

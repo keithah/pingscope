@@ -7,6 +7,10 @@ public struct AsyncProcessResult: Sendable {
     public let terminationStatus: Int32
     public let standardOutput: Data
     public let standardError: Data
+    /// True when either stream hit its byte cap and reading stopped there
+    /// (the pipe is then closed, which ends runaway producers via SIGPIPE
+    /// instead of letting them run to timeout).
+    public let outputWasTruncated: Bool
 }
 
 public enum AsyncProcessError: Error, Equatable, Sendable {
@@ -77,6 +81,12 @@ public enum AsyncProcess {
         let error = Pipe()
         process.standardOutput = output
         process.standardError = error
+        // Do not inherit the app's stdin, dynamic-loader injection variables,
+        // or working directory: children read /dev/null, an environment with
+        // DYLD_* variables removed, and a fixed cwd regardless of caller state.
+        process.standardInput = FileHandle.nullDevice
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+        process.currentDirectoryURL = URL(fileURLWithPath: "/")
 
         let outputReadHandle = output.fileHandleForReading
         let errorReadHandle = error.fileHandleForReading
@@ -106,8 +116,8 @@ public enum AsyncProcess {
                 throw error
             }
 
-            async let outputData = outputReader.read()
-            async let errorData = errorReader.read()
+            async let outputResult = outputReader.readWithTruncation()
+            async let errorResult = errorReader.readWithTruncation()
 
             var waitError: Error?
             do {
@@ -126,12 +136,15 @@ public enum AsyncProcess {
             // hold it open long after the parent exited.
             box.cancelReaders()
 
+            let output = await outputResult
+            let errorOutput = await errorResult
             let result = AsyncProcessResult(
                 // terminationStatus traps while the process is still running
                 // (timeout path: KILL sent but reap not yet observed).
                 terminationStatus: process.isRunning ? -1 : process.terminationStatus,
-                standardOutput: await outputData,
-                standardError: await errorData
+                standardOutput: output.data,
+                standardError: errorOutput.data,
+                outputWasTruncated: output.truncated
             )
             // Atomically close the operation boundary and join any cleanup
             // installed by a cancellation handler before returning to caller.
@@ -464,7 +477,24 @@ private final class ProcessBox: @unchecked Sendable {
             if childLookup.isRunning {
                 childLookup.terminate()
             }
-            childLookup.waitUntilExit()
+            // Bound the reap too: a pgrep that ignores SIGTERM must not pin
+            // a cleanup worker forever. Poll for exit, escalate to SIGKILL,
+            // and abandon the helper if it still refuses to die (the OS
+            // reaps the zombie when this process exits).
+            let reapDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+            while childLookup.isRunning, ContinuousClock.now < reapDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            if childLookup.isRunning {
+                kill(childLookup.processIdentifier, SIGKILL)
+                let killDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+                while childLookup.isRunning, ContinuousClock.now < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+            }
+            if !childLookup.isRunning {
+                childLookup.waitUntilExit()
+            }
             guard let text = String(data: data, encoding: .utf8) else { return [] }
             return text.split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
         } catch {
@@ -659,14 +689,19 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
     }
 
     func read() async -> Data {
+        await readWithTruncation().data
+    }
+
+    func readWithTruncation() async -> (data: Data, truncated: Bool) {
         await workerPool.run {
             self.readBlocking()
         }
     }
 
-    private func readBlocking() -> Data {
+    private func readBlocking() -> (data: Data, truncated: Bool) {
         defer { operations.close() }
         var data = Data()
+        var truncated = false
         // After cancellation we still drain already-buffered output, but
         // only a bounded number of chunks: a grandchild trickling bytes
         // forever must not keep the reader (and the run permit) hostage
@@ -677,10 +712,10 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
         while true {
             let cancelled = lock.withLock { isCancelled }
             if cancelled {
-                guard operations.waitForReadable != nil else { return data }
+                guard operations.waitForReadable != nil else { return (data, truncated) }
                 postCancelChunks += 1
                 if postCancelChunks > maxPostCancelChunks {
-                    return data
+                    return (data, truncated)
                 }
             }
             if let waitForReadable = operations.waitForReadable {
@@ -692,21 +727,29 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
                     // No data within a poll slice and cancellation was
                     // requested: stop instead of blocking forever behind a
                     // writer (e.g. a grandchild) that never closes the pipe.
-                    return data
+                    return (data, truncated)
                 } else {
                     continue
                 }
             } else if cancelled {
-                return data
+                return (data, truncated)
             }
             guard let chunk = operations.read(8_192), !chunk.isEmpty else {
-                return data
+                return (data, truncated)
             }
-            let remaining = max(0, maxBytes - data.count)
-            guard remaining > 0 else { return data }
-            data.append(chunk.prefix(remaining))
-            if data.count >= maxBytes {
-                return data
+            // At the cap: stop reading (prior contract — the caller asked
+            // for bounded output, and closing the pipe ends runaway
+            // producers via SIGPIPE instead of letting them run to
+            // timeout) but FLAG the truncation so it isn't silent.
+            let remaining = maxBytes - data.count
+            if remaining > 0 {
+                data.append(chunk.prefix(remaining))
+                if chunk.count > remaining { truncated = true }
+            } else {
+                truncated = true
+            }
+            if truncated {
+                return (data, truncated)
             }
         }
     }

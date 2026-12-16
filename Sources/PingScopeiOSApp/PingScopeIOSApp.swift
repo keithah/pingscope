@@ -256,6 +256,9 @@ struct PingScopeIOSApp: App {
                 HistoryActivityViewController(files: payload.files) { completed in
                     model.shareActivityDidFinish(completed: completed)
                 }
+                .onAppear {
+                    model.shareSheetDidPresent(payload)
+                }
             }
             .alert(
                 "Unable to Share History",
@@ -330,6 +333,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
     @Published private(set) var hasConfiguredWidget = false
     @Published private(set) var diagnosticsLogText = ""
     @Published private var diagnosticsSharePayload: HistorySharePayload?
+    private var diagnosticsExportGeneration: UInt = 0
+    private var retiredDiagnosticsFileURLs: [URL] = []
+    private enum PresentedShareKind { case diagnostics, history }
+    private var presentedShareKind: PresentedShareKind?
     @Published var isCloudSyncEnabled = PingScopeCloudSyncPreference.isEnabled()
     @Published private(set) var cloudSyncStatusText = "Off"
 
@@ -354,6 +361,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private var historyExportObservation: AnyCancellable?
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "PingScope.iOS.NetworkPath")
+    private let widgetNetworkStatusCache = PingScopeIOSWidgetNetworkStatusCache()
     private var controller: LiveMonitorSessionController
     private let refreshLoopDriver = PingScopeIOSRefreshLoopDriver()
     private let lifecycleHarness = PingScopeIOSLifecycleHarness(
@@ -372,6 +380,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private var lastHistoryRefreshAt: Date?
     private var lastPublishedWidgetSnapshot: WidgetSnapshot?
     private var lastWidgetTimelineReloadAt: Date?
+    private var widgetSnapshotPublishTask: Task<Void, Never>?
     private let widgetPublishPolicy = WidgetSnapshotPublishPolicy()
     private var powerMonitor: PowerActivityMonitor?
     private var cadenceInputs: CadenceInputs = .default
@@ -381,9 +390,23 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private let intentCommandStore = PingScopeIOSIntentCommandStore()
     private var cloudSyncConfigurationGeneration: UInt = 0
     private var hostMutationGeneration: UInt = 0
+    private var hostSelectionGeneration: UInt = 0
+    private var pathDebounceTask: Task<Void, Never>?
+    private var pathUpdateGeneration: UInt = 0
+    private var wifiFetchTask: Task<Void, Never>?
+    private var wifiFetchPendingRefetch = false
+    private var cloudHostUploadTask: Task<Void, Never>?
 
     init() {
-        self.hostStore = PingScopeIOSHostStore()
+        // Hosts live in the shared app-group suite so intent/extension
+        // processes can read them; existing .standard installs migrate on
+        // first load (see PingScopeIOSHostStore.loadHosts).
+        let sharedDefaults = UserDefaults(suiteName: WidgetSnapshotStore.defaultSuiteName)
+        if let sharedDefaults {
+            self.hostStore = PingScopeIOSHostStore(defaults: sharedDefaults, migratesFromStandard: true)
+        } else {
+            self.hostStore = PingScopeIOSHostStore()
+        }
         let notificationEngine = PingScopeIOSNotificationEngine(
             center: PingScopeIOSUserNotificationCenter(),
             rules: PingScopeIOSNotificationRuleSource.persistedRules()
@@ -403,7 +426,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
             )
             let service = PingScopeCloudSyncService(
                 historyStore: sqliteHistoryStore,
-                hostStore: UserDefaultsSharedHostStore(legacyPlatform: .iOS)
+                // Same suite as the app host store: accepted remote host
+                // state must land where the app resolves it from.
+                hostStore: UserDefaultsSharedHostStore(defaults: sharedDefaults ?? .standard, legacyPlatform: .iOS)
             )
             sqliteHistoryStore.setRetentionPruneHandler { [weak service] ids in
                 await service?.deleteSamples(ids: ids)
@@ -692,22 +717,48 @@ private final class PingScopeIOSAppModel: ObservableObject {
         historyExportCoordinator?.activityDidFinish(completed: false)
     }
 
-    func shareActivityDidFinish(completed: Bool) {
-        if let payload = diagnosticsSharePayload {
-            payload.files.forEach { try? FileManager.default.removeItem(at: $0) }
-            diagnosticsSharePayload = nil
+    func shareSheetDidPresent(_ payload: HistorySharePayload) {
+        if let diagnostics = diagnosticsSharePayload, payload.files == diagnostics.files {
+            presentedShareKind = .diagnostics
         } else {
+            presentedShareKind = .history
+        }
+    }
+
+    private func cleanupDiagnosticsSharePayload() {
+        diagnosticsSharePayload?.files.forEach { try? FileManager.default.removeItem(at: $0) }
+        retiredDiagnosticsFileURLs.forEach { try? FileManager.default.removeItem(at: $0) }
+        retiredDiagnosticsFileURLs.removeAll()
+        diagnosticsSharePayload = nil
+    }
+
+    func shareActivityDidFinish(completed: Bool) {
+        let kind = presentedShareKind
+        presentedShareKind = nil
+        if kind == .diagnostics || (kind == nil && diagnosticsSharePayload != nil) {
+            cleanupDiagnosticsSharePayload()
+            // A history payload prepared while diagnostics was presented is
+            // still pending (not finished); leave it for the history sheet.
+        } else if kind == .history {
             historyShareActivityDidFinish(completed: completed)
         }
     }
 
     func shareSheetDismissed() {
-        if let payload = diagnosticsSharePayload {
-            payload.files.forEach { try? FileManager.default.removeItem(at: $0) }
-            diagnosticsSharePayload = nil
-        } else {
+        let kind = presentedShareKind
+        presentedShareKind = nil
+        if kind == .diagnostics {
+            cleanupDiagnosticsSharePayload()
+            // Keep a pending history payload intact; it was never presented.
+        } else if kind == .history {
             historyShareSheetDismissed()
+        } else if diagnosticsSharePayload != nil {
+            // Dismissal callback for a diagnostics sheet whose completion
+            // callback was not delivered.
+            cleanupDiagnosticsSharePayload()
         }
+        // A bare dismissal after diagnostics already finished is the stale
+        // duplicate callback for that same sheet; do not touch pending history.
     }
 
     func refreshDiagnosticsLog() async {
@@ -715,9 +766,12 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     func requestDiagnosticsExport(includesSensitiveDetails: Bool) {
+        diagnosticsExportGeneration &+= 1
+        let generation = diagnosticsExportGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
             let log = await DebugLog.recentText()
+            guard self.diagnosticsExportGeneration == generation else { return }
             let samples = Array((historySamples + snapshot.series.samples + allHostRows.flatMap(\.samples)).suffix(100))
             let text = PingScopeIOSDiagnosticsBundle.text(
                 metadata: diagnosticsMetadata,
@@ -731,8 +785,18 @@ private final class PingScopeIOSAppModel: ObservableObject {
             )
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("PingScope-Diagnostics-\(UUID().uuidString).txt")
+            guard self.diagnosticsExportGeneration == generation else { return }
             do {
                 try Data(text.utf8).write(to: url, options: .atomic)
+                guard self.diagnosticsExportGeneration == generation else {
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                // Keep a previous payload's files until the share sheet for it
+                // ends; deleting them while presented makes the share fail.
+                if let previous = diagnosticsSharePayload {
+                    retiredDiagnosticsFileURLs.append(contentsOf: previous.files)
+                }
                 diagnosticsSharePayload = HistorySharePayload(files: [url])
             } catch {
                 DebugLog.write("iOS diagnostics export failed: \(error.localizedDescription)")
@@ -746,14 +810,28 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     func refreshWidgetConfiguration() async {
-        hasConfiguredWidget = await withCheckedContinuation { continuation in
-            WidgetCenter.shared.getCurrentConfigurations { result in
-                switch result {
-                case let .success(configurations): continuation.resume(returning: !configurations.isEmpty)
-                case .failure: continuation.resume(returning: false)
+        // Bounded: this runs at the front of a foreground lifecycle op; a
+        // hung WidgetCenter callback must not wedge the FIFO lane. The shared
+        // TimeoutRace cancels/joins the deadline; the widget callback itself
+        // cannot be cancelled, so the operation child is abandoned at the
+        // deadline instead of waiting another join window.
+        let outcome = await TimeoutRace.run(.seconds(2), joinTimeout: .zero) {
+            await withCheckedContinuation { continuation in
+                WidgetCenter.shared.getCurrentConfigurations { result in
+                    switch result {
+                    case let .success(configurations):
+                        continuation.resume(returning: !configurations.isEmpty)
+                    case .failure:
+                        continuation.resume(returning: false)
+                    }
                 }
             }
         }
+        if case let .success(configured) = outcome {
+            hasConfiguredWidget = configured
+        }
+        // Timeout/cancellation keeps the last known value instead of
+        // downgrading a configured-widget user to the onboarding step.
     }
 
     func dismissHistoryExportError() {
@@ -778,18 +856,24 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     func selectHost(_ hostID: UUID) {
+        hostSelectionGeneration &+= 1
+        let requestedSelectionGeneration = hostSelectionGeneration
         runLifecycleTask { model, context in
             guard let host = model.hosts.first(where: { $0.id == hostID }) else { return }
             await model.switchToHostAsync(
                 host,
                 restartDuration: model.activeRestartDuration,
                 saveSelection: true,
-                context: context
+                context: context,
+                requestedSelectionGeneration: requestedSelectionGeneration
             )
         }
     }
 
     func selectAllHosts() {
+        if hostScope != .allHosts {
+            hostSelectionGeneration &+= 1
+        }
         runLifecycleTask { model, context in
             guard model.hostScope != .allHosts else { return }
             await model.switchToAllHostsAsync(
@@ -802,10 +886,23 @@ private final class PingScopeIOSAppModel: ObservableObject {
     func saveHost(_ host: HostConfig) {
         let normalizedHost = BuildFlavor.appStore.normalizedHost(host)
         let wasExistingHost = hosts.contains { $0.id == normalizedHost.id }
+        let previousHost = hosts.first(where: { $0.id == normalizedHost.id })
+        if let previousHost,
+           previousHost.address != normalizedHost.address
+            || previousHost.port != normalizedHost.port
+            || previousHost.probeConfigurationMethodKey != normalizedHost.probeConfigurationMethodKey {
+            // Drop cached rows/series measured for the old endpoint; widget
+            // publications must not pair them with the new address/method.
+            allHostRows.removeAll { $0.hostID == normalizedHost.id }
+            allHostGraphSeries.removeAll { $0.hostID == normalizedHost.id }
+        }
         if let index = hosts.firstIndex(where: { $0.id == normalizedHost.id }) {
             hosts[index] = normalizedHost
         } else {
             hosts.append(normalizedHost)
+        }
+        if hostScope == .focused, normalizedHost.id != snapshot.host.id {
+            hostSelectionGeneration &+= 1
         }
         let persisted = persistLocalHostState(
             hosts: hosts,
@@ -816,9 +913,65 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard let savedHost = hosts.first(where: { $0.id == normalizedHost.id }) else { return }
         if let cloudSyncService {
             let hosts = hosts
-            Task { await cloudSyncService.uploadHosts(hosts) }
+            // Captured at queue time: a queued upload must not mint a fresh
+            // timestamp that beats a remote edit accepted while it waited.
+            let uploadModifiedAt = Date()
+            let uploadOrder = CloudSyncUploadOrder.next()
+            // Queued, not awaited: the local state above is already persisted,
+            // and the registry records a version only after a successful
+            // upload — so a quit before this runs leaves no phantom version
+            // and the next launch re-derives and uploads the same diff.
+            // Awaiting CloudKit here would block the settings UI on the
+            // network for a change that is already durable locally.
+            enqueueCloudUpload {
+                await cloudSyncService.uploadHosts(
+                    hosts,
+                    modifiedAt: uploadModifiedAt,
+                    orderToken: uploadOrder
+                )
+            }
         }
         guard hostScope == .allHosts else {
+            if !savedHost.isEnabled {
+                // Disabling the focused host stops monitoring instead of
+                // restarting the probe loop against it. Inside the lifecycle
+                // op: cancel the refresh loop, stop the OUTGOING controller
+                // (invalidating any in-flight probe), then install the
+                // disabled configuration — refreshSnapshot() pulls host from
+                // the controller, so the retained enabled controller would
+                // otherwise resurrect probing on the next Start.
+                runLifecycleTask { model, context in
+                    guard model.hostScope == .focused else {
+                        _ = await model.reconcileAllHostsAndRestorePostconditions(context: context)
+                        return
+                    }
+                    model.cancelRefreshLoop()
+                    await model.controller.stop(reason: .userStopped)
+                    guard model.isCurrentLifecycle(context) else { return }
+                    model.replaceRememberedFocusedHost(savedHost)
+                    // Clear the previous focus's cached history before the
+                    // next graph rebuild; refreshHistory reloads the new host.
+                    model.historySamples = []
+                    await model.backgroundRuntime.end()
+                    guard model.isCurrentLifecycle(context) else { return }
+                    await model.stopMonitoring(reason: .userStopped)
+                    guard model.isCurrentLifecycle(context) else { return }
+                    await model.configureNotificationScope()
+                    guard model.isCurrentLifecycle(context) else { return }
+                    await model.refreshSnapshot()
+                    guard model.isCurrentLifecycle(context) else { return }
+                    // Focus moved to a (now disabled) host: reload history for
+                    // the new identity, as the normal host-switch path does.
+                    // Without this, rebuildGraphSamples merges the previous
+                    // host's historySamples into the new host's graph, and the
+                    // cancelled refresh loop never corrects it.
+                    await model.refreshHistory(force: true)
+                    guard model.isCurrentLifecycle(context) else { return }
+                    await model.endLiveActivity()
+                    model.applyBackgroundKeepAlive()
+                }
+                return
+            }
             guard wasExistingHost, snapshot.host.id == savedHost.id else {
                 selectHost(savedHost.id)
                 return
@@ -857,25 +1010,35 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard hosts.count > 1 else { return }
         hosts.removeAll { $0.id == hostID }
         if let cloudSyncService {
-            Task { await cloudSyncService.deleteHost(id: hostID) }
+            // Write the tombstone OUTSIDE the upload queue. enqueueCloudUpload
+            // waits for any in-flight upload before running its operation, and
+            // a quit during that wait would lose the tombstone — the cloud
+            // record would then resurrect the host on the next fetch. The
+            // queued deleteHost re-marks idempotently before uploading.
+            let tombstone = Task { await cloudSyncService.markHostDeletion(hostID) }
+            enqueueCloudUpload {
+                await tombstone.value
+                await cloudSyncService.deleteHost(id: hostID)
+            }
         }
         let replacement = hosts.first ?? HostConfig.defaultInternet
         guard hostScope == .allHosts else {
-            persistLocalHostState(hosts: hosts, selectedHostID: replacement.id, hostScope: .focused)
-            selectHost(replacement.id)
+            let persisted = persistLocalHostState(hosts: hosts, selectedHostID: replacement.id, hostScope: .focused)
+            hosts = persisted.hosts
+            selectHost(persisted.hosts.first(where: { $0.id == replacement.id })?.id ?? persisted.hosts.first?.id ?? replacement.id)
             return
         }
 
+        hosts = persistHostSelection().hosts
         if snapshot.host.id == hostID {
-            replaceRememberedFocusedHost(replacement)
+            replaceRememberedFocusedHost(hosts.first ?? HostConfig.defaultInternet)
         }
-        persistHostSelection()
         reconcileAllHostsAfterMutation()
     }
 
     func moveHosts(fromOffsets offsets: IndexSet, toOffset destination: Int) {
         hosts = PingScopeIOSHostOrdering.reordered(hosts: hosts, fromOffsets: offsets, toOffset: destination)
-        persistHostSelection()
+        hosts = persistHostSelection().hosts
         if hostScope == .allHosts {
             reconcileAllHostsAfterMutation()
         }
@@ -965,6 +1128,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
                     guard generation == self.hostMutationGeneration else { continue }
                     await self.ensureLiveActivityForPresentedSession()
                     guard generation == self.hostMutationGeneration else { continue }
+                    self.startRefreshLoopIfMonitoringAndStopped()
                     return
                 case let .focusedRequiresReplacement(host):
                     // The controller switch can suspend in stop/history/start.
@@ -996,6 +1160,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
                     guard generation == self.hostMutationGeneration else { continue }
                     await self.ensureLiveActivityForPresentedSession()
                     guard generation == self.hostMutationGeneration else { continue }
+                    self.applyBackgroundKeepAlive()
+                    self.startRefreshLoopIfMonitoringAndStopped()
                     return
                 }
             }
@@ -1029,12 +1195,20 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard liveActivityPreferences.lockScreenEnabled != isEnabled else { return }
         liveActivityPreferences.lockScreenEnabled = isEnabled
         liveActivityPreferences.persist(to: .standard)
-        liveActivityOwnershipCoordinator.setMasterEnabled(isEnabled) { activity in
+        let endTask = liveActivityOwnershipCoordinator.setMasterEnabled(isEnabled) { activity in
             await activity.end(nil, dismissalPolicy: .immediate)
         }
         if !isEnabled {
             liveActivityPausedForBackgroundRuntime = false
             liveActivityUpdatePolicy.reset()
+            // Await the end on the lifecycle FIFO instead of discarding the
+            // task: a fire-and-forget end can be stranded by suspension,
+            // leaving the activity stale until system expiry.
+            if let endTask {
+                runLifecycleTask { _, _ in
+                    await endTask.value
+                }
+            }
             return
         }
         runLifecycleTask { model, context in
@@ -1289,6 +1463,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     private func completeFiniteSession() async {
+        // A user Stop may have landed first (endReason .userStopped): never
+        // overwrite it with .completed from this queued completion. A nil
+        // endReason with an ended phase means the deadline passed but the
+        // controller hasn't recorded finish(.completed) yet — proceed.
+        guard presentedSession?.endReason == nil || presentedSession?.endReason == .completed else { return }
         cancelRefreshLoop()
         await stopMonitoring(reason: .completed)
         await refreshSnapshot()
@@ -1322,7 +1501,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     private func startNetworkPathMonitoring() {
         let locationSnapshotStore = historyLocationService.snapshotStore
+        let statusCache = widgetNetworkStatusCache
         pathMonitor.pathUpdateHandler = { [weak self] path in
+            let statusChanged = statusCache.record(NetworkConnectivityStatus(path: path))
+            if statusChanged {
+                Task { @MainActor [weak self] in
+                    await self?.publishWidgetSnapshot()
+                }
+            }
             let interface = Self.networkInterface(from: path)
             let capture = NetworkCaptureResolver(
                 activeInterfaceNames: Self.activeNetworkInterfaceNames,
@@ -1334,16 +1520,32 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 name: capture.name,
                 isVPN: capture.isVPN
             )
-            guard path.status == .satisfied else { return }
+            // Debounce: roaming/VPN flapping otherwise enqueues a gateway
+            // detection op (and an SSID fetch) per path update, queueing
+            // ahead of user Stop taps on the lifecycle FIFO. Cancel pending
+            // work on every path update, including drops to unsatisfied.
             Task { @MainActor [weak self] in
-                self?.refreshWiFiNameIfAuthorized()
-                self?.runLifecycleTask { model, context in
-                    _ = await model.refreshDefaultGatewayHost(
-                        shouldCreateIfMissing: false,
-                        shouldSelect: false,
-                        statusVerb: "updated",
-                        context: context
-                    )
+                guard let self else { return }
+                self.pathUpdateGeneration &+= 1
+                let generation = self.pathUpdateGeneration
+                self.pathDebounceTask?.cancel()
+                self.pathDebounceTask = nil
+                guard path.status == .satisfied else { return }
+                self.pathDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(750))
+                    guard !Task.isCancelled,
+                          let self,
+                          self.pathUpdateGeneration == generation else { return }
+                    self.refreshWiFiNameIfAuthorized()
+                    self.runLifecycleTask { model, context in
+                        guard model.pathUpdateGeneration == generation else { return }
+                        _ = await model.refreshDefaultGatewayHost(
+                            shouldCreateIfMissing: false,
+                            shouldSelect: false,
+                            statusVerb: "updated",
+                            context: context
+                        )
+                    }
                 }
             }
         }
@@ -1409,12 +1611,28 @@ private final class PingScopeIOSAppModel: ObservableObject {
             return
         }
 
-        Task { @MainActor [weak self] in
+        // Single-flight: overlapping fetches resolve last-writer-wins on
+        // stale SSIDs. If a fetch is already running (started on the old
+        // network), queue exactly one refetch after it completes.
+        guard wifiFetchTask == nil else {
+            wifiFetchPendingRefetch = true
+            return
+        }
+        let expectedNetworkGeneration = historyLocationService.snapshotStore.currentNetworkGeneration()
+        wifiFetchTask = Task { @MainActor [weak self] in
+            defer {
+                self?.wifiFetchTask = nil
+                if self?.wifiFetchPendingRefetch == true {
+                    self?.wifiFetchPendingRefetch = false
+                    self?.refreshWiFiNameIfAuthorized()
+                }
+            }
             guard let name = await Self.currentWiFiName(), !name.isEmpty, let self else { return }
             self.historyLocationService.snapshotStore.updateFetchedWiFiName(
                 name,
                 hasWiFiInfoEntitlement: true,
-                authorization: self.historyLocationAuthorization
+                authorization: self.historyLocationAuthorization,
+                expectedNetworkGeneration: expectedNetworkGeneration
             )
         }
     }
@@ -1522,15 +1740,19 @@ private final class PingScopeIOSAppModel: ObservableObject {
         restartDuration: MonitorSessionDuration?,
         saveSelection: Bool,
         context: LifecycleContext? = nil,
-        acceptedMutationIsCurrent: (@MainActor @Sendable () -> Bool)? = nil
+        acceptedMutationIsCurrent: (@MainActor @Sendable () -> Bool)? = nil,
+        requestedSelectionGeneration: UInt? = nil
     ) async -> Bool {
         let previousScope = hostScope
+        let selectionGenerationAtEntry = requestedSelectionGeneration ?? hostSelectionGeneration
         let outgoingController = controller
         let acceptedRollbackSnapshot = if acceptedMutationIsCurrent != nil {
             await outgoingController.snapshot()
         } else {
             Optional<LiveMonitorSessionSnapshot>.none
         }
+        let priorAllHostRows = allHostRows
+        let priorAllHostGraphSeries = allHostGraphSeries
         if let acceptedMutationIsCurrent, !acceptedMutationIsCurrent() {
             return false
         }
@@ -1544,11 +1766,19 @@ private final class PingScopeIOSAppModel: ObservableObject {
             }
             await outgoingController.restoreAfterSupersededReconciliation(from: acceptedRollbackSnapshot)
             self.hostScope = previousScope
+            self.allHostRows = priorAllHostRows
+            self.allHostGraphSeries = priorAllHostGraphSeries
             self.snapshot = acceptedRollbackSnapshot
             self.monitorInsights = PingScopeIOSMonitorInsightsPresentation(
                 snapshots: [acceptedRollbackSnapshot],
                 activeNetworkInterface: self.historyLocationService.snapshotStore.snapshot().networkInterface
             )
+            // The switch already ended the old Live Activity; a rollback
+            // that restored a live session needs it re-ensured.
+            self.historySamples = []
+            self.lastHistoryRefreshAt = nil
+            await self.ensureLiveActivityForPresentedSession()
+            self.startRefreshLoopIfMonitoringAndStopped()
         }
 
         let switched = await sessionModel.performLiveActivityScopeSwitch(
@@ -1604,9 +1834,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
                     )
                 )
                 self.hostScope = .focused
-                if saveSelection {
-                    self.persistLocalHostState(hosts: self.hosts, selectedHostID: host.id, hostScope: .focused)
-                }
+                // Selection persistence deferred until after the final
+                // currency check below: persisting here would survive a
+                // rollback and reopen the wrong host next launch.
                 self.controller = LiveMonitorSessionController(
                     host: host,
                     policy: MonitorSessionPolicy(probeInterval: host.interval),
@@ -1652,6 +1882,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
                     }
                 } else {
                     self.applyBackgroundKeepAlive()
+                }
+                if saveSelection,
+                   self.hostSelectionGeneration == selectionGenerationAtEntry,
+                   self.hosts.contains(where: { $0.id == host.id }) {
+                    // Preserve the newer selection persisted by a concurrent
+                    // settings/host save, and use the latest host list if only
+                    // a host reorder raced this switch.
+                    self.persistLocalHostState(hosts: self.hosts, selectedHostID: host.id, hostScope: .focused)
                 }
                 return true
             },
@@ -1714,12 +1952,24 @@ private final class PingScopeIOSAppModel: ObservableObject {
         applyBackgroundKeepAlive()
     }
 
-    private func persistHostSelection(selectedHostID: UUID? = nil) {
+    @discardableResult
+    private func persistHostSelection(selectedHostID: UUID? = nil) -> PingScopeIOSHostState {
         persistLocalHostState(
             hosts: hosts,
             selectedHostID: selectedHostID ?? snapshot.host.id,
             hostScope: hostScope
         )
+    }
+
+    /// Serializes CloudKit host uploads/deletes: unordered unstructured
+    /// tasks could land an older snapshot after a newer edit (or after a
+    /// delete), resurrecting stale state until the next save.
+    private func enqueueCloudUpload(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = cloudHostUploadTask
+        cloudHostUploadTask = Task {
+            await previous?.value
+            await operation()
+        }
     }
 
     @discardableResult
@@ -1772,10 +2022,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
         await ensureLiveActivityForPresentedSession()
         guard isCurrentLifecycle(context) else { return false }
         applyBackgroundKeepAlive()
+        startRefreshLoopIfMonitoringAndStopped()
+        return true
+    }
+
+    private func startRefreshLoopIfMonitoringAndStopped() {
         if isMonitoringActive, !refreshLoopDriver.isRunning {
             startRefreshLoop()
         }
-        return true
     }
 
     private func applyBackgroundKeepAlive() {
@@ -1808,7 +2062,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     private func configureNotificationScope(requestAuthorization: Bool = false) async {
-        let monitoredHosts = hostScope == .allHosts ? hosts : [snapshot.host]
+        let monitoredHosts = hostScope == .allHosts
+            ? hosts.filter(\.isMeasurementSupported)
+            : [snapshot.host]
         await notificationEngine.update(rules: PingScopeIOSNotificationRuleSource.persistedRules())
         await notificationEngine.update(
             hosts: monitoredHosts,
@@ -1918,24 +2174,29 @@ private final class PingScopeIOSAppModel: ObservableObject {
         }
         // The widget must keep updating in All Hosts scope too; without this the
         // app-group snapshot freezes at the moment of the scope switch.
-        await publishWidgetSnapshot(allHostsSnapshots: snapshots)
-
-        guard let session = await multiHostCoordinator.session() else {
+        // Fetch and install the session BEFORE publishing so the widget's
+        // monitoring flag reflects the current session rather than the
+        // previous one.
+        guard hostScope == .allHosts else { return }
+        if let session = await multiHostCoordinator.session() {
+            guard hostScope == .allHosts else { return }
+            let latestResult = snapshots.compactMap(\.health.latestResult).max { lhs, rhs in
+                lhs.timestamp < rhs.timestamp
+            }
+            let placeholderHostID = snapshots.first?.host.id ?? snapshot.host.id
+            allHostsSession = MonitorSessionState(
+                hostID: placeholderHostID,
+                duration: session.duration,
+                startedAt: session.startedAt,
+                endedAt: session.endedAt,
+                endReason: session.endReason,
+                latestResult: latestResult
+            )
+        } else {
             allHostsSession = nil
-            return
         }
-        let latestResult = snapshots.compactMap(\.health.latestResult).max { lhs, rhs in
-            lhs.timestamp < rhs.timestamp
-        }
-        let placeholderHostID = snapshots.first?.host.id ?? snapshot.host.id
-        allHostsSession = MonitorSessionState(
-            hostID: placeholderHostID,
-            duration: session.duration,
-            startedAt: session.startedAt,
-            endedAt: session.endedAt,
-            endReason: session.endReason,
-            latestResult: latestResult
-        )
+        guard hostScope == .allHosts else { return }
+        await publishWidgetSnapshot()
     }
 
     private func refreshHistory(force: Bool = false) async {
@@ -2086,18 +2347,43 @@ private final class PingScopeIOSAppModel: ObservableObject {
         )
     }
 
-    private func publishWidgetSnapshot(allHostsSnapshots: [LiveMonitorSessionSnapshot]? = nil) async {
+    private func publishWidgetSnapshot() async {
+        // Serialize publications: a path/status reversal arriving while an
+        // earlier save is suspended must run after that save updates the
+        // baseline, or its candidate could match the old baseline and be
+        // skipped, leaving the store on the older status.
+        let previous = widgetSnapshotPublishTask
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.performWidgetSnapshotPublish()
+        }
+        widgetSnapshotPublishTask = task
+        await task.value
+    }
+
+    private func performWidgetSnapshotPublish() async {
         let generatedAt = Date()
-        let liveSnapshots: [LiveMonitorSessionSnapshot]
-        if hostScope == .allHosts {
-            if let allHostsSnapshots {
-                liveSnapshots = allHostsSnapshots
-            } else {
+        let scopeAtEntry = hostScope
+        var liveSnapshots: [LiveMonitorSessionSnapshot]
+        if scopeAtEntry == .allHosts {
+            // Read the live snapshots when this queued publication actually
+            // runs, and retry if hosts changed during the await, so queued
+            // measurements are never paired with a newer host configuration.
+            while true {
+                let generation = hostMutationGeneration
+                let hostsAtFetch = hosts
                 liveSnapshots = await multiHostCoordinator.orderedSnapshots()
+                guard hostScope == scopeAtEntry else { return }
+                if hostMutationGeneration == generation, hosts == hostsAtFetch { break }
             }
         } else {
             liveSnapshots = [snapshot]
         }
+        // A scope switch during the await above must not produce a mixed
+        // snapshot (all-host rows paired with focused scope, or vice versa);
+        // the next publish for the new scope will run instead.
+        guard hostScope == scopeAtEntry else { return }
         var widgetSnapshot = makeWidgetSnapshot(
             liveSnapshots: liveSnapshots,
             includeRecentSamples: false,
@@ -2122,8 +2408,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
             lastTimelineReloadAt: lastWidgetTimelineReloadAt
         )
         guard publishDecision.shouldSave else { return }
-        lastPublishedWidgetSnapshot = widgetSnapshot
+        // Update the in-memory gate only after a successful save: otherwise a
+        // failed write would suppress later saves/reloads for the same state
+        // while disk still holds the older snapshot.
         guard await widgetSnapshotStore.save(widgetSnapshot) else { return }
+        lastPublishedWidgetSnapshot = widgetSnapshot
         if publishDecision.shouldReloadControls, #available(iOS 18.0, *) {
             ControlCenter.shared.reloadControls(ofKind: PingScopeIOSControlKind.monitoring)
             ControlCenter.shared.reloadControls(ofKind: PingScopeIOSControlKind.status)
@@ -2149,7 +2438,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
             scope: isFocused ? .focused : .allHosts,
             generatedAt: generatedAt,
             isMonitoringActive: isMonitoringActive,
-            includeRecentSamples: includeRecentSamples
+            includeRecentSamples: includeRecentSamples,
+            networkStatus: widgetNetworkStatusCache.current()
         )
     }
 
@@ -2220,6 +2510,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     private func startLiveActivity(duration: MonitorSessionDuration) async {
         guard let session = presentedSession,
+              session.phase() != .ended,
               let attributes = liveActivityAttributes(duration: duration) else { return }
 
         do {

@@ -240,14 +240,14 @@ final class AsyncProcessTests: XCTestCase {
         XCTAssertEqual(resources.maximumConcurrentReaderOperations, 4)
 
         let entered = DispatchSemaphore(value: 0)
-        let release = AsyncFirstResult<Void>()
+        let release = AsyncTestGate()
         let state = WorkerConcurrencyTestState()
         let activeRuns = (0..<2).map { _ in
             Task {
                 try await resources.withRunPermit {
                     state.begin()
                     entered.signal()
-                    await release.value()
+                    await release.wait()
                     state.end()
                 }
             }
@@ -277,7 +277,7 @@ final class AsyncProcessTests: XCTestCase {
             "a cancelled queued run must never reach Process.run"
         )
 
-        await release.finish(())
+        await release.open()
         for activeRun in activeRuns {
             try await activeRun.value
         }
@@ -496,19 +496,19 @@ final class AsyncProcessTests: XCTestCase {
     }
 
     func testRunDoesNotLaunchProcessWhenTaskIsAlreadyCancelled() async {
-        let gate = AsyncFirstResult<Void>()
+        let gate = AsyncTestGate()
         let launchMarkerURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-already-cancelled-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: launchMarkerURL) }
         let task = Task {
-            await gate.value()
+            await gate.wait()
             return try? await AsyncProcess.run(
                 executablePath: "/usr/bin/touch",
                 arguments: [launchMarkerURL.path]
             )
         }
         task.cancel()
-        await gate.finish(())
+        await gate.open()
 
         let result = await task.value
 
@@ -560,6 +560,7 @@ final class AsyncProcessTests: XCTestCase {
         )
 
         XCTAssertEqual(result.standardOutput.count, 16)
+        XCTAssertTrue(result.outputWasTruncated)
     }
 }
 
@@ -718,3 +719,21 @@ private final class PipeReaderPoolTestState: @unchecked Sendable {
     }
 }
 #endif
+
+
+private actor AsyncTestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+}

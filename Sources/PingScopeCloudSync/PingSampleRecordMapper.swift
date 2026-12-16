@@ -56,7 +56,7 @@ public enum PingSampleRecordMapper {
         let fields = PingScopeCloudKitModel.PingSampleField.self
         record[fields.hostID] = result.hostID.uuidString as CKRecordValue
         record[fields.address] = result.address as CKRecordValue
-        record[fields.method] = result.method.rawValue as CKRecordValue
+        record[fields.method] = result.methodRawValue as CKRecordValue
         if let port = result.port {
             record[fields.port] = Int64(port) as CKRecordValue
         }
@@ -64,8 +64,14 @@ public enum PingSampleRecordMapper {
         if let latency = result.latency {
             record[fields.latencyMilliseconds] = latency.milliseconds as CKRecordValue
         }
-        if let failureReason = result.failureReason {
-            record[fields.failureReason] = failureReason.rawValue as CKRecordValue
+        if let failureReason = result.failureReasonWireRawValue {
+            record[fields.failureReason] = failureReason as CKRecordValue
+        }
+        if let failureDetail = result.failureReasonRawValue,
+           failureDetail != result.failureReasonWireRawValue {
+            // Older peers read the legacy wire field; current clients also
+            // read this detail field to recover specific HTTP/service reasons.
+            record[fields.failureReasonDetail] = failureDetail as CKRecordValue
         }
         if let note = result.metadata.note {
             record[fields.metadataNote] = note as CKRecordValue
@@ -118,11 +124,42 @@ public enum PingSampleRecordMapper {
             return nil
         }
 
-        let address = record[fields.address] as? String ?? ""
-        let method = (record[fields.method] as? String).flatMap(PingMethod.init(rawValue:)) ?? .tcp
+        // Core fields every writer emits: a missing/typed-corrupt address or
+        // method means a malformed record. Unknown enum raw strings (written
+        // by a newer build) are NOT dropped: fetched-changes are acknowledged
+        // after apply, so dropping loses the sample for good. An unknown
+        // method falls back to `.tcp` for local labeling (CloudKit keeps the
+        // host's foreign method via MonitoredHostRecordMapper); an unknown
+        // failure reason maps to `.unknown`, keeping the sample a failure.
+        guard let address = record[fields.address] as? String,
+              let methodText = record[fields.method] as? String else {
+            return nil
+        }
+        let method = PingMethod(rawValue: methodText) ?? .tcp
+        let preservedMethodRaw = PingMethod(rawValue: methodText) == nil ? methodText : nil
         let port = uint16(from: record[fields.port])
         let latency = latency(from: record[fields.latencyMilliseconds])
-        let failureReason = (record[fields.failureReason] as? String).flatMap(FailureReason.init(rawValue:))
+        let failureReasonText = record[fields.failureReason] as? String
+        let failureDetailText = record[fields.failureReasonDetail] as? String
+        let failureReason: FailureReason?
+        var preservedFailureReasonRaw: String?
+        if let failureDetailText {
+            if let detailReason = FailureReason(rawValue: failureDetailText) {
+                failureReason = detailReason
+            } else {
+                failureReason = .unknown
+                preservedFailureReasonRaw = failureDetailText
+            }
+        } else if let failureReasonText {
+            if let knownReason = FailureReason(rawValue: failureReasonText) {
+                failureReason = knownReason
+            } else {
+                failureReason = .unknown
+                preservedFailureReasonRaw = failureReasonText
+            }
+        } else {
+            failureReason = nil
+        }
         let metadata = metadata(from: record, codingContext: codingContext)
         let location = location(from: record)
 
@@ -139,7 +176,9 @@ public enum PingSampleRecordMapper {
             location: location,
             networkInterface: record[fields.networkInterfaceTop] as? String,
             networkName: record[fields.networkNameTop] as? String,
-            isVPN: (record[fields.isVPN] as? NSNumber)?.boolValue ?? false
+            isVPN: (record[fields.isVPN] as? NSNumber)?.boolValue ?? false,
+            preservedForeignMethodRawValue: preservedMethodRaw,
+            preservedForeignFailureReasonRawValue: preservedFailureReasonRaw
         )
     }
 

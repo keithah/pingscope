@@ -127,8 +127,8 @@ public struct WidgetMultiHostGraphPresentation: Equatable, Sendable {
         return names.isEmpty ? "No latency history" : "Latency history for \(names)"
     }
 
-    public init(hosts: [WidgetGraphHost], samples: [WidgetGraphSample]) {
-        let visibleHosts = WidgetHostSelection(hosts: hosts).visibleHosts(maximum: 5)
+    public init(hosts: [WidgetGraphHost], samples: [WidgetGraphSample], primaryHostID: UUID? = nil) {
+        let visibleHosts = WidgetHostSelection(hosts: hosts, primaryHostID: primaryHostID).visibleHosts(maximum: 5)
         let visibleHostIDs = Set(visibleHosts.map(\.id))
         var samplesByHost: [UUID: [WidgetGraphSample]] = [:]
         var earliestTimestamp: Date?
@@ -148,7 +148,8 @@ public struct WidgetMultiHostGraphPresentation: Equatable, Sendable {
             LegendEntry(hostID: $0.id, displayName: $0.displayName, displayColor: $0.displayColor)
         }
         series = visibleHosts.map { host in
-            let hostSamples = samplesByHost[host.id] ?? []
+            // Sort defensively: producers sort today, decoded blobs may not.
+            let hostSamples = (samplesByHost[host.id] ?? []).sorted { $0.timestamp < $1.timestamp }
             return Series(
                 hostID: host.id,
                 samples: hostSamples,
@@ -171,13 +172,23 @@ public struct WidgetMultiHostGraphPresentation: Equatable, Sendable {
 
 public struct WidgetHostSelection: Equatable, Sendable {
     public let hosts: [WidgetGraphHost]
+    public let primaryHostID: UUID?
 
-    public init(hosts: [WidgetGraphHost]) {
+    public init(hosts: [WidgetGraphHost], primaryHostID: UUID? = nil) {
         self.hosts = hosts
+        self.primaryHostID = primaryHostID
     }
 
     public func visibleHosts(maximum: Int = 5) -> [WidgetGraphHost] {
-        Array(hosts.prefix(max(maximum, 0)))
+        // Primary host first so the cap never excludes the host the small
+        // widget (and menu bar) is showing.
+        let orderedHosts: [WidgetGraphHost]
+        if let primaryHostID, let primary = hosts.first(where: { $0.id == primaryHostID }) {
+            orderedHosts = [primary] + hosts.filter { $0.id != primaryHostID }
+        } else {
+            orderedHosts = hosts
+        }
+        return Array(orderedHosts.prefix(max(maximum, 0)))
     }
 }
 

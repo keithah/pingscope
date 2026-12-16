@@ -52,6 +52,9 @@ public enum PingScopeIOSRefreshCadence {
     // widget-candidate build at 4Hz on the main actor for that entire
     // window; 1s keeps the UI responsive without the burn.
     public static let inFlightProbePollInterval: Duration = .seconds(1)
+    /// Keeps the widget/control snapshot heartbeat fresh even when a host's
+    /// probe interval is longer than the widget staleness window.
+    public static let maximumContinuousRefreshInterval: Duration = .seconds(300)
 
     public static func interval(
         nextProbeDeadline: Date,
@@ -62,7 +65,9 @@ public enum PingScopeIOSRefreshCadence {
         let probeAlignedInterval = remainingSeconds > 0
             ? Duration.seconds(remainingSeconds)
             : inFlightProbePollInterval
-        guard duration != .continuous else { return probeAlignedInterval }
+        guard duration != .continuous else {
+            return min(probeAlignedInterval, maximumContinuousRefreshInterval)
+        }
         return min(probeAlignedInterval, maximumCountdownRefreshInterval)
     }
 }
@@ -199,7 +204,12 @@ public actor LiveMonitorSessionController {
 
     public func start(duration: MonitorSessionDuration, at date: Date) async {
         cancelLoop()
+        // Capture before the flush: a stop() landing during it bumps the
+        // generation, and installing afterward would resurrect the session
+        // the user just stopped.
+        let generation = loopGeneration
         await historyWriter?.flushNow()
+        guard generation == loopGeneration else { return }
         let newSession = MonitorSessionState(
             hostID: host.id,
             duration: duration,
@@ -211,7 +221,6 @@ public actor LiveMonitorSessionController {
         series = SampleSeries(hostID: host.id)
         currentNextProbeInterval = policy.probeInterval
         currentNextProbeDeadline = date
-        let generation = loopGeneration
         startProbeLoop(startedAt: date, generation: generation)
     }
 
@@ -339,6 +348,24 @@ public actor LiveMonitorSessionController {
         idleBackoff: ProbeIdleBackoffTracker
     ) async -> ProbeLoopStep? {
         guard generation == loopGeneration else { return nil }
+        guard host.isEnabled else {
+            finish(reason: .completed, at: self.now())
+            return nil
+        }
+        guard host.isMeasurementSupported else {
+            // Never probe a foreign method with the TCP fallback. Surface the
+            // unsupported reason in the UI and session rather than ending as
+            // a normal timed completion with no explanation.
+            let unsupportedResult = PingResult.failure(
+                hostID: host.id,
+                reason: .unsupportedMethod,
+                timestamp: self.now()
+            ).withHostMetadata(from: host)
+            health.latestResult = unsupportedResult
+            session = session?.updating(with: unsupportedResult)
+            finish(reason: .unsupportedMethod, at: self.now())
+            return nil
+        }
         let now = now()
         if shouldEndForSelectedDuration(at: now) {
             finish(reason: .completed, at: now)
@@ -384,6 +411,10 @@ public actor LiveMonitorSessionController {
         series.append(result)
         session = session?.updating(with: result)
         await measurementObserver(result, previousStatus, currentStatus)
+        // The measurement was already accepted into live health/series
+        // above; preserve it in history even if a stop landed during the
+        // observer (the buffer's delayed flush still persists it). The
+        // generation guard in runProbeLoopStep prevents further probes.
         await historyWriter?.append(historySampleEnricher(result))
         return (previousStatus, currentStatus)
     }
@@ -393,25 +424,31 @@ public actor LiveMonitorSessionController {
     }
 }
 
-private actor LiveHistoryWriteBuffer {
+actor LiveHistoryWriteBuffer {
     private let store: any PingHistoryStore
     private let maxBatchSize: Int
     private let flushDelay: Duration
+    private let flushDeadline: Duration
     private var pending: BoundedBuffer<PingResult>
     private var flushTask: Task<Void, Never>?
+    private var activeDrainTask: Task<Bool, Never>?
+    private var activeDrainID: UUID?
     private var consecutiveFailureCount = 0
     private var lastFailureLogAt: Date?
+    private var flushWaitObserverForTesting: (@Sendable () async -> Void)?
 
     init(
         store: any PingHistoryStore,
         maxBatchSize: Int = 16,
         maxPendingResults: Int = 512,
-        flushDelay: Duration = .seconds(2)
+        flushDelay: Duration = .seconds(2),
+        flushDeadline: Duration = .seconds(2)
     ) {
         self.store = store
         self.maxBatchSize = max(1, maxBatchSize)
         self.pending = BoundedBuffer(capacity: max(self.maxBatchSize, maxPendingResults))
         self.flushDelay = flushDelay
+        self.flushDeadline = flushDeadline
     }
 
     func append(_ result: PingResult) {
@@ -424,11 +461,62 @@ private actor LiveHistoryWriteBuffer {
     }
 
     func flushNow() async {
-        await cancelFlushTask()
         let pendingBeforeFlush = pending.count
-        let completed = await drainAll()
+        // Only one drain runs at a time. A drain whose 2-second deadline
+        // already returned stays the active drain and is joined (or abandoned
+        // again at its own new 2-second bound) by the next flush, so batches
+        // can never be drained concurrently and appended out of order. The
+        // deadline sleeper is always cancelled and joined.
+        let deadlineDuration = flushDeadline
+        let drainTask = activeDrain()
+        let waitObserver = flushWaitObserverForTesting
+        // Shared TimeoutRace gives the same bounded race, cancellation-aware
+        // finish, and join policy as the other deadlines; the drain itself is
+        // a separate task and keeps running after the caller's deadline.
+        // Run the race in an unstructured task so a caller that is already
+        // cancelled still waits for durability instead of returning early.
+        let raceTask = Task {
+            await TimeoutRace.run(deadlineDuration, joinTimeout: .zero) {
+                if let waitObserver { await waitObserver() }
+                return await drainTask.value
+            }
+        }
+        let outcome = await raceTask.value
+        let completed: Bool
+        if case let .success(drained) = outcome {
+            completed = drained
+        } else {
+            completed = false
+        }
         if !completed, pendingBeforeFlush > 0 {
             NSLog("PingScope iOS history forced flush incomplete pending=\(pending.count)")
+        }
+    }
+
+    private func activeDrain() -> Task<Bool, Never> {
+        if let activeDrainTask { return activeDrainTask }
+        let id = UUID()
+        activeDrainID = id
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            await self.cancelFlushTask()
+            let drained = await self.drainAll()
+            await self.finishDrain(id: id, drained: drained)
+            return drained
+        }
+        activeDrainTask = task
+        return task
+    }
+
+    private func finishDrain(id: UUID, drained: Bool) {
+        if activeDrainID == id {
+            activeDrainTask = nil
+            activeDrainID = nil
+        }
+        // Pending may hold a failed batch restored by drainAll or samples
+        // appended after its final empty check; schedule a delayed retry.
+        if !pending.isEmpty {
+            scheduleDelayedFlush()
         }
     }
 
@@ -436,8 +524,12 @@ private actor LiveHistoryWriteBuffer {
         (pending.count, consecutiveFailureCount)
     }
 
+    func setFlushWaitObserverForTesting(_ observer: (@Sendable () async -> Void)?) {
+        flushWaitObserverForTesting = observer
+    }
+
     private func scheduleDelayedFlush() {
-        guard flushTask == nil else { return }
+        guard flushTask == nil, activeDrainTask == nil else { return }
         flushTask = Task { [flushDelay] in
             do {
                 try await Task.sleep(for: flushDelay)
@@ -450,7 +542,7 @@ private actor LiveHistoryWriteBuffer {
     }
 
     private func scheduleImmediateFlush() {
-        guard flushTask == nil else { return }
+        guard flushTask == nil, activeDrainTask == nil else { return }
         flushTask = Task {
             guard !Task.isCancelled else { return }
             await flushScheduled()
