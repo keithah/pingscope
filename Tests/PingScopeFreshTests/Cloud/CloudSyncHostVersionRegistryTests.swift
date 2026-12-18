@@ -115,17 +115,47 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         XCTAssertEqual(versions.count, 1)
     }
 
-    func testFastClockRemoteTimestampIsClampedOnAccept() async throws {
+    func testFastClockRemoteTimestampIsClampedWhenPersisted() async throws {
+        let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let remote = HostConfig(id: UUID(), displayName: "Remote DNS", address: "1.1.1.1")
+        await registry.applyBatch(
+            [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(60 * 60 * 24))],
+            confirmingDeletions: []
+        )
+
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let persisted = try XCTUnwrap(
+            defaults.dictionary(forKey: "PingScope.CloudSync.HostModifiedAt") as? [String: Double]
+        )
+        let stored = try XCTUnwrap(persisted[remote.id.uuidString])
+        XCTAssertLessThanOrEqual(Date(timeIntervalSince1970: stored).timeIntervalSinceNow, 300)
+
+        let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let reloadedValue = await reloaded.modifiedAt(for: remote.id)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(reloadedValue).timeIntervalSinceNow, 300)
+    }
+
+    func testFarFutureRemoteVersionsKeepOrderingForConflictResolution() async throws {
         try await withRegistry { registry in
-            let remote = HostConfig(id: UUID(), displayName: "Remote DNS", address: "1.1.1.1")
+            let id = UUID()
+            let older = HostConfig(id: id, displayName: "Remote Older", address: "1.1.1.1")
+            let newer = HostConfig(id: id, displayName: "Remote Newer", address: "1.1.1.1")
+            let base = Date().addingTimeInterval(1_000)
             await registry.applyBatch(
-                [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(60 * 60 * 24))],
+                [CloudSyncHostVersion(config: older, modifiedAt: base)],
                 confirmingDeletions: []
             )
 
-            let storedValue = await registry.modifiedAt(for: remote.id)
-            let stored = try XCTUnwrap(storedValue)
-            XCTAssertLessThanOrEqual(stored.timeIntervalSinceNow, 300)
+            let storedLocal = await registry.modifiedAt(for: id)
+            let localVersion = CloudSyncHostVersion(
+                config: older,
+                modifiedAt: try XCTUnwrap(storedLocal)
+            )
+            let remoteVersion = CloudSyncHostVersion(config: newer, modifiedAt: base.addingTimeInterval(100))
+
+            XCTAssertEqual(CloudSyncConflictResolver.resolve(local: localVersion, remote: remoteVersion), remoteVersion)
         }
     }
 

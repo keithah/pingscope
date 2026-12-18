@@ -87,9 +87,10 @@ actor CloudSyncHostVersionRegistry {
     }
 
     func modifiedAt(for id: UUID) -> Date? {
-        // Clamp stored values too: entries persisted before incoming-version
-        // clamping may already carry a poisoned future timestamp.
-        modifiedAtByID[id].map { min($0, Date().addingTimeInterval(300)) }
+        // In-memory values keep the ordering carried by accepted versions, so
+        // LWW comparison does not depend on the wall clock. Persistence clamps
+        // far-future values (and load repairs previously poisoned entries).
+        modifiedAtByID[id]
     }
 
     func config(for id: UUID) -> HostConfig? { configByID[id] }
@@ -196,8 +197,13 @@ actor CloudSyncHostVersionRegistry {
     }
 
     private func persist() {
+        // Persist a bounded timestamp: a peer with a fast clock must not
+        // poison LWW across relaunches with a far-future modifiedAt.
+        let latestPersistable = Date().addingTimeInterval(300)
         defaults.set(
-            Dictionary(uniqueKeysWithValues: modifiedAtByID.map { ($0.key.uuidString, $0.value.timeIntervalSince1970) }),
+            Dictionary(uniqueKeysWithValues: modifiedAtByID.map { key, value in
+                (key.uuidString, min(value, latestPersistable).timeIntervalSince1970)
+            }),
             forKey: Self.defaultsKey
         )
         let encoder = JSONEncoder()
@@ -276,11 +282,11 @@ private actor CloudSyncRemoteReceiver {
         for record in records where record.recordType == PingScopeCloudKitModel.RecordType.monitoredHost {
             guard let remote = MonitoredHostRecordMapper.monitoredHost(from: record) else { continue }
             guard !(await versions.isPendingDeletion(remote.config.id)) else { continue }
-            // Clamp future timestamps: a peer with a fast clock must not
-            // poison LWW permanently with a far-future modifiedAt that our
-            // registry then stores and re-uploads.
-            let clampedModifiedAt = min(remote.modifiedAt, Date().addingTimeInterval(300))
-            let remoteVersion = CloudSyncHostVersion(config: remote.config, modifiedAt: clampedModifiedAt)
+            // Compare raw timestamps: clamping both sides to the same future
+            // bound makes a newer remote edit tie with the stored local one,
+            // and local-wins-on-tie would discard it. Future-date protection
+            // applies when the registry persists the accepted value.
+            let remoteVersion = CloudSyncHostVersion(config: remote.config, modifiedAt: remote.modifiedAt)
             if let localConfig = hostsByID[remote.config.id] {
                 let localModifiedAt: Date
                 if let acceptedVersion = acceptedVersionsByID[localConfig.id] {

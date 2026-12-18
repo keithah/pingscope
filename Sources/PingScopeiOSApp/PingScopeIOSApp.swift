@@ -1429,6 +1429,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private func startNetworkPathMonitoring() {
         let locationSnapshotStore = historyLocationService.snapshotStore
         pathMonitor.pathUpdateHandler = { [weak self] path in
+            let isSatisfied = path.status == .satisfied
             let interface = Self.networkInterface(from: path)
             let capture = NetworkCaptureResolver(
                 activeInterfaceNames: Self.activeNetworkInterfaceNames,
@@ -1440,7 +1441,6 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 name: capture.name,
                 isVPN: capture.isVPN
             )
-            guard path.status == .satisfied else { return }
             // Debounce: roaming/VPN flapping otherwise enqueues a gateway
             // detection op (and an SSID fetch) per path update, queueing
             // ahead of user Stop taps on the lifecycle FIFO.
@@ -1450,14 +1450,23 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 pathDebounceTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(750))
                     guard !Task.isCancelled, let self else { return }
-                    self.refreshWiFiNameIfAuthorized()
+                    if isSatisfied {
+                        self.refreshWiFiNameIfAuthorized()
+                    }
                     self.runLifecycleTask { model, context in
-                        _ = await model.refreshDefaultGatewayHost(
-                            shouldCreateIfMissing: false,
-                            shouldSelect: false,
-                            statusVerb: "updated",
-                            context: context
-                        )
+                        if isSatisfied {
+                            _ = await model.refreshDefaultGatewayHost(
+                                shouldCreateIfMissing: false,
+                                shouldSelect: false,
+                                statusVerb: "updated",
+                                context: context
+                            )
+                            guard model.isCurrentLifecycle(context) else { return }
+                        }
+                        // Publish on every path change, even while monitoring
+                        // is stopped or the gateway host is unchanged, so the
+                        // widget's offline/online state cannot stay stale.
+                        await model.publishWidgetSnapshot()
                     }
                 }
             }

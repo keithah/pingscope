@@ -107,8 +107,7 @@ public struct MonitorSessionState: Codable, Equatable, Sendable {
     public func remainingDuration(at date: Date = Date()) -> Duration {
         guard phase(at: date) != .ended else { return .zero }
         guard let scheduledEndAt else { return .zero }
-        let deadline = min(scheduledEndAt, endedAt ?? scheduledEndAt)
-        return .milliseconds(max(0, deadline.timeIntervalSince(date)) * 1_000)
+        return .milliseconds(max(0, scheduledEndAt.timeIntervalSince(date)) * 1_000)
     }
 
     public func updating(with result: PingResult) -> MonitorSessionState {

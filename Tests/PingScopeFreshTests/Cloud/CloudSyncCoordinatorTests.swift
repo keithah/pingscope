@@ -1923,6 +1923,30 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(CloudSyncConflictResolver.resolve(local: local, remote: tiedRemote), local)
     }
 
+    func testNewerFarFutureRemoteEditWinsAfterClockCorrection() async throws {
+        let host = HostConfig(id: UUID(), displayName: "Local", address: "local.example")
+        let firstRemote = HostConfig(id: host.id, displayName: "Remote 1", address: "one.example")
+        let secondRemote = HostConfig(id: host.id, displayName: "Remote 2", address: "two.example")
+        let fixture = makeServiceFixture(hosts: [host])
+        defer { fixture.cleanup() }
+        await fixture.service.setEnabled(true, hosts: [host])
+
+        let base = Date().addingTimeInterval(1_000)
+        await fixture.service.applyRemoteChanges(records: [
+            try MonitoredHostRecordMapper.record(from: firstRemote, modifiedAt: base)
+        ])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts.first?.displayName, "Remote 1")
+
+        await fixture.service.applyRemoteChanges(records: [
+            try MonitoredHostRecordMapper.record(from: secondRemote, modifiedAt: base.addingTimeInterval(100))
+        ])
+        XCTAssertEqual(
+            fixture.hostStore.load().state?.hosts.first?.displayName,
+            "Remote 2",
+            "A newer far-future remote edit must not tie with the stored local timestamp after clamping."
+        )
+    }
+
     func testConcurrentUnrelatedHostEditDoesNotOverwriteNewerPeerHostVersion() async throws {
         let hostID = UUID()
         let otherID = UUID()

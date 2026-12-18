@@ -175,9 +175,11 @@ final class BuildGraphOptimizationTests: XCTestCase {
             source.range(of: "pathMonitor.start(queue:", range: handlerStart.upperBound..<source.endIndex)
         )
         let handler = source[handlerStart.lowerBound..<handlerEnd.lowerBound]
-        let satisfiedGuard = try XCTUnwrap(handler.range(of: "guard path.status == .satisfied else { return }"))
+        let satisfiedGuard = try XCTUnwrap(handler.range(of: "let isSatisfied = path.status == .satisfied"))
         let refresh = try XCTUnwrap(handler.range(of: "model.refreshDefaultGatewayHost(", range: satisfiedGuard.upperBound..<handler.endIndex))
+        let publish = try XCTUnwrap(handler.range(of: "await model.publishWidgetSnapshot()", range: refresh.upperBound..<handler.endIndex))
         XCTAssertLessThan(satisfiedGuard.lowerBound, refresh.lowerBound)
+        XCTAssertLessThan(refresh.lowerBound, publish.lowerBound)
 
         let decisionStart = try XCTUnwrap(source.range(of: "private func refreshDefaultGatewayHost("))
         let decisionEnd = try XCTUnwrap(
