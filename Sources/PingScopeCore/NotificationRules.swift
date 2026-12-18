@@ -230,6 +230,11 @@ public enum AlertDecision: Equatable, Sendable {
     case pathRecovered
 }
 
+/// Cooldowns are enforced with monotonic elapsed time using the injected
+/// clock; the `date` parameters and sample timestamps on the public evaluate
+/// APIs identify when the event occurred for display/history and do not
+/// control cooldown expiry (so wall-clock corrections cannot bypass or extend
+/// a cooldown).
 public struct AlertDecisionEngine: Sendable {
     /// A diagnosis alert the engine is willing to emit but has not yet committed.
     ///
@@ -255,24 +260,41 @@ public struct AlertDecisionEngine: Sendable {
     }
 
     public var rules: NotificationRuleSet
-    private var lastSentAt: [CooldownKey: Date] = [:]
+    private let monotonicNow: @Sendable () -> ContinuousClock.Instant
+    private var lastSentMonotonicAt: [CooldownKey: ContinuousClock.Instant] = [:]
     private var lastDiagnosisSignature: String?
     private var lastAlertedDiagnosisSignature: String?
     private var diagnosisStreakSignature: String?
     private var diagnosisStreakCount = 0
     private var consecutiveHighLatencyCounts: [UUID: Int] = [:]
 
-    public init(rules: NotificationRuleSet = NotificationRuleSet()) {
+    public init(
+        rules: NotificationRuleSet = NotificationRuleSet(),
+        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
         self.rules = rules
+        self.monotonicNow = monotonicNow
     }
 
     public mutating func prune(activeHostIDs: Set<UUID>) {
-        lastSentAt = lastSentAt.filter { key, _ in
+        lastSentMonotonicAt = lastSentMonotonicAt.filter { key, _ in
             key.hostID.map(activeHostIDs.contains) ?? true
         }
         consecutiveHighLatencyCounts = consecutiveHighLatencyCounts.filter { hostID, _ in
             activeHostIDs.contains(hostID)
         }
+    }
+
+    /// Clears cooldown, diagnosis-streak, and high-latency streak state
+    /// while preserving the configured rules. Used by an explicit runtime
+    /// reset so stale suppression cannot hide alerts for the fresh session.
+    public mutating func resetState() {
+        lastSentMonotonicAt = [:]
+        lastDiagnosisSignature = nil
+        lastAlertedDiagnosisSignature = nil
+        diagnosisStreakSignature = nil
+        diagnosisStreakCount = 0
+        consecutiveHighLatencyCounts = [:]
     }
 
     /// A per-host transition alert that passed every gate except delivery.
@@ -347,12 +369,20 @@ public struct AlertDecisionEngine: Sendable {
         )
     }
 
+    /// Re-checks the cooldown gate for a previously captured transition
+    /// candidate. Callers that awaited before scheduling must revalidate so a
+    /// newer delivered alert cannot be duplicated inside its cooldown window.
+    public func canDeliver(_ candidate: TransitionAlertCandidate) -> Bool {
+        shouldSend(candidate.type, hostID: candidate.hostID, at: candidate.date)
+    }
+
     /// Records that `candidate` was actually delivered, starting its per-host
     /// cooldown. An undelivered candidate must never be committed: burning the
     /// cooldown for a suppressed alert silently swallows the next real one
     /// inside the window.
     public mutating func commit(_ candidate: TransitionAlertCandidate) {
-        lastSentAt[CooldownKey(type: candidate.type, hostID: candidate.hostID)] = candidate.date
+        let key = CooldownKey(type: candidate.type, hostID: candidate.hostID)
+        lastSentMonotonicAt[key] = monotonicNow()
         if candidate.type == .highLatency {
             // Re-arm the streak: without this, a delivered high-latency alert
             // refires on every subsequent sample whenever the cooldown is 0
@@ -375,11 +405,14 @@ public struct AlertDecisionEngine: Sendable {
             return nil
         }
         guard shouldSend(.networkChange, at: date) else { return nil }
-        lastSentAt[CooldownKey(type: .networkChange, hostID: nil)] = date
+        let key = CooldownKey(type: .networkChange, hostID: nil)
+        lastSentMonotonicAt[key] = monotonicNow()
         return .networkChange(previousGateway: previousGateway, currentGateway: currentGateway)
     }
 
-    public mutating func evaluateInternetLoss(
+    /// Returns an internet-loss alert decision without committing its
+    /// cooldown, so async callers can commit only after delivery succeeds.
+    public func internetLossCandidate(
         results: [PingResult],
         at date: Date = Date()
     ) -> AlertDecision? {
@@ -390,13 +423,27 @@ public struct AlertDecisionEngine: Sendable {
             return nil
         }
         let failedCount = results.reduce(0) { count, result in
-            count + (result.isSuccess ? 0 : 1)
+            count + (result.isConnectivityFailure ? 1 : 0)
         }
         let failureRatio = Double(failedCount) / Double(results.count)
         guard failureRatio >= rules.internetLossFailureRatio else { return nil }
         guard shouldSend(.internetLoss, at: date) else { return nil }
-        lastSentAt[CooldownKey(type: .internetLoss, hostID: nil)] = date
         return .internetLoss
+    }
+
+    public mutating func commitInternetLoss(at date: Date = Date()) {
+        _ = date
+        let key = CooldownKey(type: .internetLoss, hostID: nil)
+        lastSentMonotonicAt[key] = monotonicNow()
+    }
+
+    public mutating func evaluateInternetLoss(
+        results: [PingResult],
+        at date: Date = Date()
+    ) -> AlertDecision? {
+        guard let decision = internetLossCandidate(results: results, at: date) else { return nil }
+        commitInternetLoss(at: date)
+        return decision
     }
 
     /// Evaluates and immediately commits. Use ``diagnosisAlertCandidate(_:at:)`` +
@@ -454,13 +501,19 @@ public struct AlertDecisionEngine: Sendable {
     /// Records that `candidate` was actually delivered, starting its cooldown and
     /// deduplicating the diagnosis signature.
     public mutating func commit(_ candidate: DiagnosisAlertCandidate) {
-        lastSentAt[CooldownKey(type: candidate.type, hostID: nil)] = candidate.date
+        let key = CooldownKey(type: candidate.type, hostID: nil)
+        lastSentMonotonicAt[key] = monotonicNow()
         lastAlertedDiagnosisSignature = candidate.signature
     }
 
     private func shouldSend(_ type: AlertType, hostID: UUID? = nil, at date: Date) -> Bool {
-        guard let lastSent = lastSentAt[CooldownKey(type: type, hostID: hostID)] else { return true }
-        return date.timeIntervalSince(lastSent) >= rules.cooldown.seconds
+        _ = date
+        let key = CooldownKey(type: type, hostID: hostID)
+        guard let lastMonotonic = lastSentMonotonicAt[key] else { return true }
+        // Always enforce cooldown with monotonic elapsed time: wall-clock
+        // dates stay on alert candidates for display, but backward/forward
+        // jumps can neither bypass nor indefinitely block a cooldown.
+        return lastMonotonic.duration(to: monotonicNow()) >= .seconds(rules.cooldown.seconds)
     }
 
     private func alertCandidate(for diagnosis: NetworkPerspectiveDiagnosis) -> (type: AlertType, decision: AlertDecision)? {

@@ -111,6 +111,25 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func show(relativeTo anchorView: NSView) {
+        // A detached popover belongs to the user: bring its window forward
+        // rather than closing it and replacing it with a fresh attached one.
+        if let popover, popover.isDetached, popover.isShown,
+           let detachedWindow = popover.contentViewController?.view.window {
+            system.activate()
+            detachedWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        // Never orphan a previously shown attached popover (e.g. status-item
+        // popover open, then overlay graph click calls show() directly).
+        let previousApplication = applicationBeforePopover
+        let replacingShownPopover = popover?.isShown == true && popover?.isDetached == false
+        if let popover {
+            // Clear ownership before closing so the old popover's close
+            // delegate cannot return focus while the replacement is opening.
+            self.popover = nil
+            outsideClickMonitor.stop()
+            popover.performClose(nil)
+        }
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = animates
@@ -118,8 +137,14 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         popover.contentViewController = makeContent()
         popover.delegate = self
 
-        let frontmost = system.frontmostApplication()
-        applicationBeforePopover = frontmost == .current ? nil : frontmost
+        if replacingShownPopover {
+            // The first popover already activated PingScope; keep the app
+            // that was frontmost before it for the eventual focus return.
+            applicationBeforePopover = previousApplication
+        } else {
+            let frontmost = system.frontmostApplication()
+            applicationBeforePopover = frontmost == .current ? nil : frontmost
+        }
         popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
         self.popover = popover
 
@@ -160,6 +185,7 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         onVisibilityChange()
         // A replaced popover finishes closing after its successor is showing.
         guard notification.object as? NSPopover === popover else { return }
+        self.popover = nil
         outsideClickMonitor.stop()
         let previous = applicationBeforePopover
         applicationBeforePopover = nil
@@ -177,6 +203,15 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
 
     func popoverDidDetach(_ popover: NSPopover) {
         DebugLog.write("menu popover detached to window")
+        // The detached window is the user's to manage; the outside-click
+        // monitor targets the popover presentation and must not keep
+        // closing/observing it.
+        outsideClickMonitor.stop()
+        // Once detached, the presentation is a normal window: closing it
+        // later must not restore focus to the app that was frontmost when
+        // the menu popover originally opened (that decision is stale and
+        // would steal focus from whatever the user is doing now).
+        applicationBeforePopover = nil
         onVisibilityChange()
     }
 

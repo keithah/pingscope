@@ -59,13 +59,30 @@ struct BoundedFIFOBuffer<Element> {
 }
 
 public enum DebugLog {
-    public static let fileURL: URL = {
+    /// Defaults to ~/Library/Caches/PingScope/pingscope-debug.log. Tests inject
+    /// an isolated URL through `setFileURLForTesting(_:)` (guarded by the same
+    /// lock), avoiding process-wide environment mutation.
+    public static var fileURL: URL {
+        let override = overrideCacheLock.withLock { testFileURLOverride }
+        return override ?? defaultFileURL
+    }
+    private static let defaultFileURL: URL = {
         let baseURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return baseURL
             .appendingPathComponent("PingScope", isDirectory: true)
             .appendingPathComponent("pingscope-debug.log")
     }()
+    private static func isAppOwnedLogURL(_ url: URL) -> Bool {
+        url.standardizedFileURL == defaultFileURL.standardizedFileURL
+    }
+    private static let overrideCacheLock = NSLock()
+    private nonisolated(unsafe) static var testFileURLOverride: URL?
+
+    static func setFileURLForTesting(_ url: URL?) {
+        overrideCacheLock.withLock { testFileURLOverride = url }
+    }
+
     static let queue = DispatchQueue(label: "com.pingscope.debug-log", qos: .utility)
     private static let stateLock = NSLock()
     private nonisolated(unsafe) static let timestampFormatter = ISO8601DateFormatter()
@@ -73,10 +90,14 @@ public enum DebugLog {
     static let pendingWriteCapacity = 2_048
     private static let drainBatchSize = 64
     private static let maxMessageCharacters = 16_384
-    private static let rotatedFileURL = fileURL.deletingLastPathComponent().appendingPathComponent("pingscope-debug.1.log")
+    private static var rotatedFileURL: URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent("pingscope-debug.1.log")
+    }
     private nonisolated(unsafe) static var handle: FileHandle?
+    private nonisolated(unsafe) static var openFileURL: URL?
     private nonisolated(unsafe) static var currentFileSize: UInt64?
     private nonisolated(unsafe) static var directoryReady = false
+    private nonisolated(unsafe) static var directoryReadyForURL: URL?
     private nonisolated(unsafe) static var pendingWrites = BoundedFIFOBuffer<(sequence: UInt64, message: String)>(capacity: pendingWriteCapacity)
     private nonisolated(unsafe) static var nextWriteSequence: UInt64 = 0
     private nonisolated(unsafe) static var droppedPendingWriteRanges: [DroppedPendingWriteRange] = []
@@ -256,28 +277,67 @@ public enum DebugLog {
         let boundedMessage = message.count > maxMessageCharacters
             ? String(message.prefix(maxMessageCharacters)) + "…"
             : message
-        payload.append(contentsOf: "[\(timestamp)] \(boundedMessage)\n".utf8)
+        // Escape embedded newlines so a caller-supplied message (error
+        // descriptions, interpolated names/paths) cannot forge log lines.
+        let escaped = boundedMessage
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+        payload.append(contentsOf: "[\(timestamp)] \(escaped)\n".utf8)
     }
 
     private nonisolated static func ensureDirectory() throws {
-        guard !directoryReady else { return }
+        let directory = fileURL.deletingLastPathComponent()
+        guard !directoryReady || directoryReadyForURL != directory else { return }
+        let appOwned = isAppOwnedLogURL(fileURL)
         try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: appOwned ? [.posixPermissions: 0o700] : nil
         )
+        // Creation attributes only apply to a directory this call creates;
+        // tighten existing installs only for the app-owned cache directory,
+        // never an arbitrary override/test directory.
+        if appOwned {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: directory.path
+            )
+        }
         directoryReady = true
+        directoryReadyForURL = directory
     }
 
     private nonisolated static func fileHandle() throws -> FileHandle {
-        if let handle {
+        if let handle, openFileURL == fileURL {
             return handle
         }
+        if let handle {
+            try? handle.close()
+            self.handle = nil
+            openFileURL = nil
+            currentFileSize = nil
+        }
+        let appOwned = isAppOwnedLogURL(fileURL)
         if !FileManager.default.fileExists(atPath: fileURL.path) {
-            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            FileManager.default.createFile(
+                atPath: fileURL.path,
+                contents: nil,
+                attributes: appOwned ? [.posixPermissions: 0o600] : nil
+            )
+        }
+        // Tighten pre-hardening installs too, but only for the app-owned log
+        // file: never chmod a file chosen by an override/test caller.
+        if appOwned {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: fileURL.path
+            )
         }
         let opened = try FileHandle(forWritingTo: fileURL)
         _ = try opened.seekToEnd()
         handle = opened
+        openFileURL = fileURL
         currentFileSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? UInt64) ?? 0
         return opened
     }
@@ -298,6 +358,14 @@ public enum DebugLog {
             }
             if fileManager.fileExists(atPath: fileURL.path) {
                 try fileManager.moveItem(at: fileURL, to: rotatedFileURL)
+                // The rotated copy holds the same log content: keep the
+                // app-owned copy private even when created before hardening.
+                if isAppOwnedLogURL(fileURL) {
+                    try? fileManager.setAttributes(
+                        [.posixPermissions: 0o600],
+                        ofItemAtPath: rotatedFileURL.path
+                    )
+                }
             }
             currentFileSize = 0
         } catch {
@@ -331,12 +399,28 @@ public enum DebugLog {
                 drainPendingWrites(through: targetSequence)
                 try? handle?.close()
                 handle = nil
+                let appOwnedDirectory = isAppOwnedLogURL(fileURL)
                 try FileManager.default.createDirectory(
                     at: fileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
+                    withIntermediateDirectories: true,
+                    attributes: appOwnedDirectory ? [.posixPermissions: 0o700] : nil
                 )
+                if appOwnedDirectory {
+                    try? FileManager.default.setAttributes(
+                        [.posixPermissions: 0o700],
+                        ofItemAtPath: fileURL.deletingLastPathComponent().path
+                    )
+                }
                 directoryReady = true
+                directoryReadyForURL = fileURL.deletingLastPathComponent()
+                openFileURL = nil
                 try Data().write(to: fileURL)
+                if appOwnedDirectory {
+                    try? FileManager.default.setAttributes(
+                        [.posixPermissions: 0o600],
+                        ofItemAtPath: fileURL.path
+                    )
+                }
                 try? FileManager.default.removeItem(at: rotatedFileURL)
                 currentFileSize = 0
             } catch {

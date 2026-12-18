@@ -30,9 +30,21 @@ extension ResolvedHostDisplayColor {
 struct LatencyGraphPoint {
     let index: Int
     let latencyMilliseconds: Double?
+    /// Position as a fraction (0...1) of the shared time window when the
+    /// series is time-aligned; nil falls back to index-based positioning.
+    let xFraction: Double?
+
+    init(index: Int, latencyMilliseconds: Double?, xFraction: Double? = nil) {
+        self.index = index
+        self.latencyMilliseconds = latencyMilliseconds
+        self.xFraction = xFraction
+    }
 
     func xPosition(sampleCount: Int, width: CGFloat) -> CGFloat {
-        width * CGFloat(index) / CGFloat(max(sampleCount - 1, 1))
+        if let xFraction {
+            return width * CGFloat(xFraction)
+        }
+        return width * CGFloat(index) / CGFloat(max(sampleCount - 1, 1))
     }
 }
 
@@ -152,6 +164,14 @@ struct MultiHostLatencyGraphData {
         var drawableSeries: [DrawableHostLatencyGraphSeries] = []
         var visibleLegendSeries: [HostLatencyGraphSeries] = []
         visibleLegendSeries.reserveCapacity(4)
+        // Shared time domain across every host: series with different sample
+        // counts or cadences must align by timestamp, not ordinal position,
+        // or overlaid lines/failure marks compare different moments.
+        let allTimestamps = series.flatMap(\.samples).map(\.timestamp)
+        let earliest = allTimestamps.min()
+        let timeSpan = earliest.flatMap { start in
+            allTimestamps.max().map { $0.timeIntervalSince(start) }
+        }.flatMap { $0 > 0 ? $0 : nil }
         for hostSeries in series {
             var points: [LatencyGraphPoint] = []
             points.reserveCapacity(hostSeries.samples.count)
@@ -161,7 +181,12 @@ struct MultiHostLatencyGraphData {
                     latencyCount += 1
                     maximumLatency = maximumLatency.map { max($0, latency) } ?? latency
                 }
-                points.append(LatencyGraphPoint(index: index, latencyMilliseconds: latency))
+                let xFraction = earliest.flatMap { start -> Double? in
+                    guard let timeSpan else { return nil }
+                    let fraction = sample.timestamp.timeIntervalSince(start) / timeSpan
+                    return min(max(fraction, 0), 1)
+                }
+                points.append(LatencyGraphPoint(index: index, latencyMilliseconds: latency, xFraction: xFraction))
             }
             // Fully-failed series must still be drawn: their line is a no-op but
             // the primary host's failure marks are exactly what an outage looks
@@ -376,7 +401,14 @@ private extension Array where Element == LatencyGraphPoint {
 
         var buckets = Swift.Array(repeating: LatencyGraphPointBucket(), count: pixelColumns)
         for point in self {
-            let normalized = CGFloat(point.index) / CGFloat(Swift.max(sampleCount - 1, 1))
+            // Time-aligned points must be bucketed by their time fraction so
+            // representative picks land in the pixel column they render in.
+            let normalized: CGFloat
+            if let xFraction = point.xFraction {
+                normalized = CGFloat(xFraction)
+            } else {
+                normalized = CGFloat(point.index) / CGFloat(Swift.max(sampleCount - 1, 1))
+            }
             let bucketIndex = Swift.min(
                 Swift.max(Int((normalized * CGFloat(pixelColumns - 1)).rounded(.down)), 0),
                 pixelColumns - 1

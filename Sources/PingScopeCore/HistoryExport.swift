@@ -84,77 +84,139 @@ public enum HistoryExporter {
         case .csv:
             return csv(samples: samples, host: host).data(using: .utf8) ?? Data()
         case .json:
-            return try JSONEncoder.historyEncoder.encode(HistoryExportDocument(host: host, samples: samples))
+            return try JSONEncoder.historyEncoder.encode(
+                HistoryExportDocument(host: host, samples: samples.map(redactedForExport))
+            )
         case .text:
             return text(samples: samples, host: host).data(using: .utf8) ?? Data()
         }
     }
 
     public static func csv(samples: [PingResult], host: HostConfig) -> String {
-        let formatter = ISO8601DateFormatter()
         var output = csvHeader
         output.reserveCapacity(csvHeader.count + samples.count * 96)
         output.append("\n")
         for sample in samples {
-            output.append(csvRow(sample: sample, host: host, formatter: formatter))
+            output.append(csvRow(sample: sample, host: host))
             output.append("\n")
         }
         return output
     }
 
     public static func text(samples: [PingResult], host: HostConfig) -> String {
-        let formatter = ISO8601DateFormatter()
         var output = ""
         output.reserveCapacity(128 + samples.count * 72)
-        output.append("PingScope History\n")
-        output.append("Host: \(host.displayName)\n")
-        output.append("Address: \(host.address)\n")
-        output.append("Method: \(host.method.rawValue.uppercased())\n")
-        output.append("Samples: \(samples.count)\n")
-        output.append("\n")
+        for line in textHeaderLines(host: host, samplesLabel: String(samples.count)) {
+            output.append(line)
+            output.append("\n")
+        }
         for sample in samples {
-            let timestamp = formatter.string(from: sample.timestamp)
-            let starlinkSuffix = sample.metadata.starlink.map { "  \($0.noteSummary)" } ?? ""
-            if let latency = sample.latency {
-                output.append("\(timestamp)  \(Int(latency.milliseconds.rounded()))ms  OK\(starlinkSuffix)\n")
-            } else {
-                output.append("\(timestamp)  \(sample.failureReason?.userMessage ?? "Failed")  Failed\(starlinkSuffix)\n")
-            }
+            output.append(textSampleLine(for: sample))
+            output.append("\n")
         }
         return output
     }
 
+    private static func textEscapedSingleLine(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\r\n", with: "\\n")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+    }
+
+    private static func textHeaderLines(host: HostConfig, samplesLabel: String) -> [String] {
+        // Mirror CSV: preserve the raw spelling of a newer build's method
+        // instead of presenting the coerced TCP fallback as the truth, and
+        // keep every header value on one line even for hostile synced text.
+        let method = host.preservedForeignMethodRawValue ?? host.method.rawValue.uppercased()
+        return [
+            "PingScope History",
+            "Host: \(textEscapedSingleLine(host.displayName))",
+            "Address: \(textEscapedSingleLine(host.address))",
+            "Method: \(textEscapedSingleLine(method))",
+            "Samples: \(samplesLabel)",
+            "",
+        ]
+    }
+
+    private static func textSampleLine(for sample: PingResult) -> String {
+        let timestamp = ExportTimestampFormatterCache.string(from: sample.timestamp)
+        let starlinkSuffix = sample.metadata.starlink.map { "  \(textEscapedSingleLine($0.noteSummary))" } ?? ""
+        if let latency = sample.latency {
+            return "\(timestamp)  \(Int(latency.milliseconds.rounded()))ms  OK\(starlinkSuffix)"
+        }
+        return "\(timestamp)  \(sample.failureReason?.userMessage ?? "Failed")  Failed\(starlinkSuffix)"
+    }
+
     private static func csvEscape(_ value: String) -> String {
         let escapedFormulaValue = csvFormulaEscaped(value)
-        guard escapedFormulaValue.contains(",")
-            || escapedFormulaValue.contains("\"")
-            || escapedFormulaValue.contains("\n")
-            || escapedFormulaValue.contains("\r") else {
+        // Check Unicode scalars: grapheme clustering can combine a comma or
+        // CR/LF with a following combining mark (or form CRLF as one
+        // Character), so Character-level contains() is not exact.
+        let needsQuoting = escapedFormulaValue.unicodeScalars.contains { scalar in
+            scalar == "," || scalar == "\"" || scalar == "\n" || scalar == "\r"
+        }
+        guard needsQuoting else {
             return escapedFormulaValue
         }
         return "\"\(escapedFormulaValue.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 
+    private static func isPlainDecimalNumber(_ value: String) -> Bool {
+        var body = Substring(value)
+        if body.first == "-" { body = body.dropFirst() }
+        let parts = body.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        func digitsOnly(_ part: Substring) -> Bool {
+            !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+        guard digitsOnly(parts[0]) else { return false }
+        if parts.count == 2 {
+            return digitsOnly(parts[1])
+        }
+        return true
+    }
+
     private static func csvFormulaEscaped(_ value: String) -> String {
-        guard let first = value.unicodeScalars.first,
-              ["=", "+", "-", "@", "\t", "\r"].contains(String(first)) else {
+        // Leading tab or CR is itself a spreadsheet cell-structure/formula
+        // trigger; keep escaping it even if the rest is not a formula.
+        if let first = value.unicodeScalars.first, first == "\t" || first == "\r" {
+            return "'\(value)"
+        }
+        // Pure plain decimal numbers (incl. negatives) are not formulas.
+        // Use a strict digit pattern instead of Double(String), which also
+        // accepts "-inf", "-nan", and hex-float spellings as formulas.
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isPlainDecimalNumber(trimmed) { return value }
+        // Some spreadsheet engines trim leading whitespace before evaluating,
+        // so inspect the first non-whitespace scalar (incl. BOM).
+        let significant = value.unicodeScalars.drop { scalar in
+            scalar == " " || scalar == "\t" || scalar == "\r" || scalar == "\n" || scalar == "\u{FEFF}"
+        }
+        guard let first = significant.first,
+              ["=", "+", "-", "@"].contains(String(first)) else {
             return value
         }
         return "'\(value)"
     }
 
-    private static func csvRow(sample: PingResult, host: HostConfig, formatter: ISO8601DateFormatter) -> String {
+    private static func csvRow(sample: PingResult, host: HostConfig) -> String {
         let starlink = sample.metadata.starlink
         var columns: [String] = []
         columns.reserveCapacity(16)
-        columns.append(formatter.string(from: sample.timestamp))
+        columns.append(ExportTimestampFormatterCache.string(from: sample.timestamp))
         columns.append(host.displayName)
         columns.append(sample.address)
-        columns.append(sample.method.rawValue.uppercased())
+        columns.append(sample.preservedForeignMethodRawValue ?? sample.method.rawValue.uppercased())
         columns.append(sample.port.map(String.init) ?? "")
         columns.append(sample.isSuccess ? "OK" : "Failed")
         columns.append(sample.latency.map { String(Int($0.milliseconds.rounded())) } ?? "")
-        columns.append(sample.failureReason?.rawValue ?? "")
+        // CSV is a user-facing export read by people, not decoded by older
+        // PingScope builds; preserve the specific failure case (including a
+        // newer peer's unknown raw string) here. JSON and SQLite also keep the
+        // concrete case; only CloudKit uses `failureReasonWireRawValue` for
+        // older-peer compatibility.
+        columns.append(sample.failureReasonRawValue ?? "")
         columns.append(sample.metadata.note ?? "")
         columns.append(starlink?.state ?? "")
         columns.append(number(starlink?.popPingDropRate))
@@ -175,10 +237,9 @@ public enum HistoryExporter {
             let writer = BufferedFileWriter(handle: handle)
             switch format {
             case .csv:
-                let formatter = ISO8601DateFormatter()
                 try writer.writeLine(csvHeader)
                 for sample in samples {
-                    try writer.writeLine(csvRow(sample: sample, host: host, formatter: formatter))
+                    try writer.writeLine(csvRow(sample: sample, host: host))
                 }
             case .json:
                 try writeJSON(samples: samples, host: host, to: writer)
@@ -210,10 +271,9 @@ public enum HistoryExporter {
             var jsonWriter: HistoryJSONStreamWriter?
             switch format {
             case .csv:
-                let formatter = ISO8601DateFormatter()
                 try output.writeLine(csvHeader)
                 writer = HistoryExportSampleWriter { sample in
-                    try output.writeLine(csvRow(sample: sample, host: host, formatter: formatter))
+                    try output.writeLine(csvRow(sample: sample, host: host))
                 }
             case .json:
                 let streamingJSONWriter = HistoryJSONStreamWriter(output: output, encoder: .historyEncoder)
@@ -223,24 +283,14 @@ public enum HistoryExporter {
                 try streamingJSONWriter.writeField("host", host)
                 try streamingJSONWriter.beginArrayField("samples")
                 writer = HistoryExportSampleWriter { sample in
-                    try streamingJSONWriter.writeArrayElement(sample)
+                    try streamingJSONWriter.writeArrayElement(redactedForExport(sample))
                 }
             case .text:
-                let formatter = ISO8601DateFormatter()
-                try output.writeLine("PingScope History")
-                try output.writeLine("Host: \(host.displayName)")
-                try output.writeLine("Address: \(host.address)")
-                try output.writeLine("Method: \(host.method.rawValue.uppercased())")
-                try output.writeLine("Samples: \(sampleCount.map(String.init) ?? "Unknown")")
-                try output.writeLine("")
+                for line in textHeaderLines(host: host, samplesLabel: sampleCount.map(String.init) ?? "Unknown") {
+                    try output.writeLine(line)
+                }
                 writer = HistoryExportSampleWriter { sample in
-                    let timestamp = formatter.string(from: sample.timestamp)
-                    let starlinkSuffix = sample.metadata.starlink.map { "  \($0.noteSummary)" } ?? ""
-                    if let latency = sample.latency {
-                        try output.writeLine("\(timestamp)  \(Int(latency.milliseconds.rounded()))ms  OK\(starlinkSuffix)")
-                    } else {
-                        try output.writeLine("\(timestamp)  \(sample.failureReason?.userMessage ?? "Failed")  Failed\(starlinkSuffix)")
-                    }
+                    try output.writeLine(textSampleLine(for: sample))
                 }
             }
             let count = try writeSamples(writer)
@@ -265,28 +315,18 @@ public enum HistoryExporter {
         try writer.writeField("host", host)
         try writer.beginArrayField("samples")
         for sample in samples {
-            try writer.writeArrayElement(sample)
+            try writer.writeArrayElement(redactedForExport(sample))
         }
         try writer.endArray()
         try writer.endObject()
     }
 
     private static func writeText(samples: [PingResult], host: HostConfig, to writer: BufferedFileWriter) throws {
-        let formatter = ISO8601DateFormatter()
-        try writer.writeLine("PingScope History")
-        try writer.writeLine("Host: \(host.displayName)")
-        try writer.writeLine("Address: \(host.address)")
-        try writer.writeLine("Method: \(host.method.rawValue.uppercased())")
-        try writer.writeLine("Samples: \(samples.count)")
-        try writer.writeLine("")
+        for line in textHeaderLines(host: host, samplesLabel: String(samples.count)) {
+            try writer.writeLine(line)
+        }
         for sample in samples {
-            let timestamp = formatter.string(from: sample.timestamp)
-            let starlinkSuffix = sample.metadata.starlink.map { "  \($0.noteSummary)" } ?? ""
-            if let latency = sample.latency {
-                try writer.writeLine("\(timestamp)  \(Int(latency.milliseconds.rounded()))ms  OK\(starlinkSuffix)")
-            } else {
-                try writer.writeLine("\(timestamp)  \(sample.failureReason?.userMessage ?? "Failed")  Failed\(starlinkSuffix)")
-            }
+            try writer.writeLine(textSampleLine(for: sample))
         }
     }
 
@@ -424,10 +464,50 @@ private struct HistoryExportDocument: Encodable {
     var samples: [PingResult]
 }
 
+/// JSON exports must not leak precise location tracks or SSIDs (CSV/text
+/// already omit them). Strip location and the network name only: the
+/// connection interface (Wi-Fi/cellular/wired) is not an identifier, and
+/// zeroing `isVPN` would fabricate "not on a VPN" for samples that were.
+private func redactedForExport(_ sample: PingResult) -> PingResult {
+    var copy = sample
+    copy.location = nil
+    copy.networkName = nil
+    return copy
+}
+
+/// Fractional-second timestamps: sub-second probe intervals (250ms) would
+/// otherwise produce indistinguishable/duplicated export timestamps.
+/// Cached for reuse, with all formatting serialized by a lock because
+/// ISO8601DateFormatter is not documented as thread-safe for concurrent
+/// `string(from:)` calls across independent export workers.
+private enum ExportTimestampFormatterCache {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static let formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    static func string(from date: Date) -> String {
+        lock.withLock { formatter.string(from: date) }
+    }
+}
+
 private extension JSONEncoder {
     static var historyEncoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        // Stored Starlink metadata can carry non-finite doubles (the worker's
+        // metadata encoder/decoder preserve them); exports must serialize them
+        // rather than throwing and failing the whole window.
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "+Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        // Keep standard JSON `.iso8601` whole-second timestamps so consumers
+        // using JSONDecoder.DateDecodingStrategy.iso8601 continue to decode
+        // exports; CSV/text human output uses the fractional formatter above.
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }

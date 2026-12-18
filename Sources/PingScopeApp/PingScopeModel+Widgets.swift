@@ -14,7 +14,7 @@ extension PingScopeModel {
         widgetSnapshotPublishTask = Task { [widgetSnapshotStore, previousPublishTask, weak self] in
             await previousPublishTask?.value
             let publishDecision = await MainActor.run {
-                guard let self else {
+                guard let self, self.widgetsEnabled else {
                     return WidgetSnapshotPublishDecision(
                         shouldSave: false,
                         shouldReloadTimeline: false,
@@ -33,7 +33,7 @@ extension PingScopeModel {
                 return
             }
             await MainActor.run {
-                guard let self else { return }
+                guard let self, self.widgetsEnabled else { return }
                 if publishDecision.shouldReloadTimeline {
                     self.lastPublishedWidgetSnapshot = widgetSnapshot
                     self.lastWidgetTimelineReloadAt = widgetSnapshot.generatedAt

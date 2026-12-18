@@ -23,6 +23,15 @@ public struct HostTester: Sendable {
                 metadata: ProbeMetadata(note: "Host configuration is invalid")
             ).withHostMetadata(from: host)
         }
+        guard host.isMeasurementSupported else {
+            // Probing a newer build's method with the TCP fallback would
+            // fabricate latency/failures for the wrong protocol.
+            return .failure(
+                hostID: host.id,
+                reason: .unsupportedMethod,
+                metadata: ProbeMetadata(note: "Host method is not supported by this version")
+            ).withHostMetadata(from: host)
+        }
 
         let probe = await probeFactory.makeProbe(for: host.method)
         return await probe.measure(host)
@@ -54,6 +63,7 @@ public struct DefaultGatewayDetector: Sendable {
                 arguments: ["-n", "get", "default"],
                 timeout: .seconds(3)
             )
+            if result.outputWasTruncated { return .failed }
             guard result.terminationStatus == 0,
                   let text = String(data: result.standardOutput, encoding: .utf8),
                   let address = Self.parse(routeOutput: text) else {
@@ -116,9 +126,9 @@ public struct DefaultGatewayEndpointResolver: Sendable {
         self.candidates = candidates.isEmpty ? Self.defaultCandidates : candidates
     }
 
-    public func resolve(address: String) async -> HostConfig {
+    public func resolve(address: String) async -> HostConfig? {
         let fallback = host(address: address, candidate: candidates[0])
-        return await withTaskGroup(of: HostConfig?.self, returning: HostConfig.self) { group in
+        let resolved = await withTaskGroup(of: HostConfig?.self, returning: HostConfig?.self) { group in
             for candidate in candidates {
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
@@ -136,8 +146,12 @@ public struct DefaultGatewayEndpointResolver: Sendable {
                     return host
                 }
             }
+            // Caller cancellation must not masquerade as a successful
+            // resolution with the fallback configuration.
+            if Task.isCancelled { return nil }
             return fallback
         }
+        return Task.isCancelled ? nil : resolved
     }
 
     private func host(address: String, candidate: Candidate) -> HostConfig {
@@ -154,11 +168,19 @@ public struct StarlinkDishDetector: Sendable {
         case notFound
         case failed
         case cancelled
+        /// The race timed out before any candidate answered. Distinct from
+        /// `.notFound`: callers must not treat a slow dish as a missing one
+        /// (the app model removes "missing" Starlink hosts on .notFound).
+        case timedOut
     }
 
     private enum DetectionResult: Sendable {
         case detected(HostConfig)
         case miss
+        /// A candidate hit its own per-request timeout. Inconclusive: with no
+        /// success and at least one timeout we cannot tell "no dish" from
+        /// "slow network", so the outcome must not read as a confirmed miss.
+        case timedOut
         case failed
         case cancelled
     }
@@ -175,31 +197,19 @@ public struct StarlinkDishDetector: Sendable {
     }
 
     public func detectionOutcome(timeout: Duration = .seconds(2)) async -> DetectionOutcome {
-        let race = AsyncFirstResult<DetectionOutcome>()
-        let detectionTask = Task {
-            await race.finish(await detectCandidateOutcome())
+        let outcome = await TimeoutRace.run(timeout, joinTimeout: .milliseconds(500)) {
+            await self.detectCandidateOutcome()
         }
-        let timeoutTask = Task {
-            do {
-                try await Task.sleep(for: timeout)
-                await race.finish(.notFound)
-            } catch {
-                await race.finish(.cancelled)
-            }
+        switch outcome {
+        case let .success(outcome):
+            return outcome
+        case .timeout:
+            return .timedOut
+        case .cancelled:
+            return .cancelled
+        case .failure:
+            return .failed
         }
-
-        let outcome = await withTaskCancellationHandler {
-            await race.value()
-        } onCancel: {
-            detectionTask.cancel()
-            timeoutTask.cancel()
-            Task {
-                await race.finish(.cancelled)
-            }
-        }
-        detectionTask.cancel()
-        timeoutTask.cancel()
-        return outcome
     }
 
     private func detectCandidateOutcome() async -> DetectionOutcome {
@@ -213,8 +223,10 @@ public struct StarlinkDishDetector: Sendable {
                         return .detected(host)
                     } catch is CancellationError {
                         return .cancelled
-                    } catch StarlinkStatusFetchError.unavailable, StarlinkStatusFetchError.timedOut {
+                    } catch StarlinkStatusFetchError.unavailable {
                         return .miss
+                    } catch StarlinkStatusFetchError.timedOut {
+                        return .timedOut
                     } catch {
                         return .failed
                     }
@@ -223,6 +235,7 @@ public struct StarlinkDishDetector: Sendable {
 
             var pendingCandidates = hosts.count
             var sawFailure = false
+            var sawTimeout = false
             while let result = await group.next() {
                 switch result {
                 case .detected(let detected):
@@ -234,15 +247,23 @@ public struct StarlinkDishDetector: Sendable {
                 case .failed:
                     sawFailure = true
                     pendingCandidates -= 1
+                case .timedOut:
+                    // A candidate's own deadline can fire before the outer
+                    // one: that is "inconclusive", not "confirmed miss" —
+                    // reporting .notFound here would let the app delete a
+                    // configured dish because the network was slow.
+                    sawTimeout = true
+                    pendingCandidates -= 1
                 case .miss:
                     pendingCandidates -= 1
                 }
                 if pendingCandidates == 0 {
                     group.cancelAll()
-                    return sawFailure ? .failed : .notFound
+                    if sawFailure { return .failed }
+                    return sawTimeout ? .timedOut : .notFound
                 }
             }
-            return .failed
+            return sawTimeout ? .timedOut : .failed
         }
     }
 }
@@ -250,6 +271,10 @@ public struct StarlinkDishDetector: Sendable {
 public actor HostStore {
     private var orderedHosts: [HostConfig]
     private var primaryID: UUID?
+    /// True only when the primary was explicitly chosen by the user (via
+    /// `selectPrimaryHost` or a persisted choice that differs from the
+    /// automatic preference). Automatic fallbacks re-evaluate when hosts change.
+    private var primaryIsExplicit = false
 
     public init(defaultHosts: [HostConfig] = HostConfig.defaultHosts(), primaryHostID: UUID? = nil) {
         let normalized = Self.coalescingManagedDefaultGatewayHosts(
@@ -257,9 +282,12 @@ public actor HostStore {
             primaryID: primaryHostID ?? HostConfig.preferredPrimary(in: defaultHosts)?.id
         )
         self.orderedHosts = normalized.hosts
-        self.primaryID = normalized.primaryID.flatMap { candidate in
+        let preferredID = HostConfig.preferredPrimary(in: normalized.hosts)?.id
+        let resolvedID = normalized.primaryID.flatMap { candidate in
             normalized.hosts.contains { $0.id == candidate } ? candidate : nil
-        } ?? HostConfig.preferredPrimary(in: normalized.hosts)?.id
+        } ?? preferredID
+        self.primaryID = resolvedID
+        self.primaryIsExplicit = primaryHostID != nil && resolvedID != nil && resolvedID != preferredID
     }
 
     public func hosts() -> [HostConfig] {
@@ -279,11 +307,8 @@ public actor HostStore {
     }
 
     public func upsert(_ host: HostConfig) {
-        // A local-only primary with no internet host beside it was never a
-        // real choice between paths, so the first internet host added takes
-        // over. Once one exists, an explicitly chosen router is kept.
         let hadInternetHost = orderedHosts.contains {
-            $0.isEnabled && !$0.measuresOnlyLocalNetwork
+            $0.isEnabled && $0.isMeasurementSupported && !$0.measuresOnlyLocalNetwork
         }
         if let index = orderedHosts.firstIndex(where: { $0.id == host.id }) {
             orderedHosts[index] = host
@@ -296,9 +321,17 @@ public actor HostStore {
         } else {
             orderedHosts.append(host)
         }
-        let primaryIsLocalOnly = orderedHosts.first { $0.id == primaryID }?.measuresOnlyLocalNetwork ?? false
+        let currentPrimary = orderedHosts.first { $0.id == primaryID }
+        let primaryIsLocalOnly = currentPrimary?.measuresOnlyLocalNetwork ?? false
+        let primaryIsUnsupported = currentPrimary.map { !$0.isMeasurementSupported } ?? false
         if primaryID == nil
-            || (primaryIsLocalOnly && !hadInternetHost && host.isEnabled && !host.measuresOnlyLocalNetwork) {
+            || (!primaryIsExplicit && (
+                (primaryIsLocalOnly && !hadInternetHost && host.isEnabled && !host.measuresOnlyLocalNetwork)
+                    || primaryIsUnsupported
+            )) {
+            // Automatic fallback follows the best measurable host: a
+            // local-only or unsupported-method primary yields when a usable
+            // host is added, unless the user explicitly chose it.
             primaryID = HostConfig.preferredPrimary(in: orderedHosts)?.id
         }
         coalesceManagedDefaultGatewayHosts()
@@ -308,30 +341,52 @@ public actor HostStore {
         orderedHosts.removeAll { $0.id == id }
         if primaryID == id {
             primaryID = HostConfig.preferredPrimary(in: orderedHosts)?.id
+            primaryIsExplicit = false
         }
     }
 
     public func selectPrimaryHost(_ id: UUID) {
         guard orderedHosts.contains(where: { $0.id == id }) else { return }
         primaryID = id
+        primaryIsExplicit = true
     }
 
     public func reset(defaultHosts: [HostConfig] = HostConfig.defaultHosts()) {
         orderedHosts = defaultHosts
         primaryID = HostConfig.preferredPrimary(in: defaultHosts)?.id
+        primaryIsExplicit = false
         coalesceManagedDefaultGatewayHosts()
     }
 
     public func reconcile(hosts: [HostConfig], primaryHostID: UUID?) {
+        let previousPrimaryID = primaryID
         let requestedPrimaryID = primaryHostID ?? primaryID
         let normalized = Self.coalescingManagedDefaultGatewayHosts(
             hosts,
             primaryID: requestedPrimaryID
         )
         orderedHosts = normalized.hosts
-        primaryID = normalized.primaryID.flatMap { candidate in
+        let preferredID = HostConfig.preferredPrimary(in: orderedHosts)?.id
+        let resolvedID = normalized.primaryID.flatMap { candidate in
             orderedHosts.contains { $0.id == candidate } ? candidate : nil
-        } ?? HostConfig.preferredPrimary(in: orderedHosts)?.id
+        } ?? preferredID
+        primaryID = resolvedID
+        if primaryHostID != nil {
+            // Keep explicit intent when reconciliation preserves the same
+            // primary the user already selected (even if it matches the
+            // automatic preference). A restored/synced primary that differs
+            // from both the previous and automatic preference is explicit;
+            // a stale echo of the automatic primary stays automatic.
+            let keptExplicitSelection = primaryIsExplicit
+                && resolvedID != nil
+                && resolvedID == previousPrimaryID
+            let importedDifferentPrimary = primaryHostID != previousPrimaryID
+                && resolvedID != nil
+                && resolvedID != preferredID
+            primaryIsExplicit = keptExplicitSelection || importedDifferentPrimary
+        } else {
+            primaryIsExplicit = primaryIsExplicit && resolvedID != nil && resolvedID == previousPrimaryID
+        }
     }
 
     private static func isManagedDefaultGateway(_ host: HostConfig) -> Bool {
@@ -378,6 +433,9 @@ public actor MeasurementScheduler {
     private var tasks: [BoundedTaskLifetime] = []
     private var shutdownTask: Task<Void, Never>?
     private var shutdownToken: UUID?
+    /// Runtime lifecycle generation ordering for start/stop calls; protects
+    /// against Swift actor reentrancy running a stale restart after a newer pause.
+    private var latestRuntimeGeneration: UInt?
     private var continuation: AsyncStream<PingResult>.Continuation?
     private var generation = 0
     private var lastFailureLogByHost: [UUID: (reason: FailureReason, date: Date)] = [:]
@@ -416,7 +474,17 @@ public actor MeasurementScheduler {
         cadenceInputs = inputs
     }
 
-    public func start(hosts: [HostConfig], allowsLocalNetworkProbes: Bool = true) async -> AsyncStream<PingResult> {
+    public func start(
+        hosts: [HostConfig],
+        allowsLocalNetworkProbes: Bool = true,
+        runtimeGeneration: UInt? = nil
+    ) async -> AsyncStream<PingResult> {
+        if let runtimeGeneration {
+            if let latest = latestRuntimeGeneration, runtimeGeneration < latest {
+                return AsyncStream { $0.finish() }
+            }
+            latestRuntimeGeneration = runtimeGeneration
+        }
         if !tasks.isEmpty {
             logger?("scheduler restart generation=\(generation) cancelingTasks=\(tasks.count)")
         }
@@ -445,17 +513,35 @@ public actor MeasurementScheduler {
 
         var measurableHosts: [HostConfig] = []
         var disabledCount = 0
+        var unsupportedCount = 0
         var localSuppressedCount = 0
+        var invalidHostIDs: [String] = []
+        // Sanitize like HostTester: an unvalidated zero/negative interval
+        // would otherwise busy-loop the scheduler; count and log invalid
+        // hosts instead of dropping them silently.
+        var sanitizedHosts: [HostConfig] = []
         for host in hosts {
+            if let sanitized = host.sanitizedForStorage() {
+                sanitizedHosts.append(sanitized)
+            } else {
+                invalidHostIDs.append(host.id.uuidString)
+            }
+        }
+        for host in sanitizedHosts {
             if !host.isEnabled {
                 disabledCount += 1
+            } else if !host.isMeasurementSupported {
+                unsupportedCount += 1
             } else if !allowsLocalNetworkProbes, host.requiresLocalNetworkPermission {
                 localSuppressedCount += 1
             } else {
                 measurableHosts.append(host)
             }
         }
-        logger?("scheduler start generation=\(runGeneration) hosts=\(hosts.count) measurable=\(measurableHosts.count) disabled=\(disabledCount) localSuppressed=\(localSuppressedCount) allowsLocal=\(allowsLocalNetworkProbes)")
+        let invalidSuffix = invalidHostIDs.isEmpty
+            ? ""
+            : " invalidIDs=\(invalidHostIDs.joined(separator: ","))"
+        logger?("scheduler start generation=\(runGeneration) hosts=\(hosts.count) measurable=\(measurableHosts.count) disabled=\(disabledCount) unsupported=\(unsupportedCount) invalid=\(invalidHostIDs.count) localSuppressed=\(localSuppressedCount) allowsLocal=\(allowsLocalNetworkProbes)\(invalidSuffix)")
 
         for host in measurableHosts {
             let task = BoundedTaskLifetime { [weak self] in
@@ -468,9 +554,19 @@ public actor MeasurementScheduler {
         return stream
     }
 
-    public func stop() async {
+    public func stop(runtimeGeneration: UInt? = nil) async {
+        if let runtimeGeneration {
+            if let latest = latestRuntimeGeneration, runtimeGeneration < latest {
+                return
+            }
+            latestRuntimeGeneration = runtimeGeneration
+        }
         generation += 1
+        let stopGeneration = generation
         await stopTasks()
+        // A start() superseding this stop during stopTasks() owns the new
+        // continuation; the stale stop must not finish/clear it.
+        guard stopGeneration == generation else { return }
         continuation?.finish()
         continuation = nil
     }
@@ -579,6 +675,19 @@ public actor MeasurementScheduler {
     }
 }
 
+enum RuntimeLifecycleTestEvent: Equatable, Sendable {
+    case resetStarted
+    case resetCoalesced
+    case deferredRestart
+    case deferredStop
+    case deferredPause
+    case fullStopClaimed
+    case stopSupersededFlushStarted
+    case stopSupersededFlushWaiting
+    case stopFlushStarted
+    case snapshotStreamFinished
+}
+
 public actor PingRuntime {
     public let hostStore: HostStore
     private let scheduler: MeasurementScheduler
@@ -590,6 +699,47 @@ public actor PingRuntime {
     private var healthByHost: [UUID: HostHealth] = [:]
     private var samplesByHost: [UUID: SampleSeries] = [:]
     private var streamTask: Task<Void, Never>?
+    /// Consumers handed off by a lifecycle op but not joined yet. Held in
+    /// actor state, not in the op's locals: a later op that finds
+    /// `streamTask` already nil must still wait for them, or it installs a
+    /// consumer that ingests alongside a retiring one and the two evaluate
+    /// alert transitions out of order.
+    private var retiringConsumers: [RetiringConsumer] = []
+    /// True while `reset()` is clearing history/state: measurement starts
+    /// are deferred so no consumer can write into a history being deleted.
+    private var isDestructiveReset = false
+    /// The single in-flight destructive reset operation; overlapping reset()
+    /// calls coalesce into this operation instead of racing its steps.
+    private var activeResetTask: Task<Void, Never>?
+    /// What lifecycle op occurred while `isDestructiveReset` was set; nil
+    /// means none and the reset's own restart applies (monitoring resumes,
+    /// as before). Kept distinct so a pause (stopMeasurements, e.g. system
+    /// sleep) is not escalated into a full stop() that finishes the snapshot
+    /// and alert streams.
+    private enum DeferredMeasurementRequest {
+        case restart
+        case stop
+        case stopMeasurements
+    }
+    private var measurementRequestDuringReset: DeferredMeasurementRequest?
+
+    /// Box so one retiring consumer can be joined by several lifecycle ops
+    /// and dropped only once its task has actually completed.
+    private final class RetiringConsumer {
+        let task: Task<Void, Never>
+        var hasCompleted = false
+        init(_ task: Task<Void, Never>) { self.task = task }
+    }
+    /// Bumped by every lifecycle operation (start/restart/stop/stopMeasurements).
+    /// A lifecycle op that observes a different generation after an await was
+    /// superseded and must not mutate shared session state (streamTask,
+    /// continuation, alert-delivery).
+    private var lifecycleGeneration: UInt = 0
+    /// Token for the most recent full stop. A measurement-only pause bumps
+    /// `lifecycleGeneration` but not this intent, so it cannot cancel a full
+    /// stop's stream teardown; a restart clears it and still supersedes stop.
+    private var nextFullStopToken: UInt = 0
+    private var pendingFullStopToken: UInt?
     private var continuation: AsyncStream<RuntimeSnapshot>.Continuation?
     private var continuationToken: UUID?
     private var alertContinuationToken: UUID?
@@ -600,6 +750,17 @@ public actor PingRuntime {
     private var hostByID: [UUID: HostConfig] = [:]
     private var cachedPrimaryHostID: UUID?
     private var broadOutageCoordinator = BroadOutageAlertCoordinator()
+    private var lifecycleTestEventHandler: (@Sendable (RuntimeLifecycleTestEvent) -> Void)?
+
+    func setLifecycleTestEventHandlerForTesting(
+        _ handler: (@Sendable (RuntimeLifecycleTestEvent) -> Void)?
+    ) {
+        lifecycleTestEventHandler = handler
+    }
+
+    private func emitLifecycleTestEvent(_ event: RuntimeLifecycleTestEvent) {
+        lifecycleTestEventHandler?(event)
+    }
 
     public init(
         hostStore: HostStore = HostStore(),
@@ -686,25 +847,108 @@ public actor PingRuntime {
         await restartScheduler()
     }
 
+    /// Moves the active consumer into the retiring set. Synchronous on
+    /// purpose: there is no await between clearing `streamTask` and
+    /// recording it, so a concurrent lifecycle op always finds it in one
+    /// place or the other, never in neither.
+    private func handOffActiveConsumer() {
+        guard let current = streamTask else { return }
+        streamTask = nil
+        current.cancel()
+        retiringConsumers.append(RetiringConsumer(current))
+    }
+
+    /// Waits for every consumer retired so far, including ones another op
+    /// handed off (and may itself be awaiting). An entry is removed only
+    /// after its task completed, so returning means no ingest is in flight.
+    private func joinRetiringConsumers() async {
+        while let pending = retiringConsumers.first(where: { !$0.hasCompleted }) {
+            await pending.task.value
+            pending.hasCompleted = true
+            retiringConsumers.removeAll { $0 === pending }
+        }
+    }
+
     public func restartScheduler(refreshCache: Bool = true) async {
-        streamTask?.cancel()
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        pendingFullStopToken = nil
+        if isDestructiveReset {
+            // reset() owns measurement startup until its destructive phase
+            // finishes; record the request so its final step can apply it.
+            recordDeferredRequest(.restart)
+            return
+        }
+        handOffActiveConsumer()
         if refreshCache {
             await refreshHostCache()
+            guard generation == lifecycleGeneration else { return }
         }
-        let resultStream = await scheduler.start(hosts: cachedHosts.filter(\.isEnabled), allowsLocalNetworkProbes: allowsLocalNetworkProbes)
+        let resultStream = await scheduler.start(
+            hosts: cachedHosts.filter(\.isEnabled),
+            allowsLocalNetworkProbes: allowsLocalNetworkProbes,
+            runtimeGeneration: generation
+        )
+        // Join every retiring consumer — ours and any a concurrent op handed
+        // off — before installing the new one: its stream still delivers
+        // buffered results after finish(), and concurrent ingests would
+        // evaluate transitions out of order.
+        await joinRetiringConsumers()
+        guard generation == lifecycleGeneration else {
+            // Superseded while starting: the newer lifecycle op owns the
+            // scheduler now; drop our stream rather than installing a
+            // second consumer alongside it.
+            return
+        }
         streamTask = Task { [weak self] in
             for await result in resultStream {
-                await self?.ingest(result)
+                await self?.ingestScheduled(result, lifecycleGeneration: generation)
             }
         }
         publishSnapshot()
     }
 
     public func stop() async {
-        streamTask?.cancel()
-        await scheduler.stop()
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        if isDestructiveReset {
+            recordDeferredRequest(.stop)
+            // A full stop must not return before it is actually complete:
+            // wait for the in-flight reset to apply the deferred stop.
+            if let activeResetTask {
+                await activeResetTask.value
+            }
+            return
+        }
+        nextFullStopToken &+= 1
+        let stopToken = nextFullStopToken
+        pendingFullStopToken = stopToken
+        emitLifecycleTestEvent(.fullStopClaimed)
+        await stopMeasurementSession(generation: generation)
+        guard pendingFullStopToken == stopToken else {
+            // Superseded by a restart/replacement stop: that op owns the
+            // continuation and alert-delivery state; do not finish here. A
+            // caller awaiting this stop still must not return while history
+            // it observed is pending, so flush before returning.
+            emitLifecycleTestEvent(.stopSupersededFlushStarted)
+            await historyWriter?.flushNow {
+                Task { [weak self] in
+                    await self?.emitLifecycleTestEvent(.stopSupersededFlushWaiting)
+                }
+            }
+            return
+        }
+        emitLifecycleTestEvent(.stopFlushStarted)
+        // Deliberately do not clear pendingAlertEvents here: subscribers
+        // drain buffered alerts after stop() (finished stream semantics).
+        // reset() is the explicit-state-clearing operation.
         await historyWriter?.flushNow()
+        // The flush suspends: a restart that lands during it clears the stop
+        // intent and owns the continuation; a measurement pause must not.
+        guard pendingFullStopToken == stopToken else { return }
+        pendingFullStopToken = nil
         continuation?.finish()
+        emitLifecycleTestEvent(.snapshotStreamFinished)
         continuation = nil
         continuationToken = nil
         alertDeliveryFinished = true
@@ -713,17 +957,107 @@ public actor PingRuntime {
     }
 
     public func stopMeasurements() async {
-        streamTask?.cancel()
-        await scheduler.stop()
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        if isDestructiveReset {
+            recordDeferredRequest(.stopMeasurements)
+            if let activeResetTask {
+                await activeResetTask.value
+            }
+            return
+        }
+        await stopMeasurementSession(generation: generation)
+        guard generation == lifecycleGeneration else { return }
         publishSnapshot()
     }
 
+    /// Records a lifecycle op requested while reset() owns the destructive
+    /// phase. A later measurement pause never weakens an already-deferred
+    /// full stop; a restart still supersedes either.
+    private func recordDeferredRequest(_ request: DeferredMeasurementRequest) {
+        switch request {
+        case .stop:
+            measurementRequestDuringReset = .stop
+            emitLifecycleTestEvent(.deferredStop)
+        case .stopMeasurements:
+            if measurementRequestDuringReset != .stop {
+                measurementRequestDuringReset = .stopMeasurements
+            }
+            emitLifecycleTestEvent(.deferredPause)
+        case .restart:
+            measurementRequestDuringReset = .restart
+            emitLifecycleTestEvent(.deferredRestart)
+        }
+    }
+
+    /// Retires the active consumer and stops the scheduler, then waits for
+    /// every consumer retired so far to finish ingesting before returning.
+    private func stopMeasurementSession(generation: UInt) async {
+        // Hand off rather than capture: a restart that starts while we are
+        // suspended must join this consumer too, not install alongside it.
+        handOffActiveConsumer()
+        await scheduler.stop(runtimeGeneration: generation)
+        await joinRetiringConsumers()
+    }
+
+    /// Ingest for results delivered by the active scheduler consumer. Old
+    /// consumers are joined before a replacement is installed and each host's
+    /// probes are sequential, so arrival order IS completion order; a backward
+    /// wall-clock step that makes a newer completion's timestamp earlier than
+    /// the previous one must not discard it as stale.
+    func ingestScheduled(_ result: PingResult) async {
+        await ingest(result, arrivalOrderTrusted: true)
+    }
+
+    /// Consumer-tagged scheduled result ingest: a result delivered after a
+    /// newer lifecycle generation retired its consumer must not change
+    /// health, samples, history, or alerts.
+    func ingestScheduled(_ result: PingResult, lifecycleGeneration expectedGeneration: UInt) async {
+        guard expectedGeneration == lifecycleGeneration else { return }
+        await ingest(result, arrivalOrderTrusted: true)
+    }
+
     public func ingest(_ result: PingResult) async {
+        await ingest(result, arrivalOrderTrusted: false)
+    }
+
+    private func ingest(_ result: PingResult, arrivalOrderTrusted: Bool) async {
         if cachedHosts.isEmpty {
             await refreshHostCache()
         }
         let host = hostByID[result.hostID]
+        if arrivalOrderTrusted {
+            // Scheduler-delivered results carry the probed host metadata. If
+            // the host endpoint changed or was removed while this result sat
+            // buffered, drop it before touching health, samples, history, or
+            // alerts: it belongs to a retired endpoint generation.
+            guard let host,
+                  result.address == host.address,
+                  result.method == host.method,
+                  result.port == host.port,
+                  result.preservedForeignMethodRawValue == host.preservedForeignMethodRawValue else {
+                return
+            }
+        }
         var health = healthByHost[result.hostID] ?? HostHealth(hostID: result.hostID, thresholds: host?.thresholds ?? .defaults)
+        // Stale result (direct/out-of-order ingest of a buffered result):
+        // keep it in history, but never let it regress health, replace the
+        // live anchor, or evaluate transitions out of order. Scheduler
+        // deliveries use `arrivalOrderTrusted` and skip this wall-clock
+        // comparison entirely.
+        if !arrivalOrderTrusted,
+           let latestTimestamp = health.latestResult?.timestamp,
+           result.timestamp < latestTimestamp {
+            // An anchor recorded before a backwards clock step sits in our
+            // future, so EVERY result after the step looks older by
+            // construction. That is a clock correction, not out-of-order
+            // delivery: re-anchor immediately instead of discarding until the
+            // first `downAfterFailures` probes of a real outage are swallowed.
+            guard latestTimestamp > Date() else {
+                await historyWriter?.append(result)
+                return
+            }
+        }
         let previousStatus = health.status
         health.ingest(result)
         healthByHost[result.hostID] = health
@@ -731,7 +1065,7 @@ public actor PingRuntime {
         samplesByHost[result.hostID, default: SampleSeries(hostID: result.hostID)].append(result)
         await historyWriter?.append(result)
 
-        if host?.notifications != .muted {
+        if host != nil, host?.notifications != .muted {
             var alerts: [AlertDecision] = []
             let aggregateAlert: AlertDecision?
             switch broadOutageCoordinator.aggregateCandidate(
@@ -777,6 +1111,24 @@ public actor PingRuntime {
                 alerts.append(diagnosisAlert)
             }
             if let transitionCandidate {
+                let isRecoveryCandidate: Bool
+                if case .recovered = transitionCandidate.decision {
+                    isRecoveryCandidate = true
+                } else {
+                    isRecoveryCandidate = false
+                }
+                // A down-to-up transition can still produce a non-recovery
+                // candidate (e.g. a slow first success delivering
+                // `.highLatency` when recovery alerts are disabled). Clear
+                // the observed recovery's suppression ID regardless of which
+                // candidate won, or a later genuine recovery is swallowed.
+                if previousStatus == .down, health.status != .down, !isRecoveryCandidate {
+                    _ = broadOutageCoordinator.shouldSuppressTransition(
+                        .recovered(hostID: result.hostID),
+                        diagnosisAlert: diagnosisAlert,
+                        aggregateAlert: aggregateAlert
+                    )
+                }
                 if broadOutageCoordinator.shouldSuppressTransition(
                     transitionCandidate.decision,
                     diagnosisAlert: diagnosisAlert,
@@ -790,8 +1142,37 @@ public actor PingRuntime {
                     alertEngine.commit(transitionCandidate)
                     alerts.append(transitionCandidate.decision)
                 }
+            } else if previousStatus != health.status {
+                // No deliverable candidate (alert type off or cooldown):
+                // still drive suppression bookkeeping from the OBSERVED
+                // transition, otherwise recovery-suppression IDs go stale
+                // and swallow a later genuine recovery (or a recovery fires
+                // with no preceding down alert).
+                if health.status == .down {
+                    _ = broadOutageCoordinator.shouldSuppressTransition(
+                        .hostDown(hostID: result.hostID),
+                        diagnosisAlert: diagnosisAlert,
+                        aggregateAlert: aggregateAlert
+                    )
+                } else if previousStatus == .down {
+                    _ = broadOutageCoordinator.shouldSuppressTransition(
+                        .recovered(hostID: result.hostID),
+                        diagnosisAlert: diagnosisAlert,
+                        aggregateAlert: aggregateAlert
+                    )
+                }
             }
             publishAlerts(alerts)
+        } else if let host, host.notifications == .muted,
+                  previousStatus == .down, health.status != .down {
+            // A muted host that recovers must still consume any outage
+            // recovery-suppression marker, or a later standalone recovery is
+            // silently swallowed.
+            _ = broadOutageCoordinator.shouldSuppressTransition(
+                .recovered(hostID: result.hostID),
+                diagnosisAlert: nil,
+                aggregateAlert: nil
+            )
         }
         publishSnapshot()
     }
@@ -912,14 +1293,68 @@ public actor PingRuntime {
     }
 
     public func reset() async {
+        // Coalesce only while the destructive phase is actually running.
+        // During the final apply step (restart/stop/pause), isDestructiveReset
+        // is already false: wait for that task, then run a full reset so data
+        // ingested after deleteAll is not silently kept.
+        if let activeResetTask {
+            if isDestructiveReset {
+                emitLifecycleTestEvent(.resetCoalesced)
+                await activeResetTask.value
+                return
+            }
+            await activeResetTask.value
+            await reset()
+            return
+        }
+        // Enter the destructive phase synchronously (no await before this
+        // write) so no lifecycle op can install a consumer while history is
+        // being deleted. Starts requested during the reset are recorded and
+        // applied by the final step instead.
+        lifecycleGeneration &+= 1
+        let resetGeneration = lifecycleGeneration
+        // An earlier stop still flushing history must not close streams once
+        // reset resumes monitoring; a stop requested during reset is applied
+        // by the reset's final lifecycle step with a fresh token.
+        pendingFullStopToken = nil
+        isDestructiveReset = true
+        measurementRequestDuringReset = nil
+        let task = Task { await self.performReset(generation: resetGeneration) }
+        activeResetTask = task
+        emitLifecycleTestEvent(.resetStarted)
+        await task.value
+    }
+
+    private func performReset(generation: UInt) async {
+        // Retire and join the result consumer before the first suspension: a
+        // result delivered during the awaits below would re-create health,
+        // sample, history, and alert state from the pre-reset session.
+        // restartScheduler at the end installs a fresh consumer.
+        await stopMeasurementSession(generation: generation)
         await historyWriter?.discardPending()
         await hostStore.reset()
         await refreshHostCache()
         healthByHost.removeAll()
         samplesByHost.removeAll()
+        pendingAlertEvents.clear()
         broadOutageCoordinator.reset()
+        alertEngine.resetState()
         await historyStore?.deleteAll()
-        await restartScheduler(refreshCache: false)
+        isDestructiveReset = false
+        // Apply the latest requested lifecycle op: nothing requested means
+        // the reset's own restart (monitoring resumes, as before); a stop or
+        // pause asked for during the reset wins over it.
+        let request = measurementRequestDuringReset ?? .restart
+        measurementRequestDuringReset = nil
+        switch request {
+        case .restart:
+            await restartScheduler(refreshCache: false)
+        case .stop:
+            await stop()
+        case .stopMeasurements:
+            await stopMeasurements()
+        }
+        activeResetTask = nil
     }
 
     public func historySamples(hostID: UUID, since: Date, limit: Int = 10_000) async -> [PingResult] {
@@ -994,7 +1429,7 @@ public actor PingRuntime {
 
 private extension HostConfig {
     var measurementEndpoint: String {
-        "\(method.rawValue)|\(address)|\(port.map(String.init) ?? "")"
+        "\(probeConfigurationMethodKey)|\(address)|\(port.map(String.init) ?? "")"
     }
 }
 
@@ -1043,6 +1478,12 @@ struct RuntimeAlertEventBuffer {
 
     init(capacity: Int) {
         self.capacity = max(1, capacity)
+    }
+
+    mutating func clear() {
+        entries.removeAll()
+        deliveredTransitionState.removeAll()
+        isCoalescingUnderPressure = false
     }
 
     mutating func append(_ event: RuntimeAlertEvent) {

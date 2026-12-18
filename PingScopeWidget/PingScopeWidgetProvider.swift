@@ -44,7 +44,7 @@ struct Provider: TimelineProvider {
             date: date,
             data: legacyData,
             snapshot: snapshot,
-            isStale: snapshot?.isStale(at: date) ?? legacyData?.isStale(at: date) ?? false
+            isStale: snapshot?.isStale(at: date) ?? legacyData?.isStale(at: date) ?? true
         )
     }
 

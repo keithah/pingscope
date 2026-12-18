@@ -157,6 +157,36 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         }
     }
 
+    func testWidgetBuilderOmitsLiveHealthWhenHostEndpointChanged() {
+        let oldHost = HostConfig(displayName: "Host", address: "old.example", method: .https, port: 443)
+        var savedHost = oldHost
+        savedHost.address = "new.example"
+        let date = Date(timeIntervalSince1970: 5_000)
+        let failed = PingResult.failure(hostID: oldHost.id, reason: .timeout, timestamp: date)
+            .withHostMetadata(from: oldHost)
+        var health = HostHealth(
+            hostID: oldHost.id,
+            thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        )
+        health.ingest(failed)
+        var series = SampleSeries(hostID: oldHost.id)
+        series.append(failed)
+        let live = LiveMonitorSessionSnapshot(host: oldHost, session: nil, health: health, series: series)
+
+        let snapshot = PingScopeIOSWidgetSnapshotBuilder.make(
+            savedHosts: [savedHost],
+            liveSnapshots: [live],
+            rememberedPrimaryHostID: savedHost.id,
+            scope: .allHosts,
+            generatedAt: date,
+            isMonitoringActive: true
+        )
+
+        XCTAssertEqual(snapshot.hosts.map(\.address), ["new.example"])
+        XCTAssertEqual(snapshot.health.first?.status, .noData)
+        XCTAssertTrue(snapshot.recentSamples.isEmpty, "samples measured for the old endpoint must not label the new address")
+    }
+
     func testIOSWidgetPublisherSupplementallyWiresBothScopesThroughPureBuilder() throws {
         let appSource = try sourceFile("Sources/PingScopeiOSApp/PingScopeIOSApp.swift")
         let publisherStart = try XCTUnwrap(appSource.range(of: "private func publishWidgetSnapshot("))
@@ -441,6 +471,15 @@ final class IOSResourceEfficiencyTests: XCTestCase {
                 now: now
             ),
             .seconds(1)
+        )
+        XCTAssertEqual(
+            PingScopeIOSRefreshCadence.interval(
+                nextProbeDeadline: now.addingTimeInterval(24 * 60 * 60),
+                duration: .continuous,
+                now: now
+            ),
+            PingScopeIOSRefreshCadence.maximumContinuousRefreshInterval,
+            "a long host interval must still heartbeat the widget/control snapshot before it goes stale"
         )
     }
 

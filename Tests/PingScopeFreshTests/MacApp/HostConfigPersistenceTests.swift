@@ -3,6 +3,162 @@ import XCTest
 import PingScopeCore
 
 final class HostConfigPersistenceTests: XCTestCase {
+    func testMacPersistenceReturnsActualSanitizedStateWritten() throws {
+        let suite = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let initialHosts = (0..<60).map { index in
+            HostConfig(id: UUID(), displayName: "Initial \(index)", address: "initial-\(index).example")
+        }
+        let shared = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        try shared.save(SharedHostStoreState(hosts: initialHosts, primaryHostID: initialHosts[0].id))
+        let persistence = HostConfigPersistence(defaults: defaults)
+        _ = persistence.loadInitialConfiguration { _ in }
+
+        let remoteAdded = (0..<4).map { index in
+            HostConfig(id: UUID(), displayName: "Remote \(index)", address: "remote-\(index).example")
+        }
+        try shared.save(SharedHostStoreState(hosts: initialHosts + remoteAdded, primaryHostID: initialHosts[0].id))
+
+        let localAdded = (0..<4).map { index in
+            HostConfig(id: UUID(), displayName: "Local \(index)", address: "local-\(index).example")
+        }
+        let localHosts = initialHosts + localAdded
+        let persisted = try XCTUnwrap(persistence.persist(
+            RuntimeSnapshot(
+                hosts: localHosts,
+                primaryHostID: localHosts[0].id,
+                healthByHost: [:],
+                samplesByHost: [:]
+            ),
+            logger: { _ in }
+        ))
+
+        let stored = try XCTUnwrap(shared.load().state)
+        XCTAssertLessThanOrEqual(persisted.hosts.count, 64)
+        XCTAssertEqual(persisted, stored, "persistence baseline/return must match the sanitized state actually written")
+    }
+
+    func testMacCloudHostCacheSeededFromLaunchHostsSkipsUnchangedInitialSnapshot() {
+        let host = HostConfig(id: UUID(), displayName: "A", address: "a.example")
+        var cache = CloudHostSyncCache(loadedHosts: [host])
+        XCTAssertFalse(
+            cache.needsUpload(hostsByID: [host.id: host]),
+            "launch snapshot with unchanged loaded hosts must not race an upload before remote fetch"
+        )
+        var edited = host
+        edited.address = "b.example"
+        XCTAssertTrue(cache.needsUpload(hostsByID: [host.id: edited]))
+    }
+
+    func testMacCloudHostCacheSuppressesSnapshotRetryUntilHostStateChanges() {
+        let id = UUID()
+        let hostA = HostConfig(id: id, displayName: "A", address: "a.example")
+        let hostB = HostConfig(id: id, displayName: "B", address: "a.example")
+        var cache = CloudHostSyncCache(loadedIDs: [])
+
+        let queuedA = cache.recordQueued(hosts: [hostA], token: 1)
+        let queuedB = cache.recordQueued(hosts: [hostB], token: 2)
+        cache.recordUploadFinished(queuedA, uploaded: false)
+        cache.recordUploadFinished(queuedB, uploaded: false)
+
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: hostB]), "unchanged snapshots must not retry a failed upload")
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: hostA]), "changing back to another config retries")
+
+        let confirmedA = cache.recordQueued(hosts: [hostA], token: 3)
+        cache.recordUploadFinished(confirmedA, uploaded: true)
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: hostA]), "confirmed A stays deduped")
+        let failedB = cache.recordQueued(hosts: [hostB], token: 4)
+        cache.recordUploadFinished(failedB, uploaded: false)
+
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: hostB]), "failed B stays deduped until state changes")
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: hostA]), "changing back to A is a state change and retries")
+    }
+
+    func testMacCloudHostCacheRetriesFailedUploadWithBackoff() {
+        let id = UUID()
+        let host = HostConfig(id: id, displayName: "A", address: "a.example")
+        let base = Date(timeIntervalSince1970: 10_000)
+        var cache = CloudHostSyncCache(loadedIDs: [])
+
+        let first = cache.recordQueued(hosts: [host], token: 1)
+        cache.recordUploadFinished(first, uploaded: false, now: base)
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(1)))
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(3)))
+
+        let retry = cache.recordQueued(hosts: [host], token: 2)
+        cache.recordUploadFinished(retry, uploaded: false, now: base.addingTimeInterval(3))
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(6)))
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(8)))
+
+        let success = cache.recordQueued(hosts: [host], token: 3)
+        cache.recordUploadFinished(success, uploaded: true, now: base.addingTimeInterval(8))
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(1_000)))
+    }
+
+    func testMacCloudHostCacheRetryReusesOriginalModifiedAtAndOrderToken() {
+        let id = UUID()
+        let host = HostConfig(id: id, displayName: "A", address: "a.example")
+        let base = Date(timeIntervalSince1970: 10_000)
+        var cache = CloudHostSyncCache(loadedIDs: [])
+
+        let first = cache.prepareUpload(hosts: [host], now: base, nextOrderToken: { 1 })
+        XCTAssertEqual(first.modifiedAt, base)
+        XCTAssertEqual(first.orderToken, 1)
+        cache.recordUploadFinished(first.snapshot, uploaded: false, now: base)
+
+        let retryNow = base.addingTimeInterval(3)
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: retryNow))
+        let retry = cache.prepareUpload(hosts: [host], now: retryNow, nextOrderToken: { 2 })
+        XCTAssertEqual(retry.modifiedAt, base, "retrying the same failed state must keep its edit time")
+        XCTAssertEqual(retry.orderToken, 1, "retrying must keep its original monotonic order token")
+        cache.recordUploadFinished(retry.snapshot, uploaded: false, now: retryNow)
+
+        let edited = HostConfig(id: id, displayName: "B", address: "a.example")
+        let fresh = cache.prepareUpload(
+            hosts: [edited],
+            now: base.addingTimeInterval(5),
+            nextOrderToken: { 3 }
+        )
+        XCTAssertEqual(fresh.modifiedAt, base.addingTimeInterval(5))
+        XCTAssertEqual(fresh.orderToken, 3)
+    }
+
+    func testMacCloudHostCacheAcceptedStateWinsOverLateCapture() {
+        let id = UUID()
+        let remote = HostConfig(id: id, displayName: "Remote", address: "a.example")
+        let local = HostConfig(id: id, displayName: "Local", address: "a.example")
+        var cache = CloudHostSyncCache(loadedIDs: [])
+
+        let staleLocal = cache.recordQueued(hosts: [local], token: 1)
+        cache.recordAccepted(hosts: [remote])
+        cache.recordUploadFinished(staleLocal, uploaded: true)
+
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: remote]))
+        let newerLocal = cache.recordQueued(hosts: [local], token: 2)
+        cache.recordUploadFinished(newerLocal, uploaded: false)
+
+        // A failed newer snapshot stays deduped; changing state retries.
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: local]))
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: remote]))
+    }
+
+    func testMacCloudHostCacheFailedDeletionRetriesOnStateChange() {
+        let id = UUID()
+        var cache = CloudHostSyncCache(loadedIDs: [id])
+        XCTAssertTrue(
+            cache.needsUpload(hostsByID: [:]),
+            "deleting the last host before any upload must not be swallowed by an empty dictionary match"
+        )
+        let deletion = cache.recordQueued(hosts: [], token: 1)
+        XCTAssertEqual(deletion.deletedIDs, [id])
+        cache.recordUploadFinished(deletion, uploaded: false)
+
+        XCTAssertFalse(cache.needsUpload(hostsByID: [:]), "unchanged snapshots do not retry the failed deletion")
+        let other = HostConfig(displayName: "Other", address: "other.example")
+        XCTAssertTrue(cache.needsUpload(hostsByID: [other.id: other]), "a host-state change retries")
+    }
+
     func testMacPersistenceMigratesLegacyHostsToSharedStoreOnSuccessfulPersist() throws {
         let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -32,6 +188,68 @@ final class HostConfigPersistenceTests: XCTestCase {
             SharedHostStoreState(hosts: hosts, primaryHostID: hosts[1].id)
         )
         XCTAssertNotNil(defaults.data(forKey: SharedHostStoreKeys.macHosts))
+    }
+
+    func testCloudflareMigrationGateLatchesAfterFirstSuccessfulSaveWithoutLegacyHost() throws {
+        let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let hosts = [HostConfig(id: UUID(), displayName: "Quad9", address: "9.9.9.9")]
+        let persistence = HostConfigPersistence(defaults: defaults)
+        _ = persistence.loadInitialConfiguration { _ in }
+
+        persistence.persist(
+            RuntimeSnapshot(hosts: hosts, primaryHostID: hosts[0].id, healthByHost: [:], samplesByHost: [:])
+        ) { _ in }
+
+        // No legacy host ever existed, yet the first successful save must
+        // latch the one-time gate so a deliberate re-add is never rewritten.
+        XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
+    }
+
+    func testLegacyCloudflareHostMigratesOnceAndReAddedTCPStaysTCP() throws {
+        let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let legacy = HostConfig(
+            id: UUID(),
+            displayName: "Cloudflare DNS",
+            address: "1.1.1.1",
+            method: .tcp,
+            port: 443
+        )
+        try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS).save(
+            SharedHostStoreState(hosts: [legacy], primaryHostID: legacy.id)
+        )
+        let persistence = HostConfigPersistence(defaults: defaults)
+
+        let loaded = persistence.loadInitialConfiguration { _ in }
+        XCTAssertEqual(loaded.hosts.first?.method, .https, "legacy TCP host must migrate on load")
+        persistence.persist(
+            RuntimeSnapshot(
+                hosts: loaded.hosts,
+                primaryHostID: loaded.primaryHostID,
+                healthByHost: [:],
+                samplesByHost: [:]
+            )
+        ) { _ in }
+        XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
+
+        // A legacy-shaped host deliberately saved after the latch (as if
+        // re-added by hand) keeps its TCP configuration: the gate is one-time.
+        let readded = [HostConfig(
+            id: UUID(),
+            displayName: "Cloudflare DNS",
+            address: "1.1.1.1",
+            method: .tcp,
+            port: 443
+        )]
+        try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS).save(
+            SharedHostStoreState(hosts: readded, primaryHostID: readded[0].id)
+        )
+        let secondPersistence = HostConfigPersistence(defaults: defaults)
+        let reloaded = secondPersistence.loadInitialConfiguration { _ in }
+        XCTAssertEqual(reloaded.hosts.first?.method, .tcp)
     }
 
     func testPersistedDefaultGatewayPrimaryMovesToInternetHostOnce() throws {
@@ -148,6 +366,192 @@ final class HostConfigPersistenceTests: XCTestCase {
 
         XCTAssertEqual(reloaded.hosts.map(\.displayName), ["Cloudflare DNS", "Default Gateway"])
         XCTAssertFalse(reloaded.hosts.contains { $0.displayName == "Google DNS" })
+    }
+
+    @MainActor
+    func testAddDefaultGatewayIsDraftOnlyAndDoesNotClobberAnOpenDraft() async throws {
+        let detected = HostConfig(
+            id: UUID(),
+            displayName: "Detected Router",
+            address: "203.0.113.254",
+            method: .icmp,
+            port: nil
+        )
+        let suite = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        let savedAllowsLocalProbes = UITestingEnvironment.defaults.allowsLocalNetworkProbes
+        UITestingEnvironment.defaults.allowsLocalNetworkProbes = false
+        defer {
+            UITestingEnvironment.defaults.allowsLocalNetworkProbes = savedAllowsLocalProbes
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let model = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            gatewayDetectionOverride: { detected },
+            gatewayResolutionOverride: { _ in detected }
+        )
+        let initialHosts = model.snapshot.hosts
+        let initialAllowsLocalProbes = model.allowsLocalNetworkProbes
+        XCTAssertFalse(initialAllowsLocalProbes)
+
+        model.addDefaultGatewayHost()
+        for _ in 0..<200 where model.gatewayDetectionText?.contains("review and tap Save Host") != true {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(model.gatewayDetectionText?.contains("review and tap Save Host") == true)
+        XCTAssertEqual(model.snapshot.hosts, initialHosts, "Add Gateway must not upsert before Save")
+        XCTAssertEqual(
+            model.allowsLocalNetworkProbes,
+            initialAllowsLocalProbes,
+            "showing the draft must not enable local-network probing before Save"
+        )
+        XCTAssertNil(model.editingHostID, "a detected but unconfigured gateway must open as a new-host draft")
+        XCTAssertTrue(model.isCreatingHost)
+        XCTAssertEqual(model.draftHostID, detected.id)
+
+        // Cancel truly cancels: Save is what adds the host.
+        model.clearDraftHost()
+        XCTAssertEqual(model.snapshot.hosts, initialHosts)
+        XCTAssertEqual(model.allowsLocalNetworkProbes, initialAllowsLocalProbes)
+        XCTAssertNil(model.editingHostID)
+
+        model.addDefaultGatewayHost()
+        for _ in 0..<200 where model.gatewayDetectionText?.contains("review and tap Save Host") != true {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        model.addDraftHost()
+        XCTAssertTrue(model.snapshot.hosts.contains { $0.id == detected.id })
+        XCTAssertTrue(model.allowsLocalNetworkProbes, "saving the gateway draft enables local probes")
+
+        // An unrelated open draft is never clobbered.
+        let blockedModel = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            gatewayDetectionOverride: { detected },
+            gatewayResolutionOverride: { _ in detected }
+        )
+        let blockedInitialHosts = blockedModel.snapshot.hosts
+        blockedModel.beginAddingHost()
+        blockedModel.draftHostName = "Draft In Progress"
+        blockedModel.draftHostAddress = "draft.example"
+
+        blockedModel.addDefaultGatewayHost()
+        for _ in 0..<200 where blockedModel.gatewayDetectionText?.contains("save or cancel the open editor first") != true {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(blockedModel.gatewayDetectionText?.contains("save or cancel the open editor first") == true)
+        XCTAssertTrue(blockedModel.isCreatingHost)
+        XCTAssertEqual(blockedModel.draftHostName, "Draft In Progress")
+        XCTAssertEqual(blockedModel.draftHostAddress, "draft.example")
+        XCTAssertNil(blockedModel.editingHostID)
+        XCTAssertEqual(blockedModel.snapshot.hosts, blockedInitialHosts)
+    }
+
+    @MainActor
+    func testResetToDefaultsClosesOpenExistingHostDraftButKeepsNewHostDraft() async throws {
+        let suite = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let model = PingScopeModel(cloudSyncDefaultsSuiteName: suite)
+        let existing = try XCTUnwrap(model.snapshot.hosts.first)
+        model.loadDraft(from: existing)
+        model.draftHostName = "Unsaved Existing Edit"
+        XCTAssertEqual(model.editingHostID, existing.id)
+
+        model.resetToDefaults()
+        await model.waitForHostMutationCommits()
+        XCTAssertNil(model.editingHostID, "reset must close a draft editing a host it removes/replaces")
+        XCTAssertFalse(model.isCreatingHost)
+        XCTAssertEqual(model.draftHostName, "")
+
+        model.beginAddingHost()
+        model.draftHostName = "Unsaved New Host"
+        model.draftHostAddress = "new.example"
+        model.resetToDefaults()
+        await model.waitForHostMutationCommits()
+        XCTAssertTrue(model.isCreatingHost, "reset must keep an unsaved new-host draft")
+        XCTAssertNil(model.editingHostID)
+        XCTAssertEqual(model.draftHostName, "Unsaved New Host")
+        XCTAssertEqual(model.draftHostAddress, "new.example")
+    }
+
+    @MainActor
+    func testAddDefaultGatewayForExistingHostOpensAsEdit() async throws {
+        let suite = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let detectedBox = DetectedGatewayBox()
+        let model = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            gatewayDetectionOverride: { detectedBox.host },
+            gatewayResolutionOverride: { _ in detectedBox.host }
+        )
+        let existing = try XCTUnwrap(model.snapshot.hosts.first)
+        detectedBox.host = HostConfig(
+            id: UUID(),
+            displayName: "Default Gateway",
+            address: existing.address,
+            method: .icmp
+        )
+
+        model.addDefaultGatewayHost()
+        for _ in 0..<200 where model.gatewayDetectionText?.contains("review and tap Save Host") != true {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.editingHostID, existing.id)
+        XCTAssertFalse(model.isCreatingHost)
+        XCTAssertEqual(model.draftHostID, existing.id)
+    }
+
+    @MainActor
+    func testMacDraftEditPreservesForeignMethodAndAbsentPort() throws {
+        let host = HostConfig(id: UUID(), displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "quic"
+        object["tier"] = "satellite"
+        object["notifications"] = "digest"
+        object.removeValue(forKey: "port")
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let suite = "HostConfigPersistenceTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let model = PingScopeModel(cloudSyncDefaultsSuiteName: suite)
+
+        model.loadDraft(from: foreign)
+        model.draftHostName = "Renamed Future Host"
+        model.addDraftHost()
+
+        let saved = try XCTUnwrap(model.snapshot.hosts.first { $0.id == foreign.id })
+        XCTAssertEqual(saved.displayName, "Renamed Future Host")
+        XCTAssertEqual(saved.preservedForeignMethodRawValue, "quic")
+        XCTAssertEqual(saved.preservedForeignTierRawValue, "satellite")
+        XCTAssertEqual(saved.preservedForeignNotificationsRawValue, "digest")
+        XCTAssertNil(saved.port)
+        let encoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as? [String: Any]
+        )
+        XCTAssertEqual(encoded["method"] as? String, "quic")
+        XCTAssertEqual(encoded["tier"] as? String, "satellite")
+        XCTAssertEqual(encoded["notifications"] as? String, "digest")
+
+        model.loadDraft(from: saved)
+        XCTAssertEqual(model.draftNotificationPolicy, .inherit)
+        XCTAssertEqual(model.draftNetworkTier, nil)
+        model.applyDraftNotificationPolicy(.inherit)
+        XCTAssertNil(
+            model.draftPreservedForeignNotificationsRawValue,
+            "selecting the fallback Inherit value must clear a preserved foreign policy"
+        )
+        XCTAssertEqual(
+            model.draftPreservedForeignTierRawValue,
+            "satellite",
+            "unrelated tier preservation must remain"
+        )
+        model.applyDraftNetworkTier(nil)
+        XCTAssertNil(
+            model.draftPreservedForeignTierRawValue,
+            "selecting the fallback Auto value must clear a preserved foreign tier"
+        )
+        model.applyDraftMethod(.udp)
+        XCTAssertNil(model.draftHost.preservedForeignMethodRawValue)
     }
 
     @MainActor
@@ -540,6 +944,16 @@ private func waitUntilRuntimeHost(
         try await Task.sleep(for: .milliseconds(10))
     }
     throw MacRuntimeTestTimeout()
+}
+
+private final class DetectedGatewayBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: HostConfig?
+
+    var host: HostConfig? {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
 }
 
 private struct MacRuntimeTestTimeout: Error {}

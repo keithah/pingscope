@@ -367,6 +367,11 @@ struct ProtobufReader {
             }
             let byte = data.byte(at: offset)
             offset += 1
+            // Tenth byte may only contribute bit 63; larger values would
+            // silently truncate instead of rejecting the encoding.
+            if shift == 63 && (byte & 0x7f) > 1 {
+                throw StarlinkStatusFetchError.invalidStatus
+            }
             result |= UInt64(byte & 0x7f) << shift
             if byte & 0x80 == 0 {
                 return result

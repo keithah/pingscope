@@ -4,8 +4,10 @@ public struct BoundedMemo<Key: Hashable, Value> {
     private var recentKeys: [Key] = []
 
     public init(capacity: Int) {
-        precondition(capacity > 0, "BoundedMemo capacity must be positive")
-        self.capacity = capacity
+        // Clamp like BoundedBuffer instead of precondition-crashing: callers
+        // deriving capacity from data (e.g. a host count that can be 0) must
+        // degrade, not trap.
+        self.capacity = max(1, capacity)
     }
 
     public var count: Int {
@@ -13,8 +15,7 @@ public struct BoundedMemo<Key: Hashable, Value> {
     }
 
     public mutating func setCapacity(_ newCapacity: Int) {
-        precondition(newCapacity > 0, "BoundedMemo capacity must be positive")
-        capacity = newCapacity
+        capacity = max(1, newCapacity)
         while recentKeys.count > capacity {
             values.removeValue(forKey: recentKeys.removeFirst())
         }

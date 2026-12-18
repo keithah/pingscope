@@ -7,6 +7,8 @@ struct SettingsRootView: View {
     @EnvironmentObject var softwareUpdateController: SoftwareUpdateController
     @State private var selectedSettingsTab: String
     @State var showsAdvancedNotificationThresholds = false
+    @State var showsResetConfirmation = false
+    @State var pendingDeleteHost: HostConfig?
 
     init(model: PingScopeModel) {
         self.model = model
@@ -27,17 +29,11 @@ struct SettingsRootView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     selectedSettingsHeader
 
-                    if selectedTab == .display {
+                    ScrollView {
                         selectedSettingsContent
                             .padding(.bottom, 20)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    } else {
-                        ScrollView {
-                            selectedSettingsContent
-                                .padding(.bottom, 20)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
                 .padding(.horizontal, 22)
                 .padding(.top, 24)
@@ -52,6 +48,37 @@ struct SettingsRootView: View {
         .frame(minWidth: 680, minHeight: 500)
         .onChange(of: selectedSettingsTab) { _, tab in
             UITestingEnvironment.defaults.set(tab, forKey: "selectedSettingsTab")
+        }
+        .confirmationDialog(
+            "Reset to Defaults?",
+            isPresented: $showsResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Reset Everything", role: .destructive) {
+                model.resetToDefaults()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This replaces your hosts and notification rules with the defaults. With iCloud Sync on, host deletions also sync to your other devices.")
+        }
+        .confirmationDialog(
+            "Delete Host?",
+            isPresented: Binding(
+                get: { pendingDeleteHost != nil },
+                set: { if !$0 { pendingDeleteHost = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteHost
+        ) { host in
+            Button("Delete \(host.displayName)", role: .destructive) {
+                // deleteHost already clears the draft when the deleted host
+                // is the one being edited; nothing else to close here.
+                model.deleteHost(host.id)
+                pendingDeleteHost = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDeleteHost = nil }
+        } message: { host in
+            Text("“\(host.displayName)” (\(host.address)) will stop being monitored everywhere. With iCloud Sync on, the deletion syncs to your other devices.")
         }
     }
 
@@ -147,7 +174,7 @@ struct SettingsRootView: View {
     private var settingsFooter: some View {
         HStack {
             Button("Reset to Defaults", role: .destructive) {
-                model.resetToDefaults()
+                showsResetConfirmation = true
             }
             Spacer()
             Button("Quit PingScope") {

@@ -730,6 +730,72 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertTrue(signingCommands.contains("--verify --deep --strict"), signingCommands)
     }
 
+    func testAppcastAcceptsBareGenerateAppcastNameFromPathAndEnvironment() throws {
+        let root = try repositoryRoot()
+        let temporaryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pingscope-appcast-path-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        let binDirectory = temporaryRoot.appendingPathComponent("bin", isDirectory: true)
+        let releaseDirectory = temporaryRoot.appendingPathComponent("release", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDirectory, withIntermediateDirectories: true)
+        let dmg = temporaryRoot.appendingPathComponent("PingScope.dmg")
+        try Data("dmg".utf8).write(to: dmg)
+        let log = temporaryRoot.appendingPathComponent("tool.log")
+        let tool = binDirectory.appendingPathComponent("generate_appcast")
+        try Data("#!/bin/bash\nprintf '%s\\n' \"$*\" > \"\(log.path)\"\nexit 0\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let environment = [
+            "PATH": "\(binDirectory.path):/usr/bin:/bin",
+            "HOME": temporaryRoot.path,
+        ]
+
+        let direct = try runShellCommand(
+            executable: root.appendingPathComponent("scripts/appcast.sh"),
+            arguments: [
+                "--release-dir", releaseDirectory.path,
+                "--dmg", dmg.path,
+                "--download-url-prefix", "https://example.org/updates/",
+                "--generate-appcast", "generate_appcast",
+            ],
+            environment: environment
+        )
+        XCTAssertEqual(direct.status, 0, direct.output)
+        XCTAssertTrue((try String(contentsOf: log, encoding: .utf8)).contains("--account"))
+
+        try? FileManager.default.removeItem(at: log)
+        var env = environment
+        env["SPARKLE_GENERATE_APPCAST"] = "generate_appcast"
+        let viaEnvironment = try runShellCommand(
+            executable: root.appendingPathComponent("scripts/appcast.sh"),
+            arguments: [
+                "--release-dir", releaseDirectory.path,
+                "--dmg", dmg.path,
+                "--download-url-prefix", "https://example.org/updates/",
+            ],
+            environment: env
+        )
+        XCTAssertEqual(viaEnvironment.status, 0, viaEnvironment.output)
+        XCTAssertTrue((try String(contentsOf: log, encoding: .utf8)).contains("--account"))
+    }
+
+    func testPublishedPrivacyPolicyIsGeneratedFromPrivacyMarkdown() throws {
+        let root = try repositoryRoot()
+        let result = try runShellCommand(
+            executable: URL(fileURLWithPath: "/usr/bin/env"),
+            arguments: [
+                "python3",
+                root.appendingPathComponent("scripts/sync-privacy-policy.py").path,
+                "--check",
+            ]
+        )
+        XCTAssertEqual(result.status, 0, result.output)
+        let site = try String(
+            contentsOf: root.appendingPathComponent("deploy/site/index.html"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(site.contains("href=\"privacy.html\""))
+    }
+
     func testSparkleToolDiscoveryFindsResolvedXcodeArtifactsByDefault() throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-sparkle-discovery-\(UUID().uuidString)", isDirectory: true)

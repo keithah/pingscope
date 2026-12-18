@@ -2,6 +2,7 @@
 #import <os/log.h>
 
 id _Nullable PingScopePerformCatchingObjCException(id _Nullable (^operation)(void)) {
+    if (!operation) return nil;
     @try {
         return operation();
     } @catch (NSException *exception) {

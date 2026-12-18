@@ -67,6 +67,22 @@ smallest_window_id() {
 
 osascript -e 'tell application "System Events" to if not UI elements enabled then error "Accessibility is not enabled for this terminal"'
 
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+snapshot_pingscope_defaults
+cleanup_screenshots() {
+  local original_status=$?
+  local cleanup_failed=0
+  if stop_pingscope_and_wait; then
+    restore_pingscope_defaults || cleanup_failed=1
+  else
+    cleanup_failed=1
+  fi
+  if [[ "${cleanup_failed}" -ne 0 && "${original_status}" -eq 0 ]]; then
+    exit 1
+  fi
+  exit "${original_status}"
+}
+trap cleanup_screenshots EXIT
 defaults write com.hadm.PingScope overlayVisible -bool true
 defaults write com.hadm.PingScope overlayCompactMode -bool false
 defaults write com.hadm.PingScope overlayFrame -string "{{80, 760}, {260, 120}}"

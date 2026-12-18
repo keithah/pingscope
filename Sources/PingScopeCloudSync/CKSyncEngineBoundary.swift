@@ -6,35 +6,35 @@ import PingScopeObjCExceptionBoundary
 import Security
 #endif
 
+/// Error summary safe for logs/status: CKError code only, no server/record
+/// payloads from full error descriptions in the shareable debug log.
+func cloudSyncErrorSummary(_ error: Error) -> String {
+    if let ckError = error as? CKError {
+        return "CKError code=\(ckError.code.rawValue)"
+    }
+    if let boundaryError = error as? CloudSyncBoundaryError {
+        switch boundaryError {
+        case .inactive: return "inactive"
+        case .missingContainerEntitlement(let containerID): return "missingContainerEntitlement(\(containerID))"
+        case .accountStatusTimedOut: return "accountStatusTimedOut"
+        }
+    }
+    // True NSError instances only: Swift enums bridge to NSError on cast
+    // (and Mirror still reports them as enums), and those should fall
+    // through to the case-name path below.
+    if Mirror(reflecting: error).displayStyle != .enum,
+       let nsError = error as? NSError {
+        return "NSError domain=\(nsError.domain) code=\(nsError.code)"
+    }
+    // Case-name only (strip any associated-value payload).
+    let description = String(describing: error)
+    return String(description.split(separator: "(").first ?? Substring(description))
+}
+
 enum CloudSyncBoundaryError: Error, Equatable {
     case inactive
     case missingContainerEntitlement(String)
     case accountStatusTimedOut
-}
-
-private enum CloudKitAccountStatusOutcome: @unchecked Sendable {
-    case status(CKAccountStatus)
-    case failure(Error)
-    case timedOut
-    case cancelled
-}
-
-private actor CloudKitAccountStatusRace {
-    private var outcome: CloudKitAccountStatusOutcome?
-    private var waiters: [CheckedContinuation<CloudKitAccountStatusOutcome, Never>] = []
-
-    func finish(_ outcome: CloudKitAccountStatusOutcome) {
-        guard self.outcome == nil else { return }
-        self.outcome = outcome
-        let waiters = waiters
-        self.waiters.removeAll()
-        waiters.forEach { $0.resume(returning: outcome) }
-    }
-
-    func value() async -> CloudKitAccountStatusOutcome {
-        if let outcome { return outcome }
-        return await withCheckedContinuation { waiters.append($0) }
-    }
 }
 
 struct CloudKitEngineHandle: Hashable, Sendable {
@@ -48,6 +48,7 @@ struct CloudKitEngineHandle: Hashable, Sendable {
 protocol CloudKitEngineHosting: Sendable {
     func prepareResources() throws
     func accountAvailability() async throws -> CloudSyncAccountAvailability
+    func accountIdentifier() async throws -> String?
     func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?)
     func createEngine(
         stateSerialization: CKSyncEngine.State.Serialization?,
@@ -65,8 +66,11 @@ protocol CloudKitEngineHosting: Sendable {
     func sendChanges(on handle: CloudKitEngineHandle) async throws
     func fetchChanges(on handle: CloudKitEngineHandle) async throws
     func cancelOperations(on handle: CloudKitEngineHandle) async
-    func deleteSubscription(withID subscriptionID: CKSubscription.ID) async throws
     func releaseEngine(_ handle: CloudKitEngineHandle)
+}
+
+extension CloudKitEngineHosting {
+    func accountIdentifier() async throws -> String? { nil }
 }
 
 protocol CloudKitContainerProviding: Sendable {
@@ -200,6 +204,21 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
         return status == .available ? .privateAccount : .unavailable
     }
 
+    func accountIdentifier() async throws -> String? {
+        let resources = try ensureResources()
+        let outcome: TimeoutRaceOutcome<String?> = await TimeoutRace.run(
+            accountStatusTimeout
+        ) {
+            try await resources.container.userRecordID().recordName
+        }
+        switch outcome {
+        case let .success(identifier): return identifier
+        case let .failure(failure): throw failure.error
+        case .timeout: throw CloudSyncBoundaryError.accountStatusTimedOut
+        case .cancelled: throw CancellationError()
+        }
+    }
+
     private func accountStatusWithRetry(
         _ operation: @escaping @Sendable () async throws -> CKAccountStatus
     ) async throws -> CKAccountStatus {
@@ -227,38 +246,17 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
     private func accountStatusWithTimeout(
         _ operation: @escaping @Sendable () async throws -> CKAccountStatus
     ) async throws -> CKAccountStatus {
-        let race = CloudKitAccountStatusRace()
-        let operationTask = Task {
-            do {
-                await race.finish(.status(try await operation()))
-            } catch is CancellationError {
-                await race.finish(.cancelled)
-            } catch {
-                await race.finish(.failure(error))
-            }
-        }
-        let timeout = accountStatusTimeout
-        let timeoutTask = Task {
-            do {
-                try await Task.sleep(for: timeout)
-                await race.finish(.timedOut)
-            } catch {
-                // The operation completed or the caller cancelled.
-            }
-        }
-        let outcome = await withTaskCancellationHandler {
-            await race.value()
-        } onCancel: {
-            operationTask.cancel()
-            timeoutTask.cancel()
-            Task { await race.finish(.cancelled) }
-        }
-        operationTask.cancel()
-        timeoutTask.cancel()
+        // Shared timeout race: synchronous cancellation claiming, bounded join
+        // of both children (accountStatusTimeout plus joinTimeout, 2s default),
+        // so a hung container call cannot pin enable.
+        let outcome: TimeoutRaceOutcome<CKAccountStatus> = await TimeoutRace.run(
+            accountStatusTimeout,
+            operation: { try await operation() }
+        )
         switch outcome {
-        case let .status(status): return status
-        case let .failure(error): throw error
-        case .timedOut: throw CloudSyncBoundaryError.accountStatusTimedOut
+        case let .success(status): return status
+        case let .failure(failure): throw failure.error
+        case .timeout: throw CloudSyncBoundaryError.accountStatusTimedOut
         case .cancelled: throw CancellationError()
         }
     }
@@ -331,11 +329,6 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
         await engine.cancelOperations()
     }
 
-    func deleteSubscription(withID subscriptionID: CKSubscription.ID) async throws {
-        guard let database = lock.withLock({ resources?.database }) else { return }
-        _ = try await database.deleteSubscription(withID: subscriptionID)
-    }
-
     func releaseEngine(_ handle: CloudKitEngineHandle) {
         lock.withLock { engines[handle] = nil }
     }
@@ -405,7 +398,10 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private var resourcesInitialized = false
     private var delegate: PingScopeCKSyncEngineDelegate?
     private var engineHandle: CloudKitEngineHandle?
+    private var uploadsAccepting = false
+    private var uploadGateGeneration: UInt = 0
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
+    private var zoneDeletionHandler: (@Sendable () async -> Void)?
     private var isHandlingAccountChange = false
     private var hasPendingAccountChange = false
 
@@ -442,6 +438,14 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         return availability
     }
 
+    public func accountIdentifier() async -> String? {
+        try? await engineHost.accountIdentifier()
+    }
+
+    public func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async {
+        zoneDeletionHandler = handler
+    }
+
     public func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?) async {
         accountChangeHandler = handler
         // Keep observing after opt-out so an account switch cannot leave the
@@ -453,6 +457,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
 
     public func start() async throws {
         guard engineHandle == nil else { return }
+        uploadGateGeneration &+= 1
+        let startGateGeneration = uploadGateGeneration
         try engineHost.prepareResources()
         resourcesInitialized = true
         let delegate = ensureDelegate()
@@ -505,66 +511,100 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             try await engineHost.fetchChanges(on: engineHandle)
             DebugLog.write("CloudKit engine startup finished fetching changes")
         } catch {
-            DebugLog.write("CloudKit engine startup failed: \(error)")
+            DebugLog.write("CloudKit engine startup failed: \(cloudSyncErrorSummary(error))")
             await engineHost.cancelOperations(on: engineHandle)
             engineHost.releaseEngine(engineHandle)
             // A newer start() may have installed its own handle while this
             // startup was suspended; only clear/deactivate if still ours.
             if self.engineHandle == engineHandle {
                 self.engineHandle = nil
+                uploadsAccepting = false
                 await delegate.setActive(false)
             }
             throw error
         }
+        if self.engineHandle == engineHandle, uploadGateGeneration == startGateGeneration {
+            uploadsAccepting = true
+        }
     }
 
     public func stop() async {
+        // Invalidate in-flight uploads synchronously before any teardown
+        // suspension so no new CloudKit handoff starts after opt-out.
+        uploadGateGeneration &+= 1
+        uploadsAccepting = false
         guard resourcesInitialized else { return }
         let completedDeferredCancellation: Bool
         if let delegate {
-            completedDeferredCancellation = await delegate.awaitDeferredCancellation()
+            // Bounded via the shared race: a hung engine cancellation must
+            // not hang disable or recovery forever. The 5s race timeout plus
+            // the bounded join (2s default) caps this at about 7s, then we
+            // proceed to cancelOperations and release.
+            let outcome = await TimeoutRace.run(.seconds(5)) {
+                await delegate.awaitDeferredCancellation()
+            }
+            switch outcome {
+            case .success(let completed):
+                completedDeferredCancellation = completed
+                if !completed {
+                    DebugLog.write("CloudKit deferred cancellation did not complete; proceeding with force cancel")
+                }
+            case .timeout:
+                completedDeferredCancellation = false
+                DebugLog.write("CloudKit deferred cancellation timed out; proceeding with force cancel")
+            case .cancelled:
+                completedDeferredCancellation = false
+                DebugLog.write("CloudKit deferred cancellation was cancelled; proceeding with force cancel")
+            case .failure(let failure):
+                completedDeferredCancellation = false
+                DebugLog.write(
+                    "CloudKit deferred cancellation failed: \(cloudSyncErrorSummary(failure.error)); proceeding with force cancel"
+                )
+            }
         } else {
             completedDeferredCancellation = false
         }
         if let engineHandle, !completedDeferredCancellation {
             await engineHost.cancelOperations(on: engineHandle)
         }
-        do {
-            try await tearDownSubscriptions()
-        } catch {
-            DebugLog.write("CloudKit subscription teardown failed: \(error.localizedDescription)")
-        }
+        // Never delete the CKDatabaseSubscription here: it is shared by
+        // every device on the iCloud account, and deleting it while another
+        // device still has sync enabled would stop prompt remote-change
+        // delivery for peers. Stopping this device's engine is sufficient;
+        // the subscription carries no history content and is inert without
+        // an active sync engine.
         if let engineHandle {
             engineHost.releaseEngine(engineHandle)
         }
         self.engineHandle = nil
         self.delegate = nil
+        uploadsAccepting = false
         resourcesInitialized = false
-    }
-
-    public func tearDownSubscriptions() async throws {
-        // Do not create CloudKit resources on the disabled path. If sync never
-        // started, there cannot be a PingScope-owned subscription to remove.
-        guard resourcesInitialized else { return }
-
-        do {
-            try await engineHost.deleteSubscription(withID: subscriptionID)
-        } catch let error as CKError where error.code == .unknownItem {
-            // Already absent is the idempotent success state.
-        }
     }
 
     public func upload(
         records: [CKRecord],
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
-        guard let engineHandle, let delegate,
+        guard uploadsAccepting,
+              let engineHandle, let delegate,
               await delegate.prepare(records: records, deletions: deletions),
+              uploadsAccepting,
               self.engineHandle == engineHandle,
               self.delegate === delegate else {
             throw CloudSyncBoundaryError.inactive
         }
         guard await delegate.stage(records: records),
+              uploadsAccepting,
+              self.engineHandle == engineHandle,
+              self.delegate === delegate else {
+            throw CloudSyncBoundaryError.inactive
+        }
+        let delegateStillActive = await delegate.isActive()
+        // No suspension between this final state check and handing the
+        // staged records to the engine.
+        guard delegateStillActive,
+              uploadsAccepting,
               self.engineHandle == engineHandle,
               self.delegate === delegate else {
             throw CloudSyncBoundaryError.inactive
@@ -589,6 +629,9 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             onAccountChange: { [weak self] in
                 Task.detached { await self?.accountDidChange() }
             },
+            onZoneDeleted: { [weak self] in
+                await self?.zoneDeletionHandler?()
+            },
             cancelSyncEngine: cancelSyncEngine
         )
         self.delegate = delegate
@@ -596,6 +639,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     }
 
     private func accountDidChange() async {
+        uploadGateGeneration &+= 1
+        uploadsAccepting = false
         hasPendingAccountChange = true
         guard !isHandlingAccountChange else { return }
         isHandlingAccountChange = true
@@ -772,12 +817,14 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     private let stateKey: String
     private let onRemoteChanges: CKSyncEngineBoundary.RemoteChangeHandler
     private let onAccountChange: @Sendable () -> Void
+    private let onZoneDeleted: @Sendable () async -> Void
     private let cancelSyncEngine: CKSyncEngineBoundary.SyncEngineCancellation
 
     init(
         stateKey: String,
         onRemoteChanges: @escaping CKSyncEngineBoundary.RemoteChangeHandler,
         onAccountChange: @escaping @Sendable () -> Void,
+        onZoneDeleted: @escaping @Sendable () async -> Void = {},
         cancelSyncEngine: @escaping CKSyncEngineBoundary.SyncEngineCancellation = {
             await $0.cancelOperations()
         }
@@ -785,6 +832,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         self.stateKey = stateKey
         self.onRemoteChanges = onRemoteChanges
         self.onAccountChange = onAccountChange
+        self.onZoneDeleted = onZoneDeleted
         self.cancelSyncEngine = cancelSyncEngine
     }
 
@@ -877,6 +925,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
                     .saveZone(CKRecordZone(zoneID: PingScopeCloudKitModel.zoneID))
                 ])
                 syncEngine.state.hasPendingUntrackedChanges = true
+                await onZoneDeleted()
             }
         default:
             break

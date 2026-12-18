@@ -39,14 +39,30 @@ public actor LiveMonitorBackgroundRuntime {
         let generation = stintGeneration
         self.expirationHandler = expirationHandler
 
-        activeTaskID = await client.beginBackgroundTask(named: "PingScope Live Monitor") { [weak self] in
+        let taskID = await client.beginBackgroundTask(named: "PingScope Live Monitor") { [weak self] in
             Task {
                 await self?.expire(ifGeneration: generation)
             }
         }
+        // Reentrancy guard: a concurrent begin() may have superseded this
+        // stint while the begin call was suspended. End the orphaned task
+        // immediately instead of leaking its ID (the generation-guarded
+        // expiration path would refuse to end it later).
+        guard generation == stintGeneration, activeTaskID == nil else {
+            if let taskID {
+                await client.endBackgroundTask(taskID)
+            }
+            return
+        }
+        activeTaskID = taskID
     }
 
     public func end() async {
+        // Invalidate any begin() still suspended in the client call: it
+        // would otherwise resume after we returned and install its task,
+        // leaving an active background task with nobody to end it (the
+        // generation guard in begin() then ends the orphan instead).
+        stintGeneration += 1
         guard let activeTaskID else {
             expirationHandler = nil
             return

@@ -14,6 +14,18 @@ public struct SharedHostStoreState: Equatable, Sendable {
         self.primaryHostID = primaryHostID
         self.selectedHostID = selectedHostID
     }
+
+    /// Shared sanitization rule: drop/sanitize invalid or duplicate hosts and
+    /// clear primary/selected IDs that no longer point at a retained host.
+    public func sanitized() -> SharedHostStoreState {
+        let hosts = HostConfig.sanitizedHosts(hosts)
+        let ids = Set(hosts.map(\.id))
+        return SharedHostStoreState(
+            hosts: hosts,
+            primaryHostID: primaryHostID.flatMap { ids.contains($0) ? $0 : nil },
+            selectedHostID: selectedHostID.flatMap { ids.contains($0) ? $0 : nil }
+        )
+    }
 }
 
 public enum SharedHostStoreReconciliation {
@@ -135,6 +147,37 @@ public struct SharedHostStoreLoadResult: Equatable, Sendable {
 public protocol SharedHostStoring: Sendable {
     func load() -> SharedHostStoreLoadResult
     func save(_ state: SharedHostStoreState) throws
+    /// Monotonic store write revision used to distinguish an untouched host
+    /// list from an edit that changed values and reverted to the same state.
+    func revision() -> UInt64
+    func hostRevision(_ id: UUID) -> UInt64
+    func save(_ state: SharedHostStoreState, ifHostListMatches expectedHosts: [HostConfig]) throws -> Bool
+    func save(
+        _ state: SharedHostStoreState,
+        ifHostListMatches expectedHosts: [HostConfig],
+        matchingRevision expectedRevision: UInt64
+    ) throws -> Bool
+}
+
+public extension SharedHostStoring {
+    func revision() -> UInt64 { 0 }
+    func hostRevision(_ id: UUID) -> UInt64 { 0 }
+
+    func save(_ state: SharedHostStoreState, ifHostListMatches expectedHosts: [HostConfig]) throws -> Bool {
+        let currentHosts = load().state.map { HostConfig.sanitizedHosts($0.hosts) } ?? []
+        guard currentHosts == HostConfig.sanitizedHosts(expectedHosts) else { return false }
+        try save(state)
+        return true
+    }
+
+    func save(
+        _ state: SharedHostStoreState,
+        ifHostListMatches expectedHosts: [HostConfig],
+        matchingRevision expectedRevision: UInt64
+    ) throws -> Bool {
+        guard revision() == expectedRevision else { return false }
+        return try save(state, ifHostListMatches: expectedHosts)
+    }
 }
 
 /// UserDefaults persistence shared by both applications.
@@ -159,6 +202,24 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
         self.legacyPlatform = legacyPlatform
     }
 
+    private static let revisionDefaultsKey = "PingScope.SharedHostStore.Revision"
+
+    private static let hostRevisionsDefaultsKey = "PingScope.SharedHostStore.HostRevisions"
+
+    public func revision() -> UInt64 {
+        Self.atomicCoordinator.withLock {
+            UInt64(max(0, defaults.integer(forKey: Self.revisionDefaultsKey)))
+        }
+    }
+
+    public func hostRevision(_ id: UUID) -> UInt64 {
+        Self.atomicCoordinator.withLock {
+            let raw = defaults.dictionary(forKey: Self.hostRevisionsDefaultsKey) ?? [:]
+            let value = (raw[id.uuidString] as? NSNumber)?.intValue ?? (raw[id.uuidString] as? Int) ?? 0
+            return UInt64(max(0, value))
+        }
+    }
+
     public func load() -> SharedHostStoreLoadResult {
         Self.atomicCoordinator.withLock {
             let result = loadUnlocked()
@@ -170,7 +231,7 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
     public func save(_ desiredState: SharedHostStoreState) throws {
         try Self.atomicCoordinator.withLock {
             let latest = loadUnlocked()
-            let resolvedState = if let baseline = lastObservedState, let latestState = latest.state {
+            var resolvedState = if let baseline = lastObservedState, let latestState = latest.state {
                 SharedHostStoreReconciliation.mergingLocalChanges(
                     from: baseline,
                     desired: desiredState,
@@ -181,6 +242,10 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
                 // delta to merge. Preserve save()'s whole-state semantics.
                 desiredState
             }
+            // Sanitize in the store itself, so no caller (even one that
+            // never loaded first) can persist duplicate IDs, invalid hosts,
+            // or selections pointing at missing hosts.
+            resolvedState = resolvedState.sanitized()
             do {
                 try saveUnlocked(resolvedState)
             } catch {
@@ -191,6 +256,59 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
                 throw error
             }
             lastObservedState = resolvedState
+        }
+    }
+
+    /// Atomically saves `desiredState` only when the shared host list still
+    /// equals `expectedHosts`, serialized against every other shared-store
+    /// load/save in this process. Used by legacy recovery so a concurrent
+    /// CloudKit host write between the check and save is never overwritten.
+    /// Returns false (leaving state and markers untouched) when hosts changed.
+    @discardableResult
+    public func save(
+        _ desiredState: SharedHostStoreState,
+        ifHostListMatches expectedHosts: [HostConfig]
+    ) throws -> Bool {
+        try Self.atomicCoordinator.withLock {
+            let latest = loadUnlocked()
+            let currentHosts = latest.state.map { HostConfig.sanitizedHosts($0.hosts) } ?? []
+            guard currentHosts == HostConfig.sanitizedHosts(expectedHosts) else {
+                return false
+            }
+            let resolvedState = desiredState.sanitized()
+            do {
+                try saveUnlocked(resolvedState)
+            } catch {
+                lastObservedState = resolvedState
+                throw error
+            }
+            lastObservedState = resolvedState
+            return true
+        }
+    }
+
+    @discardableResult
+    public func save(
+        _ desiredState: SharedHostStoreState,
+        ifHostListMatches expectedHosts: [HostConfig],
+        matchingRevision expectedRevision: UInt64
+    ) throws -> Bool {
+        try Self.atomicCoordinator.withLock {
+            let latest = loadUnlocked()
+            let currentHosts = latest.state.map { HostConfig.sanitizedHosts($0.hosts) } ?? []
+            guard currentHosts == HostConfig.sanitizedHosts(expectedHosts),
+                  UInt64(max(0, defaults.integer(forKey: Self.revisionDefaultsKey))) == expectedRevision else {
+                return false
+            }
+            let resolvedState = desiredState.sanitized()
+            do {
+                try saveUnlocked(resolvedState)
+            } catch {
+                lastObservedState = resolvedState
+                throw error
+            }
+            lastObservedState = resolvedState
+            return true
         }
     }
 
@@ -227,6 +345,7 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
     }
 
     private func saveUnlocked(_ state: SharedHostStoreState) throws {
+        let previousState = loadUnlocked().state
         let sharedData = try SharedHostStoreCodec.encode(state)
         defaults.set(sharedData, forKey: SharedHostStoreKeys.current)
 
@@ -238,6 +357,20 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
         case .iOS:
             defaults.set(state.selectedHostID?.uuidString, forKey: SharedHostStoreKeys.iOSSelectedHostID)
         }
+        let nextRevision = defaults.integer(forKey: Self.revisionDefaultsKey) &+ 1
+        defaults.set(nextRevision, forKey: Self.revisionDefaultsKey)
+        let previousByID = Dictionary(
+            uniqueKeysWithValues: HostConfig.sanitizedHosts(previousState?.hosts ?? []).map { ($0.id, $0) }
+        )
+        let rawRevisions = defaults.dictionary(forKey: Self.hostRevisionsDefaultsKey) ?? [:]
+        var hostRevisions = rawRevisions.compactMapValues { value in
+            (value as? NSNumber)?.intValue ?? (value as? Int)
+        }
+        for host in state.hosts where previousByID[host.id] != host {
+            let key = host.id.uuidString
+            hostRevisions[key] = (hostRevisions[key] ?? 0) &+ 1
+        }
+        defaults.set(hostRevisions, forKey: Self.hostRevisionsDefaultsKey)
     }
 
     private var legacyHostsKey: String {

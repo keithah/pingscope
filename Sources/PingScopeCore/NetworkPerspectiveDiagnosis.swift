@@ -136,7 +136,16 @@ public struct NetworkPerspectiveDiagnoser: Sendable {
             degraded.reserveCapacity(observed.count)
             healthy.reserveCapacity(observed.count)
             for host in observed {
-                switch host.health.status {
+                // HTTP 5xx responses prove the network path is reachable;
+                // they are service failures, not connectivity-path failures.
+                // Exclude HTTP 5xx and non-HTTP responses at any status
+                // (.degraded before the down threshold as well as .down); they
+                // prove the network path is reachable.
+                let failureReason = host.health.latestResult?.failureReason
+                let status: HealthStatus = (failureReason == .httpError || failureReason == .nonHTTPResponse)
+                    ? .healthy
+                    : host.health.status
+                switch status {
                 case .down:
                     down.append(host)
                 case .degraded:
@@ -237,8 +246,8 @@ public struct NetworkPerspectiveDiagnoser: Sendable {
         if downSummaries.isEmpty {
             let degradedSummaries = summaries.filter(\.hasDegraded)
             if degradedSummaries.isEmpty {
-                let healthyCount = observed.reduce(0) { count, host in
-                    count + (host.health.status == .healthy ? 1 : 0)
+                let healthyCount = summaries.reduce(0) { count, summary in
+                    count + summary.healthy.count
                 }
                 return NetworkPerspectiveDiagnosis(
                     scope: .allReachable,

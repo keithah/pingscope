@@ -44,11 +44,14 @@ guard let defaults = UserDefaults(suiteName: suite) else {
 }
 let fresh = defaults.data(forKey: "PingScopeWidgetSnapshot")?.count ?? 0
 let legacy = defaults.data(forKey: "widgetData")?.count ?? 0
+// The current snapshot is what the widget, controls and Live Activity
+// read; the legacy mirror is still written on every save and used as the
+// widget fallback. Both must be present in a current QA run.
 guard fresh > 0 else {
   fatalError("PingScopeWidgetSnapshot missing or empty")
 }
 guard legacy > 0 else {
-  fatalError("legacy widgetData missing or empty")
+  fatalError("legacy widgetData mirror missing or empty")
 }
 print("Widget defaults: PingScopeWidgetSnapshot=\(fresh) bytes widgetData=\(legacy) bytes")
 '

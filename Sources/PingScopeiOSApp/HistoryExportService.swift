@@ -26,7 +26,10 @@ final class HistoryExportService: HistoryExportServicing {
         fileManager: FileManager = .default,
         temporaryDirectory: URL = FileManager.default.temporaryDirectory
     ) {
-        self.structuredExporter = structuredExporter ?? HistoryStructuredExportService()
+        self.structuredExporter = structuredExporter ?? HistoryStructuredExportService(
+            fileManager: fileManager,
+            temporaryDirectory: temporaryDirectory
+        )
         self.reportFileLifecycle = HistoryReportFileLifecycle(
             fileManager: fileManager,
             temporaryDirectory: temporaryDirectory

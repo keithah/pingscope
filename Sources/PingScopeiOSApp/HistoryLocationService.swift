@@ -115,7 +115,9 @@ final class HistoryLocationService {
             enabled: taggingEnabled,
             authorized: authorization == .whenInUse || authorization == .always
         )
-        controller?.perform(commands)
+        let updatesActive = stateMachine.policy.updatesActive
+        controller?.perform(commands, clearsFixOnStop: !updatesActive)
+        snapshotStore.updateLocationUpdatesActive(updatesActive)
         onStatusChange?(statusText())
         if authorization != previousAuthorization {
             onAuthorizationChange?(authorization)
@@ -132,6 +134,8 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
 
     private let manager = CLLocationManager()
     private let snapshotStore: PingScopeIOSHistoryLocationSnapshotStore
+    private var configuredDistanceFilter: CLLocationDistance = kCLDistanceFilterNone
+    private var restoreDistanceFilterAfterFreshFix = false
 
     init(snapshotStore: PingScopeIOSHistoryLocationSnapshotStore) {
         self.snapshotStore = snapshotStore
@@ -152,7 +156,8 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
         }
     }
 
-    func perform(_ commands: [PingScopeIOSHistoryLocationCommand]) {
+    func perform(_ commands: [PingScopeIOSHistoryLocationCommand], clearsFixOnStop: Bool) {
+        var endedUpdatesSession = false
         for command in commands {
             switch command {
             case .requestWhenInUseAuthorization:
@@ -163,25 +168,69 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
                 switch accuracy {
                 case .tagging:
                     manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-                    manager.distanceFilter = 50
+                    applyConfiguredDistanceFilter(50)
                 case .keepAlive:
                     manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-                    manager.distanceFilter = 1_000
+                    applyConfiguredDistanceFilter(1_000)
                 }
             case let .setBackgroundUpdates(isEnabled):
                 manager.allowsBackgroundLocationUpdates = isEnabled
                 manager.showsBackgroundLocationIndicator = isEnabled
             case .startUpdatingLocation:
+                let startsNewSession = snapshotStore.currentLocationUpdatesSessionStarted() == nil || endedUpdatesSession
+                if startsNewSession {
+                    snapshotStore.markLocationUpdatesSessionStarted(Date())
+                    prepareFreshFixForNewSession()
+                }
                 isRunning = true
                 manager.startUpdatingLocation()
             case .startMonitoringSignificantLocationChanges:
+                let startsNewSession = snapshotStore.currentLocationUpdatesSessionStarted() == nil || endedUpdatesSession
+                if startsNewSession {
+                    snapshotStore.markLocationUpdatesSessionStarted(Date())
+                    prepareFreshFixForNewSession()
+                }
                 isRunning = true
                 manager.startMonitoringSignificantLocationChanges()
             case .stopUpdatingLocation:
                 isRunning = false
                 manager.stopUpdatingLocation()
                 manager.stopMonitoringSignificantLocationChanges()
+                if clearsFixOnStop {
+                    // A fix from a stopped stream may be from another place by
+                    // the next session; drop it so it cannot tag new samples.
+                    // Accuracy reconfiguration stops+restarts while updates
+                    // remain active and keeps the last confirmed fix.
+                    snapshotStore.updateFix(nil, timestamp: nil)
+                    snapshotStore.clearLocationUpdatesSessionStarted()
+                    restoreDistanceFilterAfterFreshFix = false
+                    manager.distanceFilter = configuredDistanceFilter
+                    endedUpdatesSession = true
+                }
             }
+        }
+    }
+
+    private func applyConfiguredDistanceFilter(_ distance: CLLocationDistance) {
+        configuredDistanceFilter = distance
+        // While a new session is waiting for its first fix, keep the manager
+        // at kCLDistanceFilterNone; the restore path applies this configured
+        // value once that fix arrives.
+        if !restoreDistanceFilterAfterFreshFix {
+            manager.distanceFilter = distance
+        }
+    }
+
+    private func prepareFreshFixForNewSession() {
+        // A new session clears the stored fix; with the normal distance filter
+        // Core Location may deliver nothing while stationary. Start the new
+        // session with no distance filter so the first current fix arrives,
+        // then restore the configured filter after accepting that fix.
+        if manager.distanceFilter != kCLDistanceFilterNone {
+            manager.distanceFilter = kCLDistanceFilterNone
+            restoreDistanceFilterAfterFreshFix = true
+        } else {
+            restoreDistanceFilterAfterFreshFix = false
         }
     }
 
@@ -195,25 +244,59 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        let candidates = locations.map { location in
+        let sessionStart = snapshotStore.currentLocationUpdatesSessionStarted()
+        let rawCandidates = locations.map { location in
             PingScopeIOSHistoryLocationFixCandidate(
                 latitude: location.coordinate.latitude,
                 longitude: location.coordinate.longitude,
-                horizontalAccuracy: location.horizontalAccuracy
+                horizontalAccuracy: location.horizontalAccuracy,
+                timestamp: location.timestamp
             )
         }
-        let previous = snapshotStore.snapshot().fix
-        let fix = PingScopeIOSHistoryLocationFixReducer.latestValidFix(
-            from: candidates,
-            preserving: previous
+        let candidates = PingScopeIOSHistoryLocationFixReducer.sessionCandidates(
+            rawCandidates,
+            sessionStartedAt: sessionStart
         )
-        snapshotStore.updateFix(fix)
+        if !candidates.isEmpty, let expectedSessionStart = sessionStart {
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.restoreDistanceFilterAfterFreshFix,
+                      self.snapshotStore.currentLocationUpdatesSessionStarted() == expectedSessionStart else {
+                    return
+                }
+                self.restoreDistanceFilterAfterFreshFix = false
+                self.manager.distanceFilter = self.configuredDistanceFilter
+            }
+        }
+        let current = snapshotStore.snapshot()
+        let resolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+            from: candidates,
+            preserving: current.fix,
+            preservingTimestamp: current.fixTimestamp
+        )
+        snapshotStore.updateFix(resolved.fix, timestamp: resolved.timestamp)
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         let message = error.localizedDescription
+        let errorRevision = snapshotStore.currentFixUpdateRevision()
         Task { @MainActor [weak self] in
-            self?.onError?("Location keep alive error: \(message)")
+            guard let self else { return }
+            // Compare delivery revisions, not CoreLocation measurement times:
+            // a valid fix delivered after this error callback must survive it.
+            if self.snapshotStore.currentFixUpdateRevision() != errorRevision {
+                self.onError?("Location keep alive error: \(message)")
+                return
+            }
+            self.snapshotStore.updateFix(nil, timestamp: nil)
+            if self.isRunning, !self.restoreDistanceFilterAfterFreshFix {
+                // An acquisition error invalidates the delivered fix, but the
+                // distance filter still measures from the old location; rearm
+                // fresh-fix mode so a replacement can arrive while stationary.
+                self.manager.distanceFilter = kCLDistanceFilterNone
+                self.restoreDistanceFilterAfterFreshFix = true
+            }
+            self.onError?("Location keep alive error: \(message)")
         }
     }
 }

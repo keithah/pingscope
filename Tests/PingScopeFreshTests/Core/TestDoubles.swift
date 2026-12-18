@@ -46,6 +46,13 @@ final class ManualClock: Clock, @unchecked Sendable {
 
     var minimumResolution: Duration { .zero }
 
+    var durationUntilNextSleepDeadline: Duration? {
+        lock.withLock {
+            guard let deadline = sleepers.map(\.deadline).min() else { return nil }
+            return currentInstant.duration(to: deadline)
+        }
+    }
+
     func sleep(until deadline: Instant, tolerance: Duration?) async throws {
         let id = UUID()
         try await withTaskCancellationHandler {

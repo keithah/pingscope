@@ -16,6 +16,7 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         XCTAssertEqual(PingScopeCloudKitModel.PingSampleField.timestamp, "timestamp")
         XCTAssertEqual(PingScopeCloudKitModel.PingSampleField.latencyMilliseconds, "latencyMs")
         XCTAssertEqual(PingScopeCloudKitModel.PingSampleField.failureReason, "failureReason")
+        XCTAssertEqual(PingScopeCloudKitModel.PingSampleField.failureReasonDetail, "failureReasonDetail")
         XCTAssertEqual(PingScopeCloudKitModel.PingSampleField.metadataNote, "metadataNote")
         XCTAssertEqual(PingScopeCloudKitModel.PingSampleField.metadataJSON, "metadataJSON")
         XCTAssertEqual(PingScopeCloudKitModel.PingSampleField.latitude, "latitude")
@@ -66,6 +67,34 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         XCTAssertEqual(record.recordID.recordName, sample.id.uuidString)
         XCTAssertEqual(record.recordID.zoneID, PingScopeCloudKitModel.zoneID)
         XCTAssertEqual(decoded, sample)
+    }
+
+    func testNewFailureReasonsUseLegacyCloudKitWireValueAndKeepNoteDetail() throws {
+        let sample = PingResult.failure(
+            hostID: UUID(),
+            reason: .httpError,
+            metadata: ProbeMetadata(note: "HTTP 500 response")
+        )
+
+        let record = PingSampleRecordMapper.record(from: sample)
+
+        XCTAssertEqual(
+            record[PingScopeCloudKitModel.PingSampleField.failureReason] as? String,
+            FailureReason.unknown.rawValue,
+            "older CloudKit peers must decode the wire value they know"
+        )
+        XCTAssertEqual(
+            record[PingScopeCloudKitModel.PingSampleField.failureReasonDetail] as? String,
+            FailureReason.httpError.rawValue,
+            "current peers recover the specific reason from the detail field"
+        )
+        XCTAssertEqual(
+            record[PingScopeCloudKitModel.PingSampleField.metadataNote] as? String,
+            "HTTP 500 response"
+        )
+        let decoded = try XCTUnwrap(PingSampleRecordMapper.pingResult(from: record))
+        XCTAssertEqual(decoded.failureReason, .httpError)
+        XCTAssertEqual(decoded.metadata.note, "HTTP 500 response")
     }
 
     func testPingSampleRoundTripsUnlocatedSample() throws {
@@ -160,7 +189,7 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         XCTAssertNil(decoded.location)
     }
 
-    func testPingSampleDecodeUsesDefaultsForPartialRecord() throws {
+    func testPingSampleDecodeRejectsPartialRecordMissingCoreFields() throws {
         let id = UUID()
         let hostID = UUID()
         let timestamp = Date(timeIntervalSince1970: 6_000)
@@ -171,12 +200,18 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         record[PingScopeCloudKitModel.PingSampleField.hostID] = hostID.uuidString as CKRecordValue
         record[PingScopeCloudKitModel.PingSampleField.timestamp] = timestamp as CKRecordValue
 
+        // Missing address/method (core fields every writer emits): reject
+        // instead of fabricating a TCP sample at an empty address.
+        XCTAssertNil(PingSampleRecordMapper.pingResult(from: record))
+
+        record[PingScopeCloudKitModel.PingSampleField.address] = "example.com" as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.method] = PingMethod.tcp.rawValue as CKRecordValue
         let decoded = try XCTUnwrap(PingSampleRecordMapper.pingResult(from: record))
 
         XCTAssertEqual(decoded.id, id)
         XCTAssertEqual(decoded.hostID, hostID)
         XCTAssertEqual(decoded.timestamp, timestamp)
-        XCTAssertEqual(decoded.address, "")
+        XCTAssertEqual(decoded.address, "example.com")
         XCTAssertEqual(decoded.method, .tcp)
         XCTAssertNil(decoded.port)
         XCTAssertNil(decoded.latency)
@@ -186,6 +221,41 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         XCTAssertNil(decoded.networkInterface)
         XCTAssertNil(decoded.networkName)
         XCTAssertFalse(decoded.isVPN)
+    }
+
+    func testPingSampleDecodeKeepsSamplesWithUnknownEnumValues() throws {
+        let id = UUID()
+        let record = CKRecord(
+            recordType: PingScopeCloudKitModel.RecordType.pingSample,
+            recordID: CKRecord.ID(recordName: id.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        )
+        record[PingScopeCloudKitModel.PingSampleField.hostID] = UUID().uuidString as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.timestamp] = Date(timeIntervalSince1970: 6_000) as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.address] = "example.com" as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.method] = "carrier-pigeon" as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.failureReason] = "exploded" as CKRecordValue
+        let decoded = try XCTUnwrap(
+            PingSampleRecordMapper.pingResult(from: record),
+            "a newer build's unknown method/failure reason must not drop the fetched sample"
+        )
+        XCTAssertEqual(decoded.method, .tcp)
+        XCTAssertEqual(decoded.preservedForeignMethodRawValue, "carrier-pigeon")
+        XCTAssertEqual(decoded.methodRawValue, "carrier-pigeon")
+        XCTAssertEqual(decoded.failureReason, .unknown)
+        XCTAssertEqual(decoded.preservedForeignFailureReasonRawValue, "exploded")
+        XCTAssertEqual(decoded.failureReasonRawValue, "exploded")
+        XCTAssertFalse(decoded.isSuccess, "an unknown failure reason must stay a failure, not become a success")
+        let reencoded = PingSampleRecordMapper.record(from: decoded)
+        XCTAssertEqual(
+            reencoded[PingScopeCloudKitModel.PingSampleField.method] as? String,
+            "carrier-pigeon",
+            "re-uploading a fetched sample must preserve the newer build's raw method"
+        )
+        XCTAssertEqual(
+            reencoded[PingScopeCloudKitModel.PingSampleField.failureReason] as? String,
+            "exploded",
+            "re-uploading a fetched sample must preserve the newer build's raw failure reason"
+        )
     }
 
     func testPingSampleDecodeRejectsMissingRequiredFields() {
@@ -252,7 +322,10 @@ final class CloudSyncRecordMapperTests: XCTestCase {
 
         let record = try MonitoredHostRecordMapper.record(from: host, modifiedAt: .now)
         let decoded = try XCTUnwrap(MonitoredHostRecordMapper.monitoredHost(from: record))
-        XCTAssertEqual(decoded.config.thresholds.degradedMilliseconds, 1)
+        XCTAssertEqual(
+            decoded.config.thresholds.degradedMilliseconds,
+            LatencyThresholds.defaults.degradedMilliseconds
+        )
         XCTAssertEqual(decoded.config.thresholds.downAfterFailures, 3)
     }
 
