@@ -634,12 +634,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Windows that can hold keyboard focus. The overlay is key-capable
-    /// (keyboard access to its controls), so it counts too: otherwise closing
-    /// the status popover after the user clicks the overlay would treat the
-    /// overlay as "no other window" and hand focus back to the previous app.
+    /// Windows that can hold keyboard focus. The overlay blocks focus
+    /// restoration only while it is the key window: a passive visible overlay
+    /// did not take focus, so closing the popover should still hand it back.
     private var hasVisiblePrimaryWindow: Bool {
-        overlayController?.window?.isVisible == true
+        overlayController?.window?.isKeyWindow == true
             || detachedPopoverWindow?.isVisible == true
             || settingsWindowController?.window?.isVisible == true
             || historyWindowController?.window?.isVisible == true

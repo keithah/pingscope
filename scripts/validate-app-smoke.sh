@@ -143,6 +143,10 @@ restore_smoke_state() {
       fi
       sleep 0.1
     done
+    if pgrep -x PingScope >/dev/null 2>&1; then
+      echo "WARN: PingScope still running; debug-log restore skipped; backup kept at ${PINGSCOPE_SMOKE_LOG_BACKUP}" >&2
+      return 0
+    fi
     if cp "$PINGSCOPE_SMOKE_LOG_BACKUP" "$LOG_PATH" 2>/dev/null; then
       rm -f "$PINGSCOPE_SMOKE_LOG_BACKUP"
     else

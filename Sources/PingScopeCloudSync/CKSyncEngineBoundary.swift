@@ -381,6 +381,9 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private let onRemoteChanges: RemoteChangeHandler
     private let cancelSyncEngine: SyncEngineCancellation
     private var resourcesInitialized = false
+    /// True while a PingScope subscription may still exist on the server,
+    /// including after a failed teardown; retries keep using this flag.
+    private var subscriptionTeardownPending = false
     private var delegate: PingScopeCKSyncEngineDelegate?
     private var engineHandle: CloudKitEngineHandle?
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
@@ -455,6 +458,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             )
         }
         self.engineHandle = engineHandle
+        subscriptionTeardownPending = true
 
         engineHost.addPendingDatabaseChanges([
             .saveZone(CKRecordZone(zoneID: PingScopeCloudKitModel.zoneID))
@@ -497,7 +501,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     }
 
     public func stop() async {
-        guard resourcesInitialized else { return }
+        guard resourcesInitialized || subscriptionTeardownPending else { return }
         let completedDeferredCancellation: Bool
         if let delegate {
             // Bounded via the shared race: a hung engine cancellation must
@@ -547,12 +551,14 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     public func tearDownSubscriptions() async throws {
         // Do not create CloudKit resources on the disabled path. If sync never
         // started, there cannot be a PingScope-owned subscription to remove.
-        guard resourcesInitialized else { return }
+        guard subscriptionTeardownPending else { return }
 
         do {
             try await engineHost.deleteSubscription(withID: subscriptionID)
+            subscriptionTeardownPending = false
         } catch let error as CKError where error.code == .unknownItem {
             // Already absent is the idempotent success state.
+            subscriptionTeardownPending = false
         }
     }
 
@@ -667,11 +673,13 @@ actor PingScopeCKSyncEngineDelegateState {
         stagedRecords[id] != nil
     }
 
-    /// Partitions pendings into kept vs unstaged saves. Runs as one actor
-    /// call with no suspension inside, so a concurrent stage() cannot slip
-    /// a freshly staged record into the removal set between check and use.
+    /// Partitions pendings into kept vs unstaged saves and optionally removes
+    /// the unstaged ones while the actor is still isolated. A concurrent
+    /// stage() cannot slip a freshly staged record into the removal set
+    /// between the check and the engine-state removal.
     func partitionPendingSaves(
-        _ pending: [CKSyncEngine.PendingRecordZoneChange]
+        _ pending: [CKSyncEngine.PendingRecordZoneChange],
+        removeUnstaged: (@Sendable ([CKSyncEngine.PendingRecordZoneChange]) -> Void)? = nil
     ) -> (kept: [CKSyncEngine.PendingRecordZoneChange], unstagedSaves: [CKSyncEngine.PendingRecordZoneChange]) {
         var kept: [CKSyncEngine.PendingRecordZoneChange] = []
         var unstagedSaves: [CKSyncEngine.PendingRecordZoneChange] = []
@@ -686,6 +694,9 @@ actor PingScopeCKSyncEngineDelegateState {
             default:
                 kept.append(change)
             }
+        }
+        if let removeUnstaged, !unstagedSaves.isEmpty {
+            removeUnstaged(unstagedSaves)
         }
         return (kept, unstagedSaves)
     }
@@ -766,6 +777,17 @@ actor PingScopeCKSyncEngineDelegateState {
             failedRecordSaves.count,
             failedDeletions.count
         )
+    }
+}
+
+/// Lets the delegate-state actor remove unstaged restored pendings from the
+/// engine while the actor lock is held, so a concurrent stage/upload cannot
+/// register a fresh save between the check and the removal.
+private struct CKSyncEngineStateRemover: @unchecked Sendable {
+    let state: CKSyncEngine.State
+
+    func remove(_ changes: [CKSyncEngine.PendingRecordZoneChange]) {
+        state.remove(pendingRecordZoneChanges: changes)
     }
 }
 
@@ -897,9 +919,11 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         // samples, host re-upload, pending-deletion tombstones) re-adds
         // them with fresh records on the next drain. Delete pendings need
         // no record and are always kept.
-        let (kept, unstaged) = await state.partitionPendingSaves(pending)
+        let remover = CKSyncEngineStateRemover(state: syncEngine.state)
+        let (kept, unstaged) = await state.partitionPendingSaves(pending) { changes in
+            remover.remove(changes)
+        }
         if !unstaged.isEmpty {
-            syncEngine.state.remove(pendingRecordZoneChanges: unstaged)
             DebugLog.write("CloudKit dropped \(unstaged.count) unstaged restored pending save(s); service outbox will re-add")
         }
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: kept) { [state] recordID in

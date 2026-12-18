@@ -42,6 +42,8 @@ final class MacPowerActivityMonitorTests: XCTestCase {
         XCTAssertTrue(settings.contains("updatePowerMonitorUIVisibility()"))
         XCTAssertTrue(history.contains("updatePowerMonitorUIVisibility()"))
         XCTAssertTrue(update.contains("|| hasVisiblePrimaryWindow"))
+        XCTAssertTrue(update.contains("overlayController?.window?.isKeyWindow == true"))
+        XCTAssertFalse(update.contains("overlayController?.window?.isVisible == true\n            || detachedPopoverWindow"))
         XCTAssertTrue(update.contains("settingsWindowController?.window?.isVisible == true"))
         XCTAssertTrue(update.contains("historyWindowController?.window?.isVisible == true"))
     }

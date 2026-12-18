@@ -31,6 +31,9 @@ public enum TimeoutRace {
         _ duration: Duration,
         operation: @escaping @Sendable () async throws -> Value
     ) async -> TimeoutRaceOutcome<Value> {
+        if Task.isCancelled {
+            return .cancelled
+        }
         let race = SynchronousFirstResult<TimeoutRaceOutcome<Value>>()
         let operationTask = BoundedTaskLifetime {
             do {

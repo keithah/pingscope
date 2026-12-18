@@ -133,13 +133,12 @@ final class HostConfigPersistence {
             return nil
         }
         lastPersistedHostState = hostState
-        // One-time migration gate: the FIRST successful save latches it,
-        // whether or not this launch carried a legacy host to migrate (a
-        // host synced from another device was already migrated there; a
-        // legacy shape deliberately re-added later must stay as configured).
-        // A save that still carries the legacy host leaves the gate open, so
-        // the next launch's migration run rewrites it to HTTPS; the gate
-        // latches only once no legacy-shape host remains.
+        // One-time migration gate: the first successful save with no
+        // legacy-shape host latches it (a host synced from another device
+        // was already migrated there; a legacy host deliberately re-added
+        // later must stay as configured). A save that still carries a legacy
+        // host leaves the gate open, so the next launch's migration run
+        // rewrites it to HTTPS; the gate latches only once none remain.
         if !defaults.bool(forKey: Self.cloudflareMigrationKey),
            !HostConfigMigrator().requiresMigration(resolved.hosts) {
             defaults.set(true, forKey: Self.cloudflareMigrationKey)

@@ -63,6 +63,13 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             )
 
             XCTAssertEqual(versions.count, 1, "a later local edit must upload")
+            let storedRemoteValue = await registry.modifiedAt(for: id)
+            let storedRemote = try XCTUnwrap(storedRemoteValue)
+            XCTAssertGreaterThan(
+                versions[0].modifiedAt,
+                storedRemote,
+                "the local edit must out-rank the retained peer version on other devices"
+            )
         }
     }
 
@@ -109,6 +116,11 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             300,
             "a stored timestamp a year ahead must not survive the load clamp"
         )
+        XCTAssertGreaterThan(
+            stored.timeIntervalSinceNow,
+            250,
+            "supported peer-clock skew must keep its ordering across restart"
+        )
         // And the local edit uploads: nothing was accepted this launch, so
         // no accept-time guard can hold it back.
         let versions = await registry.changedVersions(for: [host], modifiedAt: Date())
@@ -135,6 +147,48 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName)
         let reloadedValue = await reloaded.modifiedAt(for: remote.id)
         XCTAssertLessThanOrEqual(try XCTUnwrap(reloadedValue).timeIntervalSinceNow, 300)
+    }
+
+    func testFarFutureRemoteTimestampIsClampedAtAcceptance() async throws {
+        try await withRegistry { registry in
+            let id = UUID()
+            let first = HostConfig(id: id, displayName: "Remote 1", address: "1.1.1.1")
+            let second = HostConfig(id: id, displayName: "Remote 2", address: "1.1.1.1")
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: first, modifiedAt: Date().addingTimeInterval(60 * 60 * 24))],
+                confirmingDeletions: []
+            )
+            let storedValue = await registry.modifiedAt(for: id)
+            let stored = try XCTUnwrap(storedValue)
+            XCTAssertLessThanOrEqual(stored.timeIntervalSinceNow, 301)
+
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: second, modifiedAt: Date().addingTimeInterval(400))],
+                confirmingDeletions: []
+            )
+            let storedConfig = await registry.config(for: id)
+            XCTAssertEqual(
+                storedConfig?.displayName,
+                "Remote 2",
+                "a later remote edit must be accepted after an out-of-range timestamp is clamped"
+            )
+        }
+    }
+
+    func testInitialSnapshotCapturedBeforeRemoteAcceptanceSkipsStaleHost() async throws {
+        try await withRegistry { registry in
+            let id = UUID()
+            let remote = HostConfig(id: id, displayName: "Remote DNS", address: "1.1.1.1")
+            let local = HostConfig(id: id, displayName: "Local DNS", address: "1.1.1.1")
+            let capturedAt = Date().addingTimeInterval(-1)
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(120))],
+                confirmingDeletions: []
+            )
+
+            let initial = await registry.initialVersions(for: [local], capturedAt: capturedAt)
+            XCTAssertTrue(initial.isEmpty, "a host snapshot older than the remote accept must not upload")
+        }
     }
 
     func testFarFutureRemoteVersionsKeepOrderingForConflictResolution() async throws {

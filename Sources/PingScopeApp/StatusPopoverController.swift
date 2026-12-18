@@ -114,7 +114,9 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         // Never orphan a previously shown popover (e.g. status-item popover
         // open, then overlay graph click calls show() directly).
         if let popover {
-            popover.performClose(nil)
+            if !popover.isDetached {
+                popover.performClose(nil)
+            }
             self.popover = nil
             outsideClickMonitor.stop()
         }
@@ -184,6 +186,18 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidDetach(_ popover: NSPopover) {
+        finishDetach()
+    }
+
+    func detachableWindow(for popover: NSPopover) -> NSWindow? {
+        guard let window = makeDetachedWindow() else { return nil }
+        // AppKit does not call popoverDidDetach when it uses a replacement
+        // window supplied here, so run the same cleanup on this path too.
+        finishDetach()
+        return window
+    }
+
+    private func finishDetach() {
         DebugLog.write("menu popover detached to window")
         // The detached window is the user's to manage; the outside-click
         // monitor targets the popover presentation and must not keep
@@ -195,9 +209,5 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         // would steal focus from whatever the user is doing now).
         applicationBeforePopover = nil
         onVisibilityChange()
-    }
-
-    func detachableWindow(for popover: NSPopover) -> NSWindow? {
-        makeDetachedWindow()
     }
 }

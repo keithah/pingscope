@@ -118,9 +118,9 @@ extension PingScopeModel {
         let isExisting = snapshot.hosts.contains { $0.id == starlinkHost.id }
         DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
         // Deliberately no loadDraft for an in-progress edit of this host:
-        // reloading would silently discard the user's unsaved draft. Only
-        // the address follows the detector, so a later Save cannot write
-        // the stale address back over the detected dish.
+        // reloading would silently discard the user's unsaved draft. The
+        // detected endpoint fields (address, method, port) follow the
+        // detector so Save cannot write stale values over the detected dish.
         if editingHostID == starlinkHost.id {
             draftHostAddress = starlinkHost.address
             draftMethod = starlinkHost.method
@@ -193,8 +193,9 @@ extension PingScopeModel {
             DebugLog.write("default gateway host added address=\(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
         }
         // Deliberately no loadDraft for an in-progress edit of this host:
-        // reloading would discard the user's unsaved draft. Only the
-        // address follows the resolver, so Save cannot write it back stale.
+        // reloading would discard the user's unsaved draft. The detected
+        // endpoint fields (address, method, port, tier) follow the resolver
+        // so Save cannot write stale values back.
         if editingHostID == updated.id {
             draftHostAddress = updated.address
             draftMethod = updated.method

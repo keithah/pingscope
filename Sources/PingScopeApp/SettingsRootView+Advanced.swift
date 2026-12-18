@@ -27,6 +27,20 @@ extension SettingsRootView {
                     NetworkStatusBadge(status: model.currentNetworkStatus)
                 }
                 SettingsToggleRow(systemImage: "network", tint: .purple, title: "Monitor local network hosts", isOn: $model.allowsLocalNetworkProbes)
+                SettingsRow(systemImage: "wifi", tint: .blue, title: "Wi-Fi network names") {
+                    if model.canRequestWiFiNameAccess {
+                        Button("Allow") {
+                            model.requestWiFiNameAccess()
+                        }
+                    } else {
+                        Text(model.wifiNameAccessStatusText)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("Used for labels in recorded history. PingScope asks for location access only when you choose Allow.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 30)
             }
         }
     }

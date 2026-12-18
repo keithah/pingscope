@@ -54,4 +54,35 @@ final class TimeoutRaceTests: XCTestCase {
             return XCTFail("expected cancelled, got \(outcome)")
         }
     }
+
+    func testCancelledCallerDoesNotStartOperation() async {
+        let probe = TimeoutRaceStartedProbe()
+        let task = Task {
+            try? await Task.sleep(for: .seconds(30))
+            return await TimeoutRace.run(.seconds(30)) { () -> String in
+                probe.markStarted()
+                return "late"
+            }
+        }
+        task.cancel()
+
+        let outcome = await task.value
+        guard case .cancelled = outcome else {
+            return XCTFail("expected cancelled, got \(outcome)")
+        }
+        XCTAssertFalse(probe.started, "a cancelled caller must not start the raced operation")
+    }
+}
+
+private final class TimeoutRaceStartedProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func markStarted() {
+        lock.withLock { value = true }
+    }
+
+    var started: Bool {
+        lock.withLock { value }
+    }
 }

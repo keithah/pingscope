@@ -633,10 +633,16 @@ public actor PingRuntime {
     /// True while `reset()` is clearing history/state: measurement starts
     /// are deferred so no consumer can write into a history being deleted.
     private var isDestructiveReset = false
-    /// What the last measurement start/stop requested while
+    private enum MeasurementRequestDuringReset {
+        case start
+        case stop
+        case stopMeasurements
+    }
+
+    /// What the last measurement lifecycle op requested while
     /// `isDestructiveReset` was set; nil means nothing was requested and the
     /// reset's own restart applies (monitoring resumes, as before).
-    private var measurementRequestDuringReset: Bool?
+    private var measurementRequestDuringReset: MeasurementRequestDuringReset?
 
     /// Box so one retiring consumer can be joined by several lifecycle ops
     /// and dropped only once its task has actually completed.
@@ -774,7 +780,7 @@ public actor PingRuntime {
         if isDestructiveReset {
             // reset() owns measurement startup until its destructive phase
             // finishes; record the request so its final step can apply it.
-            measurementRequestDuringReset = true
+            measurementRequestDuringReset = .start
             return
         }
         handOffActiveConsumer()
@@ -806,7 +812,7 @@ public actor PingRuntime {
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         if isDestructiveReset {
-            measurementRequestDuringReset = false
+            measurementRequestDuringReset = .stop
             return
         }
         await stopMeasurementSession()
@@ -836,7 +842,7 @@ public actor PingRuntime {
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         if isDestructiveReset {
-            measurementRequestDuringReset = false
+            measurementRequestDuringReset = .stopMeasurements
             return
         }
         await stopMeasurementSession()
@@ -1118,14 +1124,18 @@ public actor PingRuntime {
         await historyStore?.deleteAll()
         isDestructiveReset = false
         // Apply the latest requested run state: nothing requested means the
-        // reset's own restart (monitoring resumes, as before); a stop asked
-        // for during the reset wins over it.
-        let shouldResume = measurementRequestDuringReset ?? true
+        // reset's own restart (monitoring resumes, as before). A stop keeps
+        // the alert stream open; stopMeasurements only stops probing, so
+        // replay the exact requested operation instead of a full stop.
+        let request = measurementRequestDuringReset
         measurementRequestDuringReset = nil
-        if shouldResume {
+        switch request {
+        case .none, .start:
             await restartScheduler(refreshCache: false)
-        } else {
+        case .stop:
             await stop()
+        case .stopMeasurements:
+            await stopMeasurements()
         }
     }
 

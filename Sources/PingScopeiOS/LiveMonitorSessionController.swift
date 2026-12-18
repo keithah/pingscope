@@ -452,7 +452,10 @@ private actor LiveHistoryWriteBuffer {
             try? await Task.sleep(for: .seconds(2))
             await race.finish(false)
         }
-        let completed = (try? await race.value()) ?? false
+        // A Stop can run from an already-cancelled lifecycle task. Shield
+        // the wait from that cancellation so flushNow still drains (or hits
+        // its deadline) instead of returning immediately with pending data.
+        let completed = await Task.detached { (try? await race.value()) ?? false }.value
         deadline.cancel()
         await deadline.value
         if completed {

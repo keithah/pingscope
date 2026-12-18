@@ -1216,9 +1216,14 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         try await fixture.boundary.start()
         await fixture.boundary.stop()
+        await fixture.boundary.stop()
 
         let deletedIDs = await fixture.host.deletedSubscriptionIDs()
-        XCTAssertEqual(deletedIDs, [fixture.subscriptionID])
+        XCTAssertEqual(
+            deletedIDs,
+            [fixture.subscriptionID, fixture.subscriptionID],
+            "a failed subscription teardown must retry on the next stop"
+        )
         let events = await fixture.host.events()
         XCTAssertEqual(events.filter { $0 == .release }.count, 1)
         await assertBoundaryIsInactive(fixture.boundary)

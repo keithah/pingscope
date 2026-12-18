@@ -290,6 +290,27 @@ final class SharedHostStoreTests: XCTestCase {
         }
     }
 
+    func testRepeatSaveKeepsNewerSelectionWrittenByAnotherStore() throws {
+        try withDefaults { defaults in
+            let first = HostConfig(displayName: "First", address: "first.example")
+            let second = HostConfig(displayName: "Second", address: "second.example")
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+            let other = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+            _ = store.load()
+
+            let desired = SharedHostStoreState(
+                hosts: [first, second],
+                selectedHostID: UUID()
+            )
+            try store.save(desired)
+            try other.save(SharedHostStoreState(hosts: [first, second], selectedHostID: second.id))
+
+            try store.save(desired)
+
+            XCTAssertEqual(store.load().state?.selectedHostID, second.id)
+        }
+    }
+
     private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
         let suiteName = "SharedHostStoreTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

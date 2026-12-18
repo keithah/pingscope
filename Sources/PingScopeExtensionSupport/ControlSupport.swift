@@ -25,9 +25,11 @@ public struct PingScopeExtensionControlStateProjection: Sendable {
             return try? decoder.decode(Snapshot.self, from: data)
         }
         // A days-old snapshot must not report "Monitoring On": require a
-        // fresh generatedAt (same freshness window as widget staleness).
+        // fresh generatedAt (same freshness window as widget staleness). A
+        // timestamp in our future is not proof of a live monitoring session.
+        let now = Date()
         let isFresh = snapshot?.generatedAt.map {
-            Date().timeIntervalSince($0) < WidgetTimelineSchedule.staleInterval
+            Self.isSnapshotFresh(generatedAt: $0, now: now)
         } ?? false
         let monitoring = (snapshot?.monitoring?.isActive == true) && isFresh
         return .init(
@@ -35,6 +37,11 @@ public struct PingScopeExtensionControlStateProjection: Sendable {
             statusText: monitoring ? "Monitoring On" : "Monitoring Off",
             symbolName: monitoring ? "wave.3.right.circle.fill" : "wave.3.right.circle"
         )
+    }
+
+    static func isSnapshotFresh(generatedAt: Date, now: Date) -> Bool {
+        let age = now.timeIntervalSince(generatedAt)
+        return age >= 0 && age < WidgetTimelineSchedule.staleInterval
     }
 
     private struct Snapshot: Decodable {

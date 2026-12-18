@@ -195,13 +195,14 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
             do {
                 try saveUnlocked(resolvedState)
             } catch {
-                // The shared envelope is written before its legacy mirror. If
-                // the mirror cannot encode, retain the envelope as our baseline
-                // so a retry does not treat it as an unrelated concurrent edit.
-                lastObservedState = resolvedState
+                // The shared envelope is written before its legacy mirror. Keep
+                // the caller's desired state as the baseline so a retry still
+                // reflects only the caller's own edits, not sanitization or
+                // remote selection changes from the merge.
+                lastObservedState = desiredState
                 throw error
             }
-            lastObservedState = resolvedState
+            lastObservedState = desiredState
         }
     }
 

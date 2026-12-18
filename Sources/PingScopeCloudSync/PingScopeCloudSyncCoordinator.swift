@@ -334,19 +334,22 @@ public actor PingScopeCloudSyncCoordinator {
     public func upload(
         samples: [PingResult],
         hosts: [CloudSyncHostVersion],
-        deletions: [CKRecord.ID] = []
+        deletions: [CKRecord.ID] = [],
+        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil
     ) async throws -> Bool {
         try await uploadWithConfirmation(
             samples: samples,
             hosts: hosts,
-            deletions: deletions
+            deletions: deletions,
+            hostVersionsValidator: hostVersionsValidator
         )?.allRecordsConfirmed == true
     }
 
     public func uploadWithConfirmation(
         samples: [PingResult],
         hosts: [CloudSyncHostVersion],
-        deletions: [CKRecord.ID] = []
+        deletions: [CKRecord.ID] = [],
+        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil
     ) async throws -> CloudSyncUploadConfirmation? {
         // Capture the generation at REQUEST time: an upload queued behind a
         // slow send must not execute under a later generation (e.g. a new
@@ -363,6 +366,7 @@ public actor PingScopeCloudSyncCoordinator {
                 samples: samples,
                 hosts: hosts,
                 deletions: deletions,
+                hostVersionsValidator: hostVersionsValidator,
                 requestedGeneration: requestedGeneration,
                 cancellationFlag: cancellationFlag
             )
@@ -395,6 +399,7 @@ public actor PingScopeCloudSyncCoordinator {
         samples: [PingResult],
         hosts: [CloudSyncHostVersion],
         deletions: [CKRecord.ID] = [],
+        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil,
         requestedGeneration: UInt,
         cancellationFlag: UploadCancellationFlag
     ) async throws -> CloudSyncUploadConfirmation? {
@@ -412,8 +417,20 @@ public actor PingScopeCloudSyncCoordinator {
             }
         }
         do {
+            // Re-check host version currency inside the serialized worker. A
+            // remote edit accepted while this upload waited must not be
+            // overwritten by records built from the stale snapshot.
+            let hostsToUpload: [CloudSyncHostVersion]
+            if let hostVersionsValidator {
+                hostsToUpload = await hostVersionsValidator(hosts)
+            } else {
+                hostsToUpload = hosts
+            }
+            guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
+                  isEnabled,
+                  hasStarted else { return nil }
             var records: [CKRecord] = []
-            records.reserveCapacity(samples.count + hosts.count)
+            records.reserveCapacity(samples.count + hostsToUpload.count)
             for sample in samples {
                 guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                       isEnabled,
@@ -423,7 +440,7 @@ public actor PingScopeCloudSyncCoordinator {
                       isEnabled,
                       hasStarted else { return nil }
             }
-            for host in hosts {
+            for host in hostsToUpload {
                 guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                       isEnabled,
                       hasStarted else { return nil }
@@ -435,6 +452,9 @@ public actor PingScopeCloudSyncCoordinator {
             guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                   isEnabled,
                   hasStarted else { return nil }
+            guard !records.isEmpty || !deletions.isEmpty else {
+                return CloudSyncUploadConfirmation(requestedRecordIDs: [], confirmedRecordIDs: [])
+            }
             let confirmation = try await boundary.upload(records: records, deletions: deletions)
             guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                   isEnabled,

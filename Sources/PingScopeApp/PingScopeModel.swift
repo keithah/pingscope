@@ -1408,12 +1408,35 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    var canRequestWiFiNameAccess: Bool {
+        Self.wifiNameAccessStatus() == .notDetermined
+    }
+
+    var wifiNameAccessStatusText: String {
+        switch Self.wifiNameAccessStatus() {
+        case .authorized:
+            return "Allowed"
+        case .notDetermined:
+            return "Not requested"
+        case .denied:
+            return "Blocked in System Settings"
+        case .unavailable:
+            return "Unavailable in this build"
+        }
+    }
+
+    func requestWiFiNameAccess() {
+        Self.requestWiFiLocationAuthorization()
+        objectWillChange.send()
+    }
+
     private func startNetworkPathMonitoring() {
-        // Authorization grants arrive via CLLocationManagerDelegate, not
-        // NWPathMonitor: refresh the SSID then instead of waiting for the
-        // next network-path change.
+        // Authorization changes arrive via CLLocationManagerDelegate, not
+        // NWPathMonitor: refresh the Settings status and SSID then instead of
+        // waiting for the next network-path change.
         Self.installWiFiAuthorizationHandler { [weak self] in
             Task { @MainActor [weak self] in
+                self?.objectWillChange.send()
                 self?.refreshCurrentWiFiName()
             }
         }

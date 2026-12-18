@@ -3,6 +3,23 @@ import XCTest
 @testable import PingScopeExtensionSupport
 
 final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
+    func testControlSnapshotFreshnessRejectsFutureAndStaleTimestamps() {
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertTrue(PingScopeExtensionControlStateProjection.isSnapshotFresh(
+            generatedAt: now.addingTimeInterval(-1),
+            now: now
+        ))
+        XCTAssertFalse(PingScopeExtensionControlStateProjection.isSnapshotFresh(
+            generatedAt: now.addingTimeInterval(1),
+            now: now
+        ))
+        XCTAssertFalse(PingScopeExtensionControlStateProjection.isSnapshotFresh(
+            generatedAt: now.addingTimeInterval(-WidgetTimelineSchedule.staleInterval),
+            now: now
+        ))
+    }
+
     func testLargeWidgetLayoutKeepsDetailRowsOnlyWhenTheyFitAlongsideKeyAndGraph() {
         XCTAssertEqual(WidgetLargeFamilyLayout(hostCount: 2).detailRowCount, 2)
         XCTAssertEqual(WidgetLargeFamilyLayout(hostCount: 3).detailRowCount, 3)
