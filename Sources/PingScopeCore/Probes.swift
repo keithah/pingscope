@@ -335,16 +335,15 @@ public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
     }
 
     /// Status classification separated from transport so the health rules
-    /// (2xx/3xx/4xx healthy, 5xx failed, non-HTTP failed) are testable
+    /// (2xx/3xx healthy, 4xx/5xx failed, non-HTTP failed) are testable
     /// without a live endpoint.
     static func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else {
             throw HTTPSRoundTripError.nonHTTPResponse
         }
-        // Any 2xx-4xx response proves the host is reachable. A 3xx proves an
-        // apex/www redirect works; a 4xx proves the origin answered. Only a
-        // 5xx server error or an invalid status counts as a failed probe.
-        guard (200..<500).contains(http.statusCode) else {
+        // A 3xx proves an apex/www redirect answered; 4xx/5xx mean the
+        // monitored endpoint itself is unhealthy.
+        guard (200..<400).contains(http.statusCode) else {
             throw HTTPSRoundTripError.httpStatus(http.statusCode)
         }
     }
@@ -475,18 +474,18 @@ struct BoundedTaskLifetime: Sendable {
     ) async {
         lifetimes.forEach { $0.task.cancel() }
         guard !lifetimes.isEmpty else { return }
-        let gate = JoinGate()
+        let gate = SynchronousFirstResult<Bool>()
         let timeoutTask = Task.detached { [gate] in
             try? await Task.sleep(for: timeout)
-            gate.finish(finished: false)
+            gate.finish(false)
         }
         // Don't leave the sleeper parked for the full timeout after a fast join.
-        gate.setOnFinish { timeoutTask.cancel() }
+        gate.onFinish { timeoutTask.cancel() }
         Task.detached { [gate] in
             for lifetime in lifetimes {
                 await lifetime.waitForCompletion()
             }
-            gate.finish(finished: true)
+            gate.finish(true)
         }
         let finished = await gate.value()
         if !finished {
@@ -494,47 +493,6 @@ struct BoundedTaskLifetime: Sendable {
         }
     }
 
-    private final class JoinGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var finished: Bool?
-        private var continuations: [CheckedContinuation<Bool, Never>] = []
-        private var onFinish: (@Sendable () -> Void)?
-
-        /// Registers the hook under the lock; if the gate already finished,
-        /// runs it immediately (outside the lock).
-        func setOnFinish(_ handler: @escaping @Sendable () -> Void) {
-            let alreadyFinished = lock.withLock { () -> Bool in
-                onFinish = handler
-                return finished != nil
-            }
-            if alreadyFinished { handler() }
-        }
-
-        func finish(finished: Bool) {
-            let (waiting, hook) = lock.withLock { () -> ([CheckedContinuation<Bool, Never>], (@Sendable () -> Void)?) in
-                guard self.finished == nil else { return ([], nil) }
-                self.finished = finished
-                let waiting = continuations
-                continuations.removeAll()
-                return (waiting, onFinish)
-            }
-            hook?()
-            waiting.forEach { $0.resume(returning: finished) }
-        }
-
-        func value() async -> Bool {
-            await withCheckedContinuation { continuation in
-                let completed = lock.withLock { () -> Bool? in
-                    if let finished { return finished }
-                    continuations.append(continuation)
-                    return nil
-                }
-                if let completed {
-                    continuation.resume(returning: completed)
-                }
-            }
-        }
-    }
 }
 
 public struct StarlinkStatus: Equatable, Sendable {

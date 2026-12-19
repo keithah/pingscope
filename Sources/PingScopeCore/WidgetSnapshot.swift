@@ -333,10 +333,18 @@ private struct LegacyWidgetData: Codable, Equatable, Sendable {
         self.results = snapshot.hosts.map { host in
             let latest = latestByHost[host.id]
             let health = healthByHost[host.id]
+            if let health, let latestResultAt = health.latestResultAt {
+                return SimplifiedPingResult(
+                    hostID: host.id,
+                    latencyMS: health.latencyMilliseconds,
+                    isSuccess: health.failureReason == nil && health.latencyMilliseconds != nil,
+                    timestamp: latestResultAt
+                )
+            }
             return SimplifiedPingResult(
                 hostID: host.id,
                 latencyMS: latest?.latencyMilliseconds ?? health?.latencyMilliseconds,
-                isSuccess: (latest?.failureReason ?? health?.failureReason) == nil && (latest?.latencyMilliseconds ?? health?.latencyMilliseconds) != nil,
+                isSuccess: latest?.failureReason == nil && latest?.latencyMilliseconds != nil,
                 timestamp: latest?.timestamp ?? health?.latestResultAt ?? snapshot.generatedAt
             )
         }

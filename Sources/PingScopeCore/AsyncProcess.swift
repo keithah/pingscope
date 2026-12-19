@@ -357,8 +357,14 @@ private final class ProcessBox: @unchecked Sendable {
             // Expected-root check: if the parent exited and its PID was
             // reused within the grace window, pgrep -P would find the new
             // process's children — never signal another tree.
-            let lateDescendants = captureDescendantProcesses(of: parentProcessID, expectedRootIdentity: rootIdentity)
-                .filter { knownIdentities.insert($0.identity).inserted }
+            let lateDescendants = captureDescendantProcesses(
+                of: parentProcessID,
+                expectedRootIdentity: rootIdentity,
+                excluding: knownIdentities
+            )
+            for descendant in lateDescendants {
+                knownIdentities.insert(descendant.identity)
+            }
             for descendant in lateDescendants {
                 descendant.performIfCurrent { signalProcess($0, signal: SIGTERM) }
                 allDescendants.append(descendant)
@@ -401,7 +407,8 @@ private final class ProcessBox: @unchecked Sendable {
 
     private func captureDescendantProcesses(
         of rootProcessID: pid_t,
-        expectedRootIdentity: AsyncProcessInstanceIdentity? = nil
+        expectedRootIdentity: AsyncProcessInstanceIdentity? = nil,
+        excluding knownIdentities: Set<AsyncProcessInstanceIdentity> = []
     ) -> [AsyncProcessCapturedProcess] {
         guard rootProcessID > 0,
               let rootIdentity = currentProcessIdentity(rootProcessID) else { return [] }
@@ -427,19 +434,28 @@ private final class ProcessBox: @unchecked Sendable {
                 break
             }
             guard parent.isCurrent else { continue }
-            for childProcessID in directChildProcessIDs(of: parent.identity.processID)
+            let childProcessIDs = directChildProcessIDs(of: parent.identity.processID)
+            // Recheck the parent after the lookup: its PID may have been
+            // reaped and reused while pgrep ran. Discard children from a
+            // replacement tree.
+            guard parent.isCurrent else { continue }
+            for childProcessID in childProcessIDs
                 where childProcessID > 0 && seen.insert(childProcessID).inserted {
+                guard let identity = currentProcessIdentity(childProcessID) else { continue }
+                let child = AsyncProcessCapturedProcess(
+                    identity: identity,
+                    currentIdentity: currentProcessIdentity
+                )
+                if knownIdentities.contains(identity) {
+                    pendingParents.append(child)
+                    continue
+                }
                 // Check inside the fan-out too: one parent with a huge
                 // number of children must not bypass the cap/deadline.
                 if descendants.count >= maxDescendants || ContinuousClock.now >= captureDeadline {
                     logger?("async process descendant capture truncated count=\(descendants.count)")
                     break captureLoop
                 }
-                guard let identity = currentProcessIdentity(childProcessID) else { continue }
-                let child = AsyncProcessCapturedProcess(
-                    identity: identity,
-                    currentIdentity: currentProcessIdentity
-                )
                 descendants.append(child)
                 pendingParents.append(child)
             }
@@ -712,10 +728,10 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
         while true {
             let cancelled = lock.withLock { isCancelled }
             if cancelled {
-                guard operations.waitForReadable != nil else { return (data, truncated) }
+                guard operations.waitForReadable != nil else { return (data, true) }
                 postCancelChunks += 1
                 if postCancelChunks > maxPostCancelChunks {
-                    return (data, truncated)
+                    return (data, true)
                 }
             }
             if let waitForReadable = operations.waitForReadable {
@@ -727,12 +743,12 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
                     // No data within a poll slice and cancellation was
                     // requested: stop instead of blocking forever behind a
                     // writer (e.g. a grandchild) that never closes the pipe.
-                    return (data, truncated)
+                    return (data, true)
                 } else {
                     continue
                 }
             } else if cancelled {
-                return (data, truncated)
+                return (data, true)
             }
             guard let chunk = operations.read(8_192), !chunk.isEmpty else {
                 return (data, truncated)

@@ -18,8 +18,24 @@ snapshot_pingscope_defaults() {
   fi
 }
 
+stop_pingscope_for_defaults_restore() {
+  pkill -x PingScope 2>/dev/null || true
+  for _ in {1..30}; do
+    if ! pgrep -x PingScope >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
 restore_pingscope_defaults() {
   [[ -n "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE:-}" ]] || return 0
+  # Stop first so a pending app write cannot undo the restored defaults.
+  if ! stop_pingscope_for_defaults_restore; then
+    echo "WARN: PingScope still running; defaults restore skipped; snapshot kept at ${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}" >&2
+    return 0
+  fi
   if [[ "${PINGSCOPE_DEFAULTS_SNAPSHOT_OK:-0}" != "1" ]]; then
     defaults delete com.hadm.PingScope 2>/dev/null || true
     rm -f "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}"

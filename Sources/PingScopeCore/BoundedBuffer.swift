@@ -86,7 +86,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
 
         storage[startIndex] = element
         startIndex = (startIndex + 1) % capacity
-        droppedCount += 1
+        recordDropped(1)
         return 1
     }
 
@@ -102,7 +102,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         guard !newElements.isEmpty else { return }
 
         if newElements.count >= capacity {
-            droppedCount += storedCount + newElements.count - capacity
+            recordDropped(storedCount + (newElements.count - capacity))
             for index in storage.indices {
                 storage[index] = nil
             }
@@ -115,7 +115,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         }
 
         let overwrittenCount = max(0, newElements.count - (capacity - storedCount))
-        droppedCount += overwrittenCount
+        recordDropped(overwrittenCount)
         storedCount = min(capacity, storedCount + newElements.count)
         startIndex = (startIndex - newElements.count + capacity) % capacity
         for (offset, element) in newElements.enumerated() {
@@ -148,13 +148,22 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         guard normalizedCapacity != capacity else { return }
 
         let retainedElements = Array(elements.suffix(normalizedCapacity))
-        droppedCount += storedCount - retainedElements.count
+        recordDropped(storedCount - retainedElements.count)
         capacity = normalizedCapacity
         storage = Array(repeating: nil, count: capacity)
         startIndex = 0
         storedCount = retainedElements.count
         for (index, element) in retainedElements.enumerated() {
             storage[index] = element
+        }
+    }
+
+    private mutating func recordDropped(_ count: Int) {
+        guard count > 0 else { return }
+        if droppedCount > Int.max - count {
+            droppedCount = Int.max
+        } else {
+            droppedCount += count
         }
     }
 

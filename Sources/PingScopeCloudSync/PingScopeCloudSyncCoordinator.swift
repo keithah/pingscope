@@ -20,10 +20,18 @@ public enum PingScopeCloudSyncStatus: Equatable, Sendable {
 public struct CloudSyncHostVersion: Equatable, Sendable {
     public let config: HostConfig
     public let modifiedAt: Date
+    /// Our-clock time when this upload snapshot was queued. Carried with the
+    /// candidate so a later edit or remote accept cannot rewrite its age.
+    public let queuedAt: Date?
 
-    public init(config: HostConfig, modifiedAt: Date) {
+    public init(config: HostConfig, modifiedAt: Date, queuedAt: Date? = nil) {
         self.config = config
         self.modifiedAt = modifiedAt
+        self.queuedAt = queuedAt
+    }
+
+    public static func == (lhs: CloudSyncHostVersion, rhs: CloudSyncHostVersion) -> Bool {
+        lhs.config == rhs.config && lhs.modifiedAt == rhs.modifiedAt
     }
 }
 

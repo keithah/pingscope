@@ -34,7 +34,7 @@ Add a new SwiftPM target **`PingScopeCloudSync`** that depends on `PingScopeCore
 
 ## §4 Sync engine
 `CKSyncEngine` (one per app process) with a delegate that:
-- **Outgoing:** on local `append`/host-edit, records the changed id in a pending-changes set; `CKSyncEngine` requests the batch and the delegate materializes `CKRecord`s from the store/host list. Deletes: host removals propagate as record deletes (user intent); history prunes do **not** (see §6).
+- **Outgoing:** on local `append`/host-edit, records the changed id in a pending-changes set; `CKSyncEngine` requests the batch and the delegate materializes `CKRecord`s from the store/host list. Deletes: host removals propagate as record deletes (user intent); sample deletions and retention prunes made while sync is on also propagate as record deletes (see §6).
 - **Incoming:** applies fetched `PingSample` records into `SQLiteHistoryStore` via a new idempotent upsert (INSERT OR REPLACE by id, already the insert mode) tagged origin=remote so re-sync loops are avoided; applies `MonitoredHost` records into the platform host store, reconciling by id.
 - **State:** persist `CKSyncEngine.State.Serialization` locally (a small file next to the store, or a `sync_state` table) so change tokens survive launches. Handle `CKSyncEngine.Event` account-change/zone-deleted by resetting state and re-backfilling.
 
@@ -44,7 +44,7 @@ Add a new SwiftPM target **`PingScopeCloudSync`** that depends on `PingScopeCore
 
 ## §6 Retention reconciliation (critical for "all 30 days")
 - When sync is enabled, **both stores use `.days(30)` retention** (raise macOS from 7→30 while sync is on) so a device doesn't prune rows the other just sent, causing re-fetch churn.
-- **Local retention prune must NOT emit CloudKit deletes.** Pruning is a local storage bound; deleting the record would wipe it from the peer. Prune locally only; the record stays in CloudKit until it ages out of the 30-day window on the *origin* device's re-evaluation, or is never deleted (accept slow CloudKit growth, bounded by the 30-day producing window). Document this; a future cleanup job can delete records whose `timestamp` is older than 30 days from *all* devices, but that is out of scope now.
+- **Local retention prune and explicit sample deletion propagate while sync is on.** Both queue durable CloudKit sample deletions (drained in bounded batches, retried later if interrupted) so deleted history does not resurrect on peers. While sync is off, local pruning/deletion stays local and queues no cloud tombstones.
 - Host deletes are explicit and DO propagate.
 
 ## §7 Scale & initial backfill ("all raw 30 days")
@@ -67,7 +67,7 @@ Introduce a protocol seam over the CloudKit surface (`CloudDatabase`/`SyncSchedu
 - Record↔row mapping round-trips for `PingSample` (incl. location + nil fields) and `MonitoredHost`.
 - Merge-by-id union; idempotent remote upsert (no dup rows, no re-dirty loop); last-writer-wins on host edits by `modifiedAt`.
 - Backfill batching: chunk sizes ≤ limit, resumable via `synced` cursor, newest-first ordering.
-- Retention reconciliation: local prune does not enqueue CloudKit deletes; host delete does.
+- Retention reconciliation: local prune and explicit sample deletion enqueue CloudKit deletes when sync is on; host delete does.
 - Account/zone events reset state and re-backfill.
 - Sync-state serialization survives a round trip.
 Manual: two-device (or device+simulator, same iCloud account) sync of a seeded store; verify convergence, host add/edit/delete propagation, and no monitoring regression.

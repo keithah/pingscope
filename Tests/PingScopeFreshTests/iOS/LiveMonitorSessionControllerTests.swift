@@ -1923,6 +1923,33 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(sharedState, SharedHostStoreState(hosts: hosts, selectedHostID: hosts[1].id))
     }
 
+    func testIOSHostStoreStashesUnreadableLegacyBlobForLaterRecovery() throws {
+        let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        let sharedDefaults = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let undecodable = Data("future host envelope".utf8)
+        legacyDefaults.set(undecodable, forKey: SharedHostStoreKeys.current)
+
+        let store = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: [.defaultInternet],
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        let state = store.load()
+        XCTAssertEqual(state.hosts, [.defaultInternet])
+        XCTAssertEqual(
+            sharedDefaults.data(forKey: "PingScope.iOS.hostStore.legacyBackup.current"),
+            undecodable
+        )
+        XCTAssertEqual(legacyDefaults.data(forKey: SharedHostStoreKeys.current), undecodable)
+    }
+
     func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
         let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
         let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"

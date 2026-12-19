@@ -453,7 +453,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         if needsWidgetStorePurge, !UITestingEnvironment.isActive {
             // Pre-opt-in installs may already have a snapshot in the shared
             // container; the migration must remove it, not just flip the flag.
-            Task {
+            // Later publishes wait for this purge before saving.
+            widgetSnapshotPublishTask = Task {
                 await WidgetSnapshotStore().delete()
                 WidgetCenter.shared.reloadAllTimelines()
             }
@@ -1235,6 +1236,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // A lost upload is recovered on next launch: the caches are not
         // seeded from loaded hosts, and the service registry dedupes
         // against its own persisted versions.
+        let previousCloudSyncHostIDs = lastCloudSyncHostIDs
+        let previousCloudSyncHostsByID = lastCloudSyncHostsByID
         lastCloudSyncHostIDs = currentIDs
         lastCloudSyncHostsByID = hostsByID
         // Chained serially: concurrent persist tasks completing out of
@@ -1251,7 +1254,18 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             // re-marks idempotently before uploading.
             for id in deletedIDs { await cloudSyncService.markHostDeletion(id) }
             await previousUploadTask?.value
-            await cloudSyncService.uploadHosts(persistedHosts, modifiedAt: uploadModifiedAt)
+            let uploaded = await cloudSyncService.uploadHosts(
+                persistedHosts,
+                modifiedAt: uploadModifiedAt
+            )
+            if !uploaded,
+               lastCloudSyncHostIDs == currentIDs,
+               lastCloudSyncHostsByID == hostsByID {
+                // Keep the edit eligible for the next persist retry instead
+                // of leaving it only for the next launch.
+                lastCloudSyncHostIDs = previousCloudSyncHostIDs
+                lastCloudSyncHostsByID = previousCloudSyncHostsByID
+            }
             for id in deletedIDs { await cloudSyncService.deleteHost(id: id) }
         }
     }

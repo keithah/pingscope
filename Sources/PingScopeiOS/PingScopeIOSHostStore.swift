@@ -153,7 +153,14 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         defaults.string(forKey: hostScopeKey).flatMap(PingScopeIOSHostScope.init(rawValue:)) ?? .focused
     }
 
+    private static let legacyBackupCurrentKey = "PingScope.iOS.hostStore.legacyBackup.current"
+    private static let legacyBackupHostsKey = "PingScope.iOS.hostStore.legacyBackup.hosts"
+    private static let legacyBackupSelectedKey = "PingScope.iOS.hostStore.legacyBackup.selectedHostID"
+
     private func loadHosts() -> (hosts: [HostConfig], primaryHostID: UUID?, selectedHostID: UUID?) {
+        if let recovered = recoverLegacyBackupIfDecodable() {
+            return recovered
+        }
         let loaded = sharedStore.load()
         if let state = loaded.state {
             // Mirror save(): duplicate IDs and invalid hosts must not flow into
@@ -182,6 +189,7 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             // .unreadable handling above).
             let legacyResult = UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load()
             if migratesFromStandard, legacyResult.source == .unreadable {
+                stashUnreadableLegacyBlob()
                 return (defaultHosts, nil, nil)
             }
             if migratesFromStandard,
@@ -211,6 +219,59 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             }
         }
         return (defaultHosts, nil, nil)
+    }
+
+
+    private func stashUnreadableLegacyBlob() {
+        if let data = legacyDefaults.data(forKey: SharedHostStoreKeys.current) {
+            defaults.set(data, forKey: Self.legacyBackupCurrentKey)
+        }
+        if let data = legacyDefaults.data(forKey: SharedHostStoreKeys.iOSHosts) {
+            defaults.set(data, forKey: Self.legacyBackupHostsKey)
+        }
+        if let selected = legacyDefaults.string(forKey: SharedHostStoreKeys.iOSSelectedHostID) {
+            defaults.set(selected, forKey: Self.legacyBackupSelectedKey)
+        }
+    }
+
+    /// Re-reads a stashed legacy blob on every launch. A newer app version
+    /// whose codec can decode the preserved bytes recovers the hosts even if
+    /// this launch already seeded defaults into the shared suite.
+    private func recoverLegacyBackupIfDecodable() -> (hosts: [HostConfig], primaryHostID: UUID?, selectedHostID: UUID?)? {
+        let shared = sharedStore.load()
+        if shared.source == .unreadable { return nil }
+        if let existing = shared.state, existing.hosts != defaultHosts { return nil }
+        if let data = defaults.data(forKey: Self.legacyBackupCurrentKey),
+           let state = try? SharedHostStoreCodec.decode(data) {
+            let hosts = HostConfig.sanitizedHosts(state.hosts)
+            guard !hosts.isEmpty else { return nil }
+            let recovered = SharedHostStoreState(
+                hosts: hosts,
+                primaryHostID: state.primaryHostID,
+                selectedHostID: state.selectedHostID
+            )
+            try? sharedStore.save(recovered)
+            clearLegacyBackup()
+            return (hosts, recovered.primaryHostID, recovered.selectedHostID)
+        }
+        if let data = defaults.data(forKey: Self.legacyBackupHostsKey),
+           let decoded = try? JSONDecoder().decode([HostConfig].self, from: data) {
+            let hosts = HostConfig.sanitizedHosts(decoded)
+            guard !hosts.isEmpty else { return nil }
+            let selected = defaults.string(forKey: Self.legacyBackupSelectedKey)
+                .flatMap(UUID.init(uuidString:))
+            let recovered = SharedHostStoreState(hosts: hosts, selectedHostID: selected)
+            try? sharedStore.save(recovered)
+            clearLegacyBackup()
+            return (hosts, nil, recovered.selectedHostID)
+        }
+        return nil
+    }
+
+    private func clearLegacyBackup() {
+        defaults.removeObject(forKey: Self.legacyBackupCurrentKey)
+        defaults.removeObject(forKey: Self.legacyBackupHostsKey)
+        defaults.removeObject(forKey: Self.legacyBackupSelectedKey)
     }
 
     private static func sanitizedSharedState(_ state: SharedHostStoreState) -> SharedHostStoreState {

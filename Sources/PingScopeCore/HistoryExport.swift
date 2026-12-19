@@ -126,8 +126,8 @@ public enum HistoryExporter {
         return output
     }
 
-    private static func csvEscape(_ value: String) -> String {
-        let escapedFormulaValue = csvFormulaEscaped(value)
+    private static func csvEscape(_ value: String, numeric: Bool = false) -> String {
+        let escapedFormulaValue = csvFormulaEscaped(value, numeric: numeric)
         guard escapedFormulaValue.contains(",")
             || escapedFormulaValue.contains("\"")
             || escapedFormulaValue.contains("\n")
@@ -137,10 +137,11 @@ public enum HistoryExporter {
         return "\"\(escapedFormulaValue.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 
-    private static func csvFormulaEscaped(_ value: String) -> String {
-        // Pure numbers (incl. negatives) are not formulas.
+    private static func csvFormulaEscaped(_ value: String, numeric: Bool) -> String {
+        // Pure numbers (incl. negatives) are not formulas, but only in numeric
+        // columns; a text label like "-00123" still needs neutralization.
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if Double(trimmed) != nil { return value }
+        if numeric, Double(trimmed) != nil { return value }
         // Some spreadsheet engines trim leading whitespace before evaluating,
         // so inspect the first non-whitespace scalar (incl. BOM).
         let significant = value.unicodeScalars.drop { scalar in
@@ -173,7 +174,10 @@ public enum HistoryExporter {
         columns.append(number(starlink?.fractionObstructed))
         columns.append(number(starlink?.last24hObstructedSeconds))
         columns.append(starlink?.activeAlerts.joined(separator: "|") ?? "")
-        return columns.map(csvEscape).joined(separator: ",")
+        let numericColumns: Set<Int> = [4, 6, 10, 11, 12, 13, 14]
+        return columns.enumerated().map { index, column in
+            csvEscape(column, numeric: numericColumns.contains(index))
+        }.joined(separator: ",")
     }
 
     private static func writeTemporary(samples: [PingResult], host: HostConfig, format: HistoryExportFormat, to url: URL) throws {

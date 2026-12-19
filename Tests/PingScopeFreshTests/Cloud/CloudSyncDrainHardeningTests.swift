@@ -579,23 +579,21 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
-    func testDeleteSamplesWhileDisabledQueuesPendingDeletionsForNextEnable() async throws {
+    func testDeleteSamplesWhileDisabledDoesNotQueueCloudTombstones() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
         let service = makeService(history: history, boundary: boundary)
         let deletedID = UUID()
 
-        // Sync off: the deletion must be durably queued, not dropped.
+        // Sync off: local deletion is local and must not create a CloudKit
+        // tombstone or rewrite the defaults queue.
         await service.deleteSamples(ids: [deletedID])
         let batchesBeforeEnable = await boundary.deletionBatches()
         XCTAssertEqual(batchesBeforeEnable, [])
 
         await service.setEnabled(true, hosts: [])
-        // The pending-deletion drain runs detached so enable never waits on
-        // the backlog; wait for it to land.
-        try await waitForDrain { await !boundary.deletionBatches().isEmpty }
-        let batches = await boundary.deletionBatches()
-        XCTAssertEqual(batches.map(Set.init), [Set([deletedID])])
+        let batchesAfterEnable = await boundary.deletionBatches()
+        XCTAssertEqual(batchesAfterEnable, [])
         await service.setEnabled(false, hosts: [])
     }
 

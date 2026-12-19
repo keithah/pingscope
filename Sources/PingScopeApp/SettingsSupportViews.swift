@@ -300,6 +300,7 @@ struct UnitNumberField: View {
     let unit: String
     let width: CGFloat
     @State private var text: String
+    @FocusState private var isFocused: Bool
 
     init(value: Binding<Double>, unit: String, width: CGFloat) {
         self._value = value
@@ -319,6 +320,10 @@ struct UnitNumberField: View {
             ))
                 .frame(width: width)
                 .monospacedDigit()
+                .focused($isFocused)
+                .onSubmit {
+                    text = Self.text(for: value)
+                }
             Text(unit)
                 .foregroundStyle(.secondary)
         }
@@ -326,6 +331,11 @@ struct UnitNumberField: View {
             let formatted = Self.text(for: newValue)
             if text != formatted, Self.number(from: text) != newValue {
                 text = formatted
+            }
+        }
+        .onChange(of: isFocused) { _, focused in
+            if !focused {
+                text = Self.text(for: value)
             }
         }
     }

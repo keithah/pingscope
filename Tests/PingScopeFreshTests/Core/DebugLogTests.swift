@@ -103,7 +103,7 @@ final class DebugLogTests: XCTestCase {
         XCTAssertFalse(tail.contains("head-marker"))
     }
 
-    func testExistingDirectoryAndLogFilePermissionsAreTightenedOnOpen() async throws {
+    func testOverrideFilePermissionsAreTightenedWithoutChangingParentDirectory() async throws {
         let directory = try XCTUnwrap(logDirectory)
         try FileManager.default.createDirectory(
             at: directory,
@@ -126,7 +126,7 @@ final class DebugLogTests: XCTestCase {
         let filePerms = try XCTUnwrap(
             FileManager.default.attributesOfItem(atPath: logURL.path)[.posixPermissions] as? NSNumber
         ).intValue
-        XCTAssertEqual(dirPerms & 0o777, 0o700, "pre-existing log directory must be tightened to 0700")
+        XCTAssertEqual(dirPerms & 0o777, 0o755, "override parent directory permissions must stay unchanged")
         XCTAssertEqual(filePerms & 0o777, 0o600, "pre-existing log file must be tightened to 0600")
     }
 }

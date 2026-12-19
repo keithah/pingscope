@@ -44,8 +44,10 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         guard !decisions.isEmpty else { return }
         // Check-only: never fire a system permission prompt from a background
         // alert path (it can appear at arbitrary moments, e.g. a fresh
-        // install's first host-down seconds after launch). Authorization is
-        // requested only from explicit user actions (settings toggle/test).
+        // install's first host-down seconds after launch). The launch refresh
+        // prompts once when rules are enabled and permission is undetermined;
+        // otherwise authorization is requested from explicit user actions
+        // (settings toggle/test).
         guard await hasAuthorization() else { return }
         guard let center = notificationCenterIfAvailable() else { return }
 

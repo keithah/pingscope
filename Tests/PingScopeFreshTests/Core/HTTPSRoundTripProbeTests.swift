@@ -64,17 +64,17 @@ final class HTTPSRoundTripFetcherValidationTests: XCTestCase {
         )!
     }
 
-    func testReachableStatusCodesPassValidation() {
-        for code in [200, 204, 301, 399, 400, 404, 429] {
+    func testSuccessAndRedirectStatusCodesPassValidation() {
+        for code in [200, 204, 301, 399] {
             XCTAssertNoThrow(
                 try URLSessionHTTPSRoundTripFetcher.validate(response(statusCode: code)),
-                "HTTP \(code) proves the host responded and must count as healthy"
+                "HTTP \(code) must count as healthy"
             )
         }
     }
 
-    func testServerErrorStatusCodesThrowWithCode() {
-        for code in [500, 503] {
+    func testErrorStatusCodesThrowWithCode() {
+        for code in [400, 404, 500, 503] {
             XCTAssertThrowsError(
                 try URLSessionHTTPSRoundTripFetcher.validate(response(statusCode: code))
             ) { error in

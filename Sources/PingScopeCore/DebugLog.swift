@@ -100,8 +100,16 @@ public enum DebugLog {
     static let pendingWriteCapacity = 2_048
     private static let drainBatchSize = 64
     private static let maxMessageCharacters = 16_384
+    private static var usesOverridePath: Bool {
+        guard let overridePointer = getenv("PINGSCOPE_DEBUG_LOG_URL") else { return false }
+        return !String(cString: overridePointer).isEmpty
+    }
+
     private static var rotatedFileURL: URL {
-        fileURL.deletingLastPathComponent().appendingPathComponent("pingscope-debug.1.log")
+        let name = fileURL.lastPathComponent
+        let base = (name as NSString).deletingPathExtension
+        let ext = fileURL.pathExtension.isEmpty ? "log" : fileURL.pathExtension
+        return fileURL.deletingLastPathComponent().appendingPathComponent("\(base).1.\(ext)")
     }
     private nonisolated(unsafe) static var handle: FileHandle?
     private nonisolated(unsafe) static var openFileURL: URL?
@@ -305,11 +313,14 @@ public enum DebugLog {
             attributes: [.posixPermissions: 0o700]
         )
         // Creation attributes only apply to a directory this call creates;
-        // existing installs keep their old mode unless tightened explicitly.
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: directory.path
-        )
+        // existing default installs keep their old mode unless tightened
+        // explicitly. Never chmod an override file's parent directory.
+        if !usesOverridePath {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: directory.path
+            )
+        }
         directoryReady = true
         directoryReadyForURL = directory
     }
@@ -405,10 +416,12 @@ public enum DebugLog {
                     withIntermediateDirectories: true,
                     attributes: [.posixPermissions: 0o700]
                 )
-                try? FileManager.default.setAttributes(
-                    [.posixPermissions: 0o700],
-                    ofItemAtPath: fileURL.deletingLastPathComponent().path
-                )
+                if !usesOverridePath {
+                    try? FileManager.default.setAttributes(
+                        [.posixPermissions: 0o700],
+                        ofItemAtPath: fileURL.deletingLastPathComponent().path
+                    )
+                }
                 directoryReady = true
                 directoryReadyForURL = fileURL.deletingLastPathComponent()
                 openFileURL = nil

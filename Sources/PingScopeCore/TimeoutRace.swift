@@ -58,7 +58,11 @@ public enum TimeoutRace {
             operationTask.task.cancel()
             timeoutTask.task.cancel()
         }
-        await BoundedTaskLifetime.cancelAndJoin([operationTask, timeoutTask], within: .seconds(2))
+        await BoundedTaskLifetime.cancelAndJoin(
+            [operationTask, timeoutTask],
+            within: .seconds(2),
+            log: DebugLog.write
+        )
         return outcome
     }
 }

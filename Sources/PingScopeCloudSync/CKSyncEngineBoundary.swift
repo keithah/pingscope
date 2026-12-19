@@ -215,9 +215,19 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
                 let retryAfter = (error as? CKError)?
                     .userInfo[CKErrorRetryAfterKey] as? TimeInterval
                 let exponential = 0.1 * Double(1 << attempt)
-                // Cap the server-supplied delay: an uncapped RetryAfter would
-                // hang enable indefinitely.
-                let delay = min(retryAfter ?? exponential + Double.random(in: 0...(exponential * 0.2)), 60)
+                let localDelay = min(
+                    exponential + Double.random(in: 0...(exponential * 0.2)),
+                    60
+                )
+                let delay: TimeInterval
+                if let retryAfter, retryAfter > 0 {
+                    // Honor the server deadline. If it exceeds the interactive
+                    // startup budget, surface the error instead of retrying early.
+                    guard retryAfter <= 60 else { throw error }
+                    delay = retryAfter
+                } else {
+                    delay = localDelay
+                }
                 try await Task.sleep(for: .seconds(delay))
             }
         }
