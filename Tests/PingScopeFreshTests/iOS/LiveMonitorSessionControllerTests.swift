@@ -2086,6 +2086,111 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(secondState.selectedHost.id, recoveredHost.id)
     }
 
+    func testIOSHostStoreRecoveryPreservesSelectionChangedAfterFailedMigration() throws {
+        for envelope in [true, false] {
+            let legacySuite = "PingScopeRecoverySelectionLegacy.\(UUID().uuidString)"
+            let sharedSuite = "PingScopeRecoverySelectionShared.\(UUID().uuidString)"
+            let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+            let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+            defer {
+                legacy.removePersistentDomain(forName: legacySuite)
+                shared.removePersistentDomain(forName: sharedSuite)
+            }
+            let originalDefaults = [
+                HostConfig(displayName: "First default", address: "1.1.1.1"),
+                HostConfig(displayName: "Second default", address: "8.8.8.8"),
+            ]
+            let legacyKey = envelope ? SharedHostStoreKeys.current : SharedHostStoreKeys.iOSHosts
+            let backupKey = envelope
+                ? "PingScope.iOS.hostStore.legacyBackup.current"
+                : "PingScope.iOS.hostStore.legacyBackup.hosts"
+            legacy.set(Data("future host format".utf8), forKey: legacyKey)
+            let firstStore = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: originalDefaults, migratesFromStandard: true, legacyDefaults: legacy
+            )
+            let seed = firstStore.load()
+            firstStore.save(hosts: seed.hosts, selectedHostID: seed.hosts[1].id)
+            let changedBytes = shared.data(forKey: SharedHostStoreKeys.current)
+            let recovered = HostConfig(displayName: "Legacy host", address: "legacy.example.com")
+            let backup = envelope
+                ? try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: [recovered], selectedHostID: recovered.id))
+                : try JSONEncoder().encode([recovered])
+            shared.set(backup, forKey: backupKey)
+            shared.set(recovered.id.uuidString, forKey: "PingScope.iOS.hostStore.legacyBackup.selectedHostID")
+            let nextDefaults = originalDefaults.map { host in
+                var nextHost = host
+                nextHost.id = UUID()
+                return nextHost
+            }
+
+            let next = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: nextDefaults, migratesFromStandard: true, legacyDefaults: legacy
+            ).load()
+
+            XCTAssertEqual(next.hosts, seed.hosts)
+            XCTAssertEqual(next.selectedHost.id, seed.hosts[1].id)
+            XCTAssertEqual(shared.data(forKey: SharedHostStoreKeys.current), changedBytes)
+            XCTAssertEqual(shared.data(forKey: backupKey), backup)
+        }
+    }
+
+    func testIOSHostStoreRecoveryPreservesChangedSelectionInOlderUnrecordedSeed() throws {
+        let suite = "PingScopeRecoveryOlderSelection.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let hosts = [
+            HostConfig(displayName: "First default", address: "1.1.1.1"),
+            HostConfig(displayName: "Second default", address: "8.8.8.8"),
+        ]
+        let changed = SharedHostStoreState(hosts: hosts, selectedHostID: hosts[1].id)
+        try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS).save(changed)
+        let recovered = HostConfig(displayName: "Legacy host", address: "legacy.example.com")
+        let backup = try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: [recovered]))
+        let backupKey = "PingScope.iOS.hostStore.legacyBackup.current"
+        defaults.set(backup, forKey: backupKey)
+
+        let state = PingScopeIOSHostStore(defaults: defaults, defaultHosts: hosts).load()
+
+        XCTAssertEqual(state.hosts, hosts)
+        XCTAssertEqual(state.selectedHost.id, hosts[1].id)
+        XCTAssertEqual(defaults.data(forKey: backupKey), backup)
+    }
+
+    func testIOSHostStoreRecoversUnchangedRecordedSeedAfterDefaultTemplatesChange() throws {
+        let legacySuite = "PingScopeRecoveryTemplateLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeRecoveryTemplateShared.\(UUID().uuidString)"
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+        defer {
+            legacy.removePersistentDomain(forName: legacySuite)
+            shared.removePersistentDomain(forName: sharedSuite)
+        }
+        legacy.set(Data("future host format".utf8), forKey: SharedHostStoreKeys.current)
+        let originalDefaults = [HostConfig(displayName: "Original default", address: "1.1.1.1")]
+        let firstStore = PingScopeIOSHostStore(
+            defaults: shared, defaultHosts: originalDefaults, migratesFromStandard: true, legacyDefaults: legacy
+        )
+        let seed = firstStore.load()
+        firstStore.save(hosts: seed.hosts, selectedHostID: seed.selectedHost.id)
+        let recovered = HostConfig(displayName: "Legacy host", address: "legacy.example.com")
+        let backupKey = "PingScope.iOS.hostStore.legacyBackup.current"
+        shared.set(
+            try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: [recovered], selectedHostID: recovered.id)),
+            forKey: backupKey
+        )
+
+        let state = PingScopeIOSHostStore(
+            defaults: shared,
+            defaultHosts: [HostConfig(displayName: "New default", address: "8.8.8.8")],
+            migratesFromStandard: true,
+            legacyDefaults: legacy
+        ).load()
+
+        XCTAssertEqual(state.hosts, [recovered])
+        XCTAssertEqual(state.selectedHost.id, recovered.id)
+        XCTAssertNil(shared.data(forKey: backupKey))
+    }
+
     func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
         let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
         let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"

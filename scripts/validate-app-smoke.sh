@@ -147,6 +147,8 @@ restore_smoke_state() {
       echo "WARN: PingScope still running; debug-log restore skipped; backup kept at ${PINGSCOPE_SMOKE_LOG_BACKUP}" >&2
       return 0
     fi
+    # The first defaults restore may have timed out before this stop succeeded.
+    restore_pingscope_defaults
     if cp "$PINGSCOPE_SMOKE_LOG_BACKUP" "$LOG_PATH" 2>/dev/null; then
       rm -f "$PINGSCOPE_SMOKE_LOG_BACKUP"
     else

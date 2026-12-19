@@ -36,34 +36,38 @@ public enum TimeoutRace {
             return .cancelled
         }
         let race = SynchronousFirstResult<TimeoutRaceOutcome<Value>>()
-        let operationTask = BoundedTaskLifetime {
-            do {
-                race.finish(.success(try await operation()))
-            } catch is CancellationError {
-                race.finish(.cancelled)
-            } catch {
-                race.finish(.failure(.init(error: error)))
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return .cancelled }
+            let operationTask = BoundedTaskLifetime {
+                do {
+                    try Task.checkCancellation()
+                    race.finish(.success(try await operation()))
+                } catch is CancellationError {
+                    race.finish(.cancelled)
+                } catch {
+                    race.finish(.failure(.init(error: error)))
+                }
             }
-        }
-        let timeoutTask = BoundedTaskLifetime {
-            // Unconditional finish: it is a no-op once the race has a winner,
-            // and it still resolves the race if the caller's cancellation
-            // tears down this sleep before anyone else finishes.
-            try? await Task.sleep(for: duration)
-            race.finish(.timeout)
-        }
-        let outcome = await withTaskCancellationHandler {
-            await race.value()
+            // Late registration fires immediately if cancellation won while
+            // the child was being created, so no child misses cancellation.
+            race.onFinish { operationTask.task.cancel() }
+            let timeoutTask = BoundedTaskLifetime {
+                // Unconditional finish: it is a no-op once the race has a winner,
+                // and it still resolves the race if the caller's cancellation
+                // tears down this sleep before anyone else finishes.
+                try? await Task.sleep(for: duration)
+                race.finish(.timeout)
+            }
+            race.onFinish { timeoutTask.task.cancel() }
+            let outcome = await race.value()
+            await BoundedTaskLifetime.cancelAndJoin(
+                [operationTask, timeoutTask],
+                within: .seconds(2),
+                log: DebugLog.write
+            )
+            return outcome
         } onCancel: {
             race.finish(.cancelled)
-            operationTask.task.cancel()
-            timeoutTask.task.cancel()
         }
-        await BoundedTaskLifetime.cancelAndJoin(
-            [operationTask, timeoutTask],
-            within: .seconds(2),
-            log: DebugLog.write
-        )
-        return outcome
     }
 }

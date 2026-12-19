@@ -72,6 +72,26 @@ final class TimeoutRaceTests: XCTestCase {
         }
         XCTAssertFalse(probe.started, "a cancelled caller must not start the raced operation")
     }
+
+    func testCancellationWinsWhenRunningOperationReturnsAfterCancellation() async throws {
+        let started = AsyncFirstResult<Bool>()
+        let task = Task {
+            await TimeoutRace.run(.seconds(30)) { () -> String in
+                await started.finish(true)
+                // A callback bridge can still produce a value while its
+                // cancelled waiter unwinds; that value must not win.
+                try? await Task.sleep(for: .seconds(30))
+                return "late success"
+            }
+        }
+        _ = try await started.value()
+        task.cancel()
+
+        let outcome = await task.value
+        guard case .cancelled = outcome else {
+            return XCTFail("cancellation must retain the first result, got \(outcome)")
+        }
+    }
 }
 
 private final class TimeoutRaceStartedProbe: @unchecked Sendable {

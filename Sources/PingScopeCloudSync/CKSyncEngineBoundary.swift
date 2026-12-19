@@ -415,6 +415,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         self.engineHost = LiveCloudKitEngineHost(containerIdentifier: containerIdentifier)
         self.onRemoteChanges = onRemoteChanges
         self.cancelSyncEngine = { await $0.cancelOperations() }
+        subscriptionTeardownPending = Self.mayOwnSubscription(stateKey: stateKey)
     }
 
     init(
@@ -429,6 +430,18 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         self.engineHost = engineHost
         self.onRemoteChanges = onRemoteChanges
         self.cancelSyncEngine = cancelSyncEngine
+        subscriptionTeardownPending = Self.mayOwnSubscription(stateKey: stateKey)
+    }
+
+    private static func mayOwnSubscription(stateKey: String) -> Bool {
+        let defaults = UserDefaults.standard
+        if let recorded = defaults.object(forKey: stateKey + ".SubscriptionMayExist") as? Bool {
+            return recorded
+        }
+        // Older versions did not record ownership separately. A saved engine
+        // checkpoint establishes that this installation previously ran sync.
+        return defaults.data(forKey: stateKey) != nil
+            || defaults.bool(forKey: stateKey + ".RequiresReplay")
     }
 
     public func accountAvailability() async throws -> CloudSyncAccountAvailability {
@@ -453,6 +466,10 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         resourcesInitialized = true
         let delegate = ensureDelegate()
         await delegate.setActive(true)
+        // Engine construction may start automatic work. Record possible
+        // ownership before that side effect, including across process exits.
+        subscriptionTeardownPending = true
+        UserDefaults.standard.set(true, forKey: stateKey + ".SubscriptionMayExist")
         let engineHandle: CloudKitEngineHandle
         do {
             engineHandle = try engineHost.createEngine(
@@ -482,6 +499,9 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             DebugLog.write("CloudKit engine startup sending pending changes")
             try await engineHost.sendChanges(on: engineHandle)
             DebugLog.write("CloudKit engine startup finished sending pending changes")
+            guard !(await delegate.hasRemoteApplyFailure()) else {
+                throw CloudSyncBoundaryError.remoteApplyFailed
+            }
             guard self.engineHandle == engineHandle, await delegate.isActive() else {
                 // Startup aborted (account change retired the delegate):
                 // release the engine instead of orphaning it in the host
@@ -574,9 +594,16 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     }
 
     public func tearDownSubscriptions() async throws {
-        // Do not create CloudKit resources on the disabled path. If sync never
-        // started, there cannot be a PingScope-owned subscription to remove.
+        // Skip CloudKit resources when this installation has never run sync.
+        // Persisted ownership still requires cleanup after opt-out or relaunch.
         guard subscriptionTeardownPending else { return }
+
+        if !resourcesInitialized {
+            // Persisted ownership can require cleanup before this process has
+            // ever constructed an engine or looked up its account.
+            try engineHost.prepareResources()
+            resourcesInitialized = true
+        }
 
         do {
             try await engineHost.deleteSubscription(withID: subscriptionID)
@@ -585,6 +612,9 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             // Already absent is the idempotent success state.
             subscriptionTeardownPending = false
         }
+        // Keep an explicit false so legacy serialized state cannot resurrect
+        // ownership after a confirmed deletion on a later launch.
+        UserDefaults.standard.set(false, forKey: stateKey + ".SubscriptionMayExist")
     }
 
     public func upload(

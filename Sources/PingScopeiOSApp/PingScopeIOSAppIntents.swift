@@ -36,12 +36,10 @@ struct PingScopeHostEntityQuery: EntityQuery {
         Self.intentHosts()
     }
 
-    /// Reads the shared app-group suite (where the app now persists hosts)
-    /// read-only: this query may run in the intent extension process, where
-    /// `load()` would seed defaults. Before the app has run once after an
-    /// update the app-group suite is still empty, so fall back to the legacy
-    /// suite read-only — otherwise a Shortcut configured pre-migration sees
-    /// no hosts at all.
+    /// Reads the shared app-group suite without seeding defaults. This query
+    /// belongs to the iOS app target, so its standard defaults are the app's
+    /// legacy suite. Before the upgraded app migrates its hosts, use that
+    /// legacy suite read-only to resolve previously configured Shortcuts.
     static func intentHosts() -> [HostConfig] {
         let defaults = UserDefaults(suiteName: WidgetSnapshotStore.defaultSuiteName) ?? .standard
         return PingScopeIOSHostStore(defaults: defaults, migratesFromStandard: true).loadHostsReadOnly()

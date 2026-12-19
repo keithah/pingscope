@@ -1695,6 +1695,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
             // The switch already ended the old Live Activity; a rollback
             // that restored a live session needs it re-ensured.
             await self.ensureLiveActivityForPresentedSession()
+            if self.isMonitoringActive, !self.refreshLoopDriver.isRunning {
+                self.startRefreshLoop()
+            }
         }
 
         let switched = await sessionModel.performLiveActivityScopeSwitch(
@@ -2393,8 +2396,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 await self.refreshHistory(force: true)
             }
         )
-        UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
         guard isCurrentLifecycle(context) else { return }
+        UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
         if plan.continueLiveActivityUpdates {
             return
         }
@@ -2556,9 +2559,13 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard isCurrentLifecycle(context) else { return }
         if UserDefaults.standard.bool(forKey: Self.backgroundExpirationPendingKey) {
             // The background-expiration cleanup never ran (dropped while
-            // queued); replay its history flush now that we are foregrounded.
-            UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
-            await refreshHistory(force: true)
+            // queued). Replay the stop/flush path; a history read alone cannot
+            // drain samples still buffered by the monitoring controllers.
+            // The cleanup clears the marker only after its awaited work and
+            // lifecycle check complete, so an interrupted replay is retryable.
+            await expireForBackgroundRuntime(context: context)
+            guard isCurrentLifecycle(context) else { return }
+            await refreshSnapshot()
             guard isCurrentLifecycle(context) else { return }
         }
         guard let session = presentedSession else { return }

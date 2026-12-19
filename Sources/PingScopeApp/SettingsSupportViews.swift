@@ -313,13 +313,7 @@ struct UnitNumberField: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            TextField(unit, text: Binding(
-                get: { text },
-                set: { newValue in
-                    text = newValue
-                    commit(newValue)
-                }
-            ))
+            TextField(unit, text: $text)
                 .frame(width: width)
                 .monospacedDigit()
                 .focused($isFocused)
@@ -349,19 +343,16 @@ struct UnitNumberField: View {
     }
 
     private func finishEditing() {
-        if Self.number(from: text) == nil { showsValidationError = true }
+        if let number = Self.number(from: text) {
+            showsValidationError = false
+            // Never write an unvalidated Double into a binding: callers turn
+            // these into Duration values, which trap on non-finite/huge input.
+            // Consumers clamp semantically (storage sanitization, rule clamps).
+            value = number
+        } else {
+            showsValidationError = true
+        }
         text = Self.text(for: value)
-    }
-
-    private func commit(_ text: String) {
-        guard let number = Self.number(from: text) else { return }
-        showsValidationError = false
-        // Never write an unvalidated Double into a binding: callers turn
-        // these into Duration values, which trap on non-finite/huge input.
-        // No range clamping here: clamping on every keystroke rewrites the
-        // text while typing (e.g. "2" toward a 250ms-minimum interval).
-        // Consumers clamp semantically (storage sanitization, rule clamps).
-        value = number
     }
 
     private static func text(for value: Double) -> String {

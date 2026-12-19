@@ -3,6 +3,59 @@ import SQLite3
 @testable import PingScopeCore
 
 final class HistoryStoreTests: XCTestCase {
+    func testUnsyncedPaginationKeepsTimestampTiesAfterCursorRowIsDeleted() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let base = Date()
+        let tiedIDs = try (1...3).map {
+            try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", $0)))
+        }
+        let tied = tiedIDs.map {
+            PingResult(id: $0, hostID: UUID(), timestamp: base, latency: .milliseconds(1), failureReason: nil)
+        }
+        let newer = PingResult.success(hostID: UUID(), latency: .milliseconds(2), timestamp: base.addingTimeInterval(1))
+        let older = PingResult.success(hostID: UUID(), latency: .milliseconds(3), timestamp: base.addingTimeInterval(-1))
+        try await store.appendAndWait([tied[1], older, tied[2], newer, tied[0]])
+
+        let first = try await store.unsyncedSamples(limit: 2, after: nil)
+        XCTAssertEqual(first.map(\.id), [newer.id, tiedIDs[2]])
+        let cursor = PingHistoryOutboxCursor(sample: try XCTUnwrap(first.last))
+        try await store.deleteSamples(ids: [cursor.id])
+        let next = try await store.unsyncedSamples(limit: 2, after: cursor)
+        XCTAssertEqual(next.map(\.id), [tiedIDs[1], tiedIDs[0]])
+        let last = try await store.unsyncedSamples(
+            limit: 2, after: PingHistoryOutboxCursor(sample: try XCTUnwrap(next.last))
+        )
+        XCTAssertEqual(last.map(\.id), [older.id])
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let plan = try queryPlanDetails(db: db, sql: """
+            EXPLAIN QUERY PLAN SELECT id FROM ping_samples
+            WHERE synced = 0 AND (timestamp, id) < (0, 'cursor')
+            ORDER BY timestamp DESC, id DESC LIMIT 2;
+            """)
+        XCTAssertTrue(plan.contains { $0.contains("ping_samples_unsynced_time_id") }, plan.joined(separator: "\n"))
+        XCTAssertFalse(plan.contains { $0.contains("USE TEMP B-TREE") }, plan.joined(separator: "\n"))
+    }
+
+    func testUnsyncedCandidateLookupExcludesConfirmedDeletionsAndAcknowledgedRows() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let live = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        let deleted = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+        let acknowledged = PingResult.success(hostID: UUID(), latency: .milliseconds(3))
+        try await store.appendAndWait([live, deleted, acknowledged])
+        try await store.deleteSamplesAndMarkPendingDeletions(ids: [deleted.id])
+        try await store.confirmSampleDeletions([deleted.id])
+        try await store.markSamplesSynced(ids: [acknowledged.id])
+
+        let candidates = try await store.unsyncedSampleIDs(matching: [live.id, deleted.id, acknowledged.id, UUID()])
+        let tombstones = try await store.pendingSampleDeletions()
+        XCTAssertEqual(candidates, [live.id])
+        XCTAssertTrue(tombstones.isEmpty)
+    }
+
     func testPendingDeletionQueriesBoundWorkAndPropagateStorageFailures() async throws {
         let url = temporaryHistoryURL()
         let store = SQLiteHistoryStore(url: url)

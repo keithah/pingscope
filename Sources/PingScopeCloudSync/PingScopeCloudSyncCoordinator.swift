@@ -354,7 +354,8 @@ public actor PingScopeCloudSyncCoordinator {
         samples: [PingResult],
         hosts: [CloudSyncHostVersion],
         deletions: [CKRecord.ID] = [],
-        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil
+        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil,
+        samplesValidator: (@Sendable ([PingResult]) async throws -> [PingResult])? = nil
     ) async throws -> CloudSyncUploadConfirmation? {
         // Capture the generation at REQUEST time: an upload queued behind a
         // slow send must not execute under a later generation (e.g. a new
@@ -371,6 +372,7 @@ public actor PingScopeCloudSyncCoordinator {
                 samples: samples,
                 hosts: hosts,
                 deletions: deletions,
+                samplesValidator: samplesValidator,
                 hostVersionsValidator: hostVersionsValidator,
                 requestedGeneration: requestedGeneration,
                 cancellationFlag: cancellationFlag
@@ -404,6 +406,7 @@ public actor PingScopeCloudSyncCoordinator {
         samples: [PingResult],
         hosts: [CloudSyncHostVersion],
         deletions: [CKRecord.ID] = [],
+        samplesValidator: (@Sendable ([PingResult]) async throws -> [PingResult])? = nil,
         hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil,
         requestedGeneration: UInt,
         cancellationFlag: UploadCancellationFlag
@@ -422,6 +425,15 @@ public actor PingScopeCloudSyncCoordinator {
             }
         }
         do {
+            // A queued snapshot may outlive both a local row and its already
+            // confirmed tombstone. Validate inside this serialized operation
+            // so an earlier deletion cannot be followed by a stale save.
+            let samplesToUpload: [PingResult]
+            if let samplesValidator {
+                samplesToUpload = try await samplesValidator(samples)
+            } else {
+                samplesToUpload = samples
+            }
             // Re-check host version currency inside the serialized worker. A
             // remote edit accepted while this upload waited must not be
             // overwritten by records built from the stale snapshot.
@@ -435,8 +447,8 @@ public actor PingScopeCloudSyncCoordinator {
                   isEnabled,
                   hasStarted else { return nil }
             var records: [CKRecord] = []
-            records.reserveCapacity(samples.count + hostsToUpload.count)
-            for sample in samples {
+            records.reserveCapacity(samplesToUpload.count + hostsToUpload.count)
+            for sample in samplesToUpload {
                 guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                       isEnabled,
                       hasStarted else { return nil }

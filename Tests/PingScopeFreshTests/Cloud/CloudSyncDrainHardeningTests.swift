@@ -5,6 +5,140 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testDeletionRequestedDuringFailedSendRetriesAfterBackoff() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let boundary = DrainHardeningBoundary()
+        let retrySleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(
+            history: history, boundary: boundary,
+            sleep: { try await retrySleeper.sleep(for: $0) }
+        )
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let firstID = UUID()
+        let secondID = UUID()
+        await service.markSampleDeletions([firstID])
+        let uploadGate = ManualCloudSleeper()
+        await boundary.setNextDeletionUploadHook { try? await uploadGate.sleep(for: .seconds(1)) }
+        await boundary.failWholeUploads(count: 1)
+        let firstDrain = Task { await service.drainPendingSampleDeletions() }
+        await uploadGate.waitForSleepStart()
+        await service.markSampleDeletions([secondID])
+        let secondDrain = Task { await service.drainPendingSampleDeletions() }
+        // Keep the failing send suspended while the second caller joins it.
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(uploadGate.releaseNext())
+        await firstDrain.value
+        await secondDrain.value
+
+        try await waitForDrain { !retrySleeper.backoffDelays().isEmpty }
+        let beforeRetry = await boundary.deletionBatches()
+        let retained = try await history.pendingSampleDeletions()
+        XCTAssertEqual(beforeRetry, [[firstID]], "the handoff must wait for backoff")
+        XCTAssertEqual(retained, [firstID, secondID])
+        XCTAssertTrue(retrySleeper.releaseNext())
+        try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        let afterRetry = await boundary.deletionBatches()
+        XCTAssertEqual(Set(afterRetry.dropFirst().flatMap { $0 }), [firstID, secondID])
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testConfirmedDeletionCannotBeRecreatedFromAnEarlierSampleSnapshot() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let deleted = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        let retained = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+        try await history.appendAndWait([deleted, retained])
+        await history.setNextUnsyncedReadHook {
+            try? await history.deleteSamples(ids: [deleted.id])
+            // This completes the cloud deletion and clears its tombstone
+            // before the earlier query snapshot returns to the drain.
+            await service.deleteSamples(ids: [deleted.id])
+        }
+
+        _ = await service.uploadSamples([])
+
+        let deletions = await boundary.deletionBatches()
+        let saves = await boundary.sampleBatches()
+        let pending = await history.unsyncedIDs()
+        XCTAssertEqual(deletions, [[deleted.id]])
+        XCTAssertEqual(saves, [[retained.id]])
+        XCTAssertTrue(pending.isEmpty)
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testActivationFinishesWhileSampleDeletionSendIsSuspended() async throws {
+        try await assertStartupFinishesBeforeSampleDeletion(recoveringAccount: false)
+    }
+
+    func testAccountRecoveryFinishesWhileSampleDeletionSendIsSuspended() async throws {
+        try await assertStartupFinishesBeforeSampleDeletion(recoveringAccount: true)
+    }
+
+    func testRedundantEnableCannotLeaveExpiredRetryBlockingNewSamples() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(
+            history: history, boundary: boundary,
+            sleep: { try await sleeper.sleep(for: $0) }
+        )
+        let deferred = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        let healthy = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+        try await history.appendAndWait([deferred])
+        await boundary.setFailures([
+            deferred.id: [CKError(.networkFailure)] + Array(repeating: CKError(.permissionFailure), count: 10)
+        ])
+        await service.setEnabled(true, hosts: [])
+        await sleeper.waitForBackoffCount(1)
+
+        await service.setEnabled(true, hosts: [])
+        _ = await service.uploadSamples([])
+        // If enable cancelled the timer there is nothing to release. If it
+        // retained the old timer, let that timer reach its lifecycle guard.
+        _ = sleeper.releaseNext()
+        try await append([healthy], to: history, service: service)
+        try await waitForDrain { await history.acknowledgedIDs().contains(healthy.id) }
+
+        let pending = await history.unsyncedIDs()
+        XCTAssertEqual(pending, [deferred.id], "permission failures must remain retryable")
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testLaterDrainReachesHealthySampleBehindFullDeferredBatch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        let base = Date()
+        let deferred = (0..<300).map {
+            PingResult.success(hostID: UUID(), latency: .milliseconds(1), timestamp: base.addingTimeInterval(Double($0)))
+        }
+        let healthy = PingResult.success(hostID: UUID(), latency: .milliseconds(2), timestamp: base.addingTimeInterval(-1))
+        try await history.appendAndWait(deferred + [healthy])
+        await boundary.setFailures(Dictionary(uniqueKeysWithValues: deferred.map {
+            ($0.id, Array(repeating: CKError(.permissionFailure), count: 3))
+        }))
+
+        await service.setEnabled(true, hosts: [])
+        let initialBatches = await boundary.sampleBatches()
+        XCTAssertEqual(initialBatches.map(\.count), [300], "one pass must keep its bounded lookahead")
+
+        _ = await service.uploadSamples([])
+
+        let uploaded = await boundary.sampleBatches().flatMap { $0 }
+        let pending = try await history.unsyncedSamples(limit: 400)
+        XCTAssertTrue(uploaded.contains(healthy.id))
+        XCTAssertEqual(Set(pending.map(\.id)), Set(deferred.map(\.id)))
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testConcurrentDeletionDrainsCoalesceAndStopAtTheFirstFailure() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -807,8 +941,50 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    private func assertStartupFinishesBeforeSampleDeletion(recoveringAccount: Bool) async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let host = HostConfig(displayName: "Startup host", address: "startup.example")
+        let service = makeService(history: history, boundary: boundary, hosts: [host])
+        await boundary.setAvailability(.unavailable)
+        await service.setEnabled(true, hosts: [host])
+        let deletedID = UUID()
+        await service.markSampleDeletions([deletedID])
+        let healthy = PingResult.success(hostID: host.id, latency: .milliseconds(2))
+        try await history.appendAndWait([healthy])
+        let deletionGate = ManualCloudSleeper()
+        await boundary.setNextDeletionUploadHook { try? await deletionGate.sleep(for: .seconds(1)) }
+        await boundary.setAvailability(.privateAccount)
+        let completed = AsyncFirstResult<Bool>()
+        let startup = Task {
+            if recoveringAccount {
+                await boundary.emitAccountChange()
+            } else {
+                await service.setEnabled(true, hosts: [host])
+            }
+            await completed.finish(true)
+        }
+        await deletionGate.waitForSleepStart()
+        let finishedBeforeDeletion = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { (try? await completed.value()) ?? false }
+            group.addTask { try? await Task.sleep(for: .milliseconds(200)); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        let uploadedHosts = await boundary.hostConfigs()
+        let acknowledged = await history.acknowledgedIDs()
+        XCTAssertTrue(finishedBeforeDeletion, "startup must not wait behind a deletion backlog")
+        XCTAssertEqual(uploadedHosts, [host])
+        XCTAssertEqual(acknowledged, [healthy.id])
+        XCTAssertTrue(deletionGate.releaseNext())
+        await startup.value
+        await service.drainPendingSampleDeletions()
+        await service.setEnabled(false, hosts: [])
+    }
+
     private func makeService(
-        history: DrainHardeningOutbox,
+        history: any PingHistoryStore,
         boundary: DrainHardeningBoundary,
         hosts: [HostConfig] = [],
         sleep: @escaping @Sendable (Duration) async throws -> Void = {
@@ -856,11 +1032,31 @@ private actor DrainHardeningOutbox: PingHistoryStore {
     private var emptyQueueWaiters: [CheckedContinuation<Void, Never>] = []
     private var remainingMarkFailures = 0
     private var markAttempts = 0
+    private var nextUnsyncedReadHook: (@Sendable () async -> Void)?
+    private var insertionOrder: [UUID] = []
 
     func append(_ result: PingResult) async { appendLocally([result]) }
     func append(_ results: [PingResult]) async { appendLocally(results) }
     func appendAndWait(_ results: [PingResult]) async throws { appendLocally(results) }
-    func unsyncedSamples(limit: Int) async throws -> [PingResult] { order.prefix(limit).compactMap { values[$0] } }
+    func unsyncedSamples(limit: Int) async throws -> [PingResult] {
+        let snapshot = order.prefix(limit).compactMap { values[$0] }
+        let hook = nextUnsyncedReadHook
+        nextUnsyncedReadHook = nil
+        await hook?()
+        return snapshot
+    }
+    func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        guard let cursor, let index = insertionOrder.firstIndex(of: cursor.id) else {
+            return try await unsyncedSamples(limit: limit)
+        }
+        let laterIDs = Set(insertionOrder.dropFirst(index + 1))
+        return Array(order.lazy.filter { laterIDs.contains($0) }.prefix(limit).compactMap { self.values[$0] })
+    }
+    func deleteSamples(ids: [UUID]) async throws {
+        let ids = Set(ids)
+        order.removeAll { ids.contains($0) }
+        for id in ids { values[id] = nil }
+    }
     func markSamplesSynced(ids: [UUID]) async throws {
         markAttempts += 1
         if remainingMarkFailures > 0 {
@@ -884,6 +1080,7 @@ private actor DrainHardeningOutbox: PingHistoryStore {
     func acknowledgedIDs() -> [UUID] { acknowledged }
     func failNextMarkAttempts(_ count: Int) { remainingMarkFailures = count }
     func markAttemptCount() -> Int { markAttempts }
+    func setNextUnsyncedReadHook(_ hook: @escaping @Sendable () async -> Void) { nextUnsyncedReadHook = hook }
     func waitForUnsyncedQueueToEmpty() async {
         guard !order.isEmpty else { return }
         await withCheckedContinuation { emptyQueueWaiters.append($0) }
@@ -892,6 +1089,7 @@ private actor DrainHardeningOutbox: PingHistoryStore {
     private func appendLocally(_ samples: [PingResult]) {
         for sample in samples where values.updateValue(sample, forKey: sample.id) == nil {
             order.append(sample.id)
+            insertionOrder.append(sample.id)
         }
     }
 }

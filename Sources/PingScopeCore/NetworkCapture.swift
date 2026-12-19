@@ -175,6 +175,14 @@ public struct NetworkCapturedHistoryStore: PingHistoryStore {
         try await destination.unsyncedSamples(limit: limit)
     }
 
+    public func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        try await destination.unsyncedSamples(limit: limit, after: cursor)
+    }
+
+    public func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await destination.unsyncedSampleIDs(matching: ids)
+    }
+
     public func markSamplesSynced(ids: [UUID]) async throws {
         try await destination.markSamplesSynced(ids: ids)
     }

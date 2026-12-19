@@ -79,6 +79,18 @@ public protocol CloudSyncHistoryMetadataStoring: PendingSampleDeletionStoring {
     func removeRejectedHostVersions(hostID: UUID) async throws
 }
 
+/// Position in the newest-first durable sample outbox. The ID breaks ties
+/// without depending on the cursor row still existing on a later read.
+public struct PingHistoryOutboxCursor: Equatable, Sendable {
+    public let timestamp: Date
+    public let id: UUID
+
+    public init(sample: PingResult) {
+        timestamp = sample.timestamp
+        id = sample.id
+    }
+}
+
 public protocol PingHistoryStore: Sendable {
     func append(_ result: PingResult) async
     func append(_ results: [PingResult]) async
@@ -86,6 +98,8 @@ public protocol PingHistoryStore: Sendable {
     func upsertRemoteSamples(_ results: [PingResult]) async throws
     func deleteSamples(ids: [UUID]) async throws
     func unsyncedSamples(limit: Int) async throws -> [PingResult]
+    func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult]
+    func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID>
     func markSamplesSynced(ids: [UUID]) async throws
     func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult]
     func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult]
@@ -151,6 +165,28 @@ public extension PingHistoryStore {
     func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] { [] }
 
     func unsyncedSamples(limit: Int) async throws -> [PingResult] { [] }
+
+    /// Compatibility for lightweight stores with their own queue ordering.
+    /// Persistent stores should implement indexed pagination and ID lookup.
+    func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        guard limit > 0 else { return [] }
+        guard let cursor else { return try await unsyncedSamples(limit: limit) }
+        let samples = try await unsyncedSamples(limit: Int.max)
+        if let index = samples.firstIndex(where: { $0.id == cursor.id }) {
+            return Array(samples.dropFirst(index + 1).prefix(limit))
+        }
+        return Array(samples.lazy.filter {
+            $0.timestamp < cursor.timestamp ||
+                ($0.timestamp == cursor.timestamp && $0.id.uuidString < cursor.id.uuidString)
+        }.prefix(limit))
+    }
+
+    func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        let candidates = Set(ids)
+        return Set(try await unsyncedSamples(limit: Int.max).lazy.map(\.id)).intersection(candidates)
+    }
+
     func markSamplesSynced(ids: [UUID]) async throws {}
 
     func weeklyDigestSamples(
@@ -310,6 +346,14 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
 
     public func unsyncedSamples(limit: Int) async throws -> [PingResult] {
         try await worker.unsyncedSamples(limit: limit)
+    }
+
+    public func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        try await worker.unsyncedSamples(limit: limit, after: cursor)
+    }
+
+    public func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await worker.unsyncedSampleIDs(matching: ids)
     }
 
     public func markSamplesSynced(ids: [UUID]) async throws {
@@ -583,10 +627,24 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func unsyncedSamples(limit: Int) async throws -> [PingResult] {
+    func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor? = nil) async throws -> [PingResult] {
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
-            return try self.queryUnsynced(limit: max(1, limit))
+            return try self.queryUnsynced(limit: max(1, limit), after: cursor)
+        }
+    }
+
+    func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        return try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            let json = String(decoding: try self.metadataEncoder.encode(ids.map(\.uuidString)), as: UTF8.self)
+            return try self.withStatement(
+                "SELECT id FROM ping_samples WHERE synced = 0 AND id IN (SELECT value FROM json_each(?));"
+            ) { statement in
+                self.bindText(json, to: 1, in: statement)
+                return Set(try self.sampleDeletionIDs(from: statement))
+            }
         }
     }
 
@@ -1049,7 +1107,8 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try execute("DROP INDEX IF EXISTS ping_samples_host_time;")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_host_time_id ON ping_samples(host_id, timestamp, id);")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_timestamp ON ping_samples(timestamp);")
-            try execute("CREATE INDEX IF NOT EXISTS ping_samples_unsynced_time ON ping_samples(synced, timestamp DESC);")
+            try execute("CREATE INDEX IF NOT EXISTS ping_samples_unsynced_time_id ON ping_samples(synced, timestamp DESC, id DESC);")
+            try execute("DROP INDEX IF EXISTS ping_samples_unsynced_time;")
             try execute("""
             CREATE TABLE IF NOT EXISTS pending_sample_deletions (
                 id TEXT PRIMARY KEY
@@ -1413,19 +1472,26 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    private func queryUnsynced(limit: Int) throws -> [PingResult] {
+    private func queryUnsynced(limit: Int, after cursor: PingHistoryOutboxCursor?) throws -> [PingResult] {
+        let cursorCondition = cursor == nil ? "" : " AND (timestamp, id) < (?, ?)"
         let sql = """
         SELECT id, host_id, address, method, port, timestamp, latency_ms, failure_reason, metadata_note, metadata_json,
                latitude, longitude, horizontal_accuracy, network_name, network_interface,
                network_interface_top, network_name_top, is_vpn
         FROM ping_samples
-        WHERE synced = 0
-        ORDER BY timestamp DESC
+        WHERE synced = 0\(cursorCondition)
+        ORDER BY timestamp DESC, id DESC
         LIMIT ?;
         """
         var results: [PingResult] = []
         try withStatement(sql) { statement in
-            sqlite3_bind_int64(statement, 1, Int64(limit))
+            if let cursor {
+                sqlite3_bind_double(statement, 1, cursor.timestamp.timeIntervalSince1970)
+                bindText(cursor.id.uuidString, to: 2, in: statement)
+                sqlite3_bind_int64(statement, 3, Int64(limit))
+            } else {
+                sqlite3_bind_int64(statement, 1, Int64(limit))
+            }
             var stepResult = sqlite3_step(statement)
             while stepResult == SQLITE_ROW {
                 if let result = result(from: statement) { results.append(result) }

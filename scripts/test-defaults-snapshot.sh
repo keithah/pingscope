@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+# Load only the cleanup function, never the app-launching smoke workflow.
+eval "$(sed -n '/^restore_smoke_state() {$/,/^}$/p' "$(dirname "${BASH_SOURCE[0]}")/validate-app-smoke.sh")"
 qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
 qa_import_failure=0
 qa_delete_failure=0
 qa_snapshot=""
+qa_log=""
+qa_stop_attempts=0
+qa_stop_success_on_attempt=1
+PINGSCOPE_SMOKE_LOG_BACKUP=""
 defaults() {
   local action="$1" domain="$2"
   shift 2
@@ -13,10 +19,19 @@ defaults() {
   if [[ "$action" == delete && $# -gt 0 && "$qa_delete_failure" == 1 ]]; then return 1; fi
   command defaults "$action" "$domain" "$@"
 }
-stop_pingscope_for_defaults_restore() { return 0; }
+pkill() {
+  [[ "$*" == "-x PingScope" ]] || return 1
+  qa_stop_attempts=$((qa_stop_attempts + 1))
+}
+pgrep() {
+  [[ "$*" == "-x PingScope" ]] && ((qa_stop_attempts < qa_stop_success_on_attempt))
+}
+sleep() { :; }
 cleanup() {
   command defaults delete "$qa_domain" >/dev/null 2>&1 || true
   [[ -z "$qa_snapshot" ]] || rm -f "$qa_snapshot"
+  [[ -z "$qa_log" ]] || rm -f "$qa_log"
+  [[ -z "$PINGSCOPE_SMOKE_LOG_BACKUP" ]] || rm -f "$PINGSCOPE_SMOKE_LOG_BACKUP"
   [[ -z "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE:-}" ]] || rm -f "$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
 }
 trap cleanup EXIT
@@ -56,4 +71,33 @@ defaults write com.hadm.PingScope qaOnly -bool true
 restore_pingscope_defaults
 ! defaults read com.hadm.PingScope >/dev/null 2>&1
 [[ ! -e "$qa_snapshot" ]]
-printf '%s\n' 'PASS: restore removes new keys, preserves saved values, retains snapshots on failures, and handles absent domains.'
+
+defaults write com.hadm.PingScope original -string kept
+snapshot_pingscope_defaults
+qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
+defaults write com.hadm.PingScope original -string changed
+qa_log="$(mktemp)"
+LOG_PATH="$qa_log"
+PINGSCOPE_SMOKE_LOG_BACKUP="$(mktemp)"
+printf '%s\n' 'smoke log' > "$LOG_PATH"
+printf '%s\n' 'saved log' > "$PINGSCOPE_SMOKE_LOG_BACKUP"
+
+# Neither restore may consume its backup while the app is still running.
+qa_stop_attempts=0
+qa_stop_success_on_attempt=3
+restore_smoke_state
+[[ "$(defaults read com.hadm.PingScope original)" == changed ]]
+[[ "$(cat "$LOG_PATH")" == 'smoke log' ]]
+[[ -f "$qa_snapshot" && -f "$PINGSCOPE_SMOKE_LOG_BACKUP" ]]
+
+# The first shutdown times out, but the second succeeds: restore both states.
+qa_stop_attempts=0
+qa_stop_success_on_attempt=2
+restore_smoke_state
+[[ "$(defaults read com.hadm.PingScope original)" == kept ]] || {
+  echo 'FAIL: smoke cleanup did not restore defaults after the second stop succeeded' >&2
+  exit 1
+}
+[[ "$(cat "$LOG_PATH")" == 'saved log' ]]
+[[ ! -e "$qa_snapshot" && ! -e "$PINGSCOPE_SMOKE_LOG_BACKUP" ]]
+printf '%s\n' 'PASS: restore removes new keys, preserves saved values and failure backups, handles absent domains, and retries after delayed shutdown.'

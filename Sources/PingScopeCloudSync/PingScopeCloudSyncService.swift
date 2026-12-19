@@ -642,8 +642,13 @@ public actor PingScopeCloudSyncService {
     private var consecutiveRetryCount = 0
     private var sampleIDsAwaitingLocalAcknowledgement: [UUID] = []
     private var lastDrainReachedEmptyQueue = false
+    /// Deferred rows remain at the front of the outbox. Carry their scan
+    /// position across bounded passes, then wrap to retry them on recovery.
+    private var sampleDrainCursor: PingHistoryOutboxCursor?
     private var sampleDeletionDrainTask: Task<Void, Never>?
     private var sampleDeletionDrainRequested = false
+    private var sampleDeletionRetryTask: Task<Void, Never>?
+    private var sampleDeletionRetryGeneration: UInt = 0
 
     public init(
         historyStore: any PingHistoryStore,
@@ -728,6 +733,10 @@ public actor PingScopeCloudSyncService {
         requestedHosts = hosts
         lifecycleGeneration &+= 1
         let transition = lifecycleGeneration
+        // Every enable update changes the retry's lifecycle. A timer from
+        // the previous generation must not suppress later append signals.
+        cancelScheduledSampleDrainRetry()
+        cancelScheduledSampleDeletionRetry()
         guard enabled else {
             let cancelledDrain = beginStoppingSampleDrain()
             await beforeDisableCoordinatorTeardown()
@@ -760,11 +769,11 @@ public actor PingScopeCloudSyncService {
         guard isCurrentTransition(transition), requestedSyncEnabled else { return }
         guard !isSyncEnabled else {
             await drainPendingHostDeletions()
-            schedulePendingSampleDeletionDrain()
             guard isCurrentLifecycle(transition) else { return }
             await uploadHosts(hosts)
             guard isCurrentLifecycle(transition) else { return }
             requestSampleDrain()
+            schedulePendingSampleDeletionDrain()
             return
         }
         await coordinator.setEnabled(enabled, serviceLifecycleGeneration: transition)
@@ -776,7 +785,6 @@ public actor PingScopeCloudSyncService {
         }
         isSyncEnabled = true
         await drainPendingHostDeletions()
-        schedulePendingSampleDeletionDrain()
         guard isCurrentLifecycle(transition) else { return }
         // start() fetches and applies remote changes first. Read the reconciled
         // shared store afterward so a remote edit/deletion is not overwritten by
@@ -790,6 +798,8 @@ public actor PingScopeCloudSyncService {
         await uploadInitialHosts(reconciledHosts, capturedAt: snapshotAt)
         guard isCurrentLifecycle(transition) else { return }
         _ = await flushSampleDrain()
+        guard isCurrentLifecycle(transition) else { return }
+        schedulePendingSampleDeletionDrain()
     }
 
     private func resumeAfterCoordinatorAccountRecovery() async {
@@ -799,7 +809,6 @@ public actor PingScopeCloudSyncService {
         let transition = lifecycleGeneration
         isSyncEnabled = true
         await drainPendingHostDeletions()
-        schedulePendingSampleDeletionDrain()
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
         let pendingDeletionIDs = await versions.pendingDeletions()
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
@@ -810,6 +819,8 @@ public actor PingScopeCloudSyncService {
         await uploadInitialHosts(hosts, capturedAt: snapshotAt)
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
         _ = await flushSampleDrain()
+        guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
+        schedulePendingSampleDeletionDrain()
     }
 
     private func suspendSampleDrainForAccountChange() {
@@ -820,6 +831,8 @@ public actor PingScopeCloudSyncService {
         drainRequested = false
         cancelAccumulatedSampleDrain()
         resetRetryState()
+        cancelScheduledSampleDeletionRetry()
+        sampleDrainCursor = nil
         let task = drainTask
         drainTask = nil
         task?.cancel()
@@ -849,7 +862,14 @@ public actor PingScopeCloudSyncService {
 
     private func uploadSampleBatch(_ samples: [PingResult]) async -> SampleUploadResult {
         do {
-            guard let confirmation = try await coordinator.uploadWithConfirmation(samples: samples, hosts: []) else {
+            guard let confirmation = try await coordinator.uploadWithConfirmation(
+                samples: samples,
+                hosts: [],
+                samplesValidator: { [historyStore] candidates in
+                    let liveIDs = try await historyStore.unsyncedSampleIDs(matching: candidates.map(\.id))
+                    return candidates.filter { liveIDs.contains($0.id) }
+                }
+            ) else {
                 return .failure(nil)
             }
             return .confirmation(confirmation)
@@ -956,6 +976,8 @@ public actor PingScopeCloudSyncService {
         drainRequested = false
         cancelAccumulatedSampleDrain()
         resetRetryState()
+        cancelScheduledSampleDeletionRetry()
+        sampleDrainCursor = nil
         let task = drainTask
         drainTask = nil
         task?.cancel()
@@ -968,27 +990,36 @@ public actor PingScopeCloudSyncService {
         var reachedEmptyQueue = false
         var scheduledRetryDelay: Duration?
         var shouldStopDrain = false
-        // IDs whose per-record CloudKit save failed in this drain only: skip
-        // them here so older healthy rows can upload, but let the next drain
-        // retry them once permissions/account state recover.
-        var deferredSampleIDs: Set<UUID> = []
+        var deferredSampleCount = 0
+        var wrappedScan = false
         while isCurrentDrain(generation) {
             if !sampleIDsAwaitingLocalAcknowledgement.isEmpty {
                 guard await acknowledgeConfirmedSamples(generation: generation) else { break }
                 if scheduledRetryDelay != nil || shouldStopDrain { break }
             }
             guard isCurrentDrain(generation) else { break }
-            let fetchLimit = Self.sampleUploadBatchLimit + deferredSampleIDs.count
-            guard let fetched = try? await historyStore.unsyncedSamples(limit: fetchLimit) else {
+            guard let samples = try? await historyStore.unsyncedSamples(
+                limit: Self.sampleUploadBatchLimit,
+                after: sampleDrainCursor
+            ) else {
                 break
             }
             guard isCurrentDrain(generation) else { break }
-            let samples = Array(fetched.lazy.filter { !deferredSampleIDs.contains($0.id) }
-                .prefix(Self.sampleUploadBatchLimit))
             guard !samples.isEmpty else {
-                if fetched.isEmpty { reachedEmptyQueue = true }
+                if sampleDrainCursor != nil {
+                    sampleDrainCursor = nil
+                    // Revisit the parked prefix only once per pass. A fully
+                    // failed page still ends the pass after 300 candidates.
+                    if !wrappedScan, deferredSampleCount == 0 {
+                        wrappedScan = true
+                        continue
+                    }
+                } else {
+                    reachedEmptyQueue = true
+                }
                 break
             }
+            let previousCursor = sampleDrainCursor
             let upload = await uploadSampleBatch(samples)
             guard isCurrentDrain(generation) else { break }
             var continueAfterSkippedDeferred = false
@@ -1003,7 +1034,12 @@ public actor PingScopeCloudSyncService {
                     }
                 }
             case let .confirmation(confirmation):
-                let requestedIDs = Set(samples.map(\.id))
+                // The coordinator can intentionally omit deleted snapshots.
+                // Only records actually submitted need confirmation/retry.
+                let requestedIDs = Set(samples.map(\.id)).intersection(
+                    confirmation.requestedRecordIDs.compactMap { UUID(uuidString: $0.recordName) }
+                )
+                if requestedIDs.isEmpty { continue }
                 let confirmedIDs = Set(confirmation.confirmedRecordIDs.compactMap {
                     UUID(uuidString: $0.recordName)
                 }).intersection(requestedIDs)
@@ -1032,12 +1068,13 @@ public actor PingScopeCloudSyncService {
                     if perRecordDeferred {
                         // Skip these rows for the rest of this drain so older
                         // healthy rows behind them can upload.
-                        deferredSampleIDs.formUnion(deferredErrors.keys)
+                        sampleDrainCursor = samples.last.map { PingHistoryOutboxCursor(sample: $0) }
+                        deferredSampleCount += deferredErrors.count
                         continueAfterSkippedDeferred = true
                         // Bound look-ahead work even when an entire backlog
                         // has permission failures. Keep these rows for recovery.
                         if deferredErrors.count == requestedIDs.count ||
-                            deferredSampleIDs.count >= Self.sampleUploadBatchLimit {
+                            deferredSampleCount >= Self.sampleUploadBatchLimit {
                             shouldStopDrain = true
                         }
                     } else {
@@ -1065,6 +1102,9 @@ public actor PingScopeCloudSyncService {
                     confirmedIDs.contains($0) || terminalIDs.contains($0)
                 }
                 if !transientErrors.isEmpty || !unknownIDs.isEmpty {
+                    // A timed retry must revisit the unconfirmed part of
+                    // this page rather than skipping it with deferred rows.
+                    sampleDrainCursor = previousCursor
                     var retryCandidates = transientErrors.map { retryDelay(for: $0) }
                     if !unknownIDs.isEmpty {
                         retryCandidates.append(Self.defaultSampleRetryDelay)
@@ -1089,6 +1129,7 @@ public actor PingScopeCloudSyncService {
         lastDrainReachedEmptyQueue = reachedEmptyQueue
         drainTask = nil
         if reachedEmptyQueue {
+            sampleDrainCursor = nil
             resetRetryState()
         }
         if let scheduledRetryDelay,
@@ -1230,14 +1271,15 @@ public actor PingScopeCloudSyncService {
         lifecycleGeneration: UInt,
         drainGeneration: UInt
     ) {
-        guard retryID == retryGeneration,
-              lifecycleGeneration == self.lifecycleGeneration,
+        guard retryID == retryGeneration else { return }
+        // Clear only this timer's handle, including stale-lifecycle exits.
+        retryTask = nil
+        guard lifecycleGeneration == self.lifecycleGeneration,
               drainGeneration == self.drainGeneration,
               isSyncEnabled,
               !Task.isCancelled else {
             return
         }
-        retryTask = nil
         requestSampleDrain()
     }
 
@@ -1395,6 +1437,7 @@ public actor PingScopeCloudSyncService {
         guard isSyncEnabled, requestedSyncEnabled else { return nil }
         sampleDeletionDrainRequested = true
         if let sampleDeletionDrainTask { return sampleDeletionDrainTask }
+        if let sampleDeletionRetryTask { return sampleDeletionRetryTask }
         let drainLifecycle = lifecycleGeneration
         let task = Task { await self.runPendingSampleDeletionDrain(lifecycle: drainLifecycle) }
         sampleDeletionDrainTask = task
@@ -1406,10 +1449,16 @@ public actor PingScopeCloudSyncService {
             sampleDeletionDrainTask = nil
             // A new enable may have joined an old generation's in-flight
             // upload. Give that new lifecycle its own drain after teardown.
-            if drainLifecycle != lifecycleGeneration, sampleDeletionDrainRequested {
-                _ = startPendingSampleDeletionDrain()
+            if sampleDeletionDrainRequested, isSyncEnabled, requestedSyncEnabled {
+                if drainLifecycle != lifecycleGeneration {
+                    _ = startPendingSampleDeletionDrain()
+                } else {
+                    scheduleSampleDeletionRetry()
+                }
             }
         }
+        guard drainLifecycle == lifecycleGeneration else { return }
+        sampleDeletionDrainRequested = false
         guard await versions.preparePersistence(tombstoneStore: tombstoneStore) else { return }
         do {
             while drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled, !Task.isCancelled {
@@ -1436,6 +1485,34 @@ public actor PingScopeCloudSyncService {
         } catch {
             DebugLog.write("CloudKit sample deletion drain storage failed; queue retained: \(error)")
         }
+    }
+
+    private func scheduleSampleDeletionRetry() {
+        guard sampleDeletionRetryTask == nil else { return }
+        sampleDeletionRetryGeneration &+= 1
+        let retryID = sampleDeletionRetryGeneration
+        let lifecycle = lifecycleGeneration
+        sampleDeletionRetryTask = Task { [weak self] in
+            do {
+                try await self?.sleep(Self.defaultSampleRetryDelay)
+            } catch {
+                return
+            }
+            await self?.fireSampleDeletionRetry(retryID: retryID, lifecycle: lifecycle)
+        }
+    }
+
+    private func fireSampleDeletionRetry(retryID: UInt, lifecycle: UInt) async {
+        guard retryID == sampleDeletionRetryGeneration else { return }
+        sampleDeletionRetryTask = nil
+        guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
+        await startPendingSampleDeletionDrain()?.value
+    }
+
+    private func cancelScheduledSampleDeletionRetry() {
+        sampleDeletionRetryGeneration &+= 1
+        sampleDeletionRetryTask?.cancel()
+        sampleDeletionRetryTask = nil
     }
 
     private func uploadSampleDeletions(_ ids: [UUID]) async -> Bool {
@@ -1510,6 +1587,14 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
 
     public func unsyncedSamples(limit: Int) async throws -> [PingResult] {
         try await destination.unsyncedSamples(limit: limit)
+    }
+
+    public func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        try await destination.unsyncedSamples(limit: limit, after: cursor)
+    }
+
+    public func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await destination.unsyncedSampleIDs(matching: ids)
     }
 
     public func markSamplesSynced(ids: [UUID]) async throws {

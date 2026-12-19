@@ -1202,6 +1202,97 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(events, [])
     }
 
+    func testStartupApplyFailureDuringSendCannotReportSuccessfulActivation() async throws {
+        let fixture = makeRealBoundaryFixture(onRemoteChanges: { _, _ in
+            throw CloudSyncBoundaryError.remoteApplyFailed
+        })
+        fixture.host.setSendHook { delegate in
+            await delegate.applyRemoteChanges(records: [], deletions: [])
+            await delegate.setActive(false)
+        }
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
+
+        await coordinator.setEnabled(true)
+
+        let status = await coordinator.status
+        XCTAssertEqual(status, .failed("remoteApplyFailed"))
+        let activeHandles = await fixture.host.activeHandleCount()
+        XCTAssertEqual(activeHandles, 0)
+        await coordinator.setEnabled(false)
+    }
+
+    func testSubscriptionOwnershipSurvivesRelaunchAndFailedEngineConstruction() async throws {
+        let stateKey = "CloudSyncSubscriptionOwnership.\(UUID().uuidString)"
+        defer {
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+        let previous = makeRealBoundaryFixture(stateKey: stateKey)
+        try await previous.boundary.start()
+
+        // Model a process exit without stop(), followed by a launch whose
+        // engine cannot be constructed even after discarding serialization.
+        let relaunched = makeRealBoundaryFixture(stateKey: stateKey)
+        relaunched.host.failEngineConstruction(times: 2)
+        do {
+            try await relaunched.boundary.start()
+            XCTFail("expected both construction attempts to fail")
+        } catch {}
+        await relaunched.boundary.stop()
+
+        let deletedIDs = await relaunched.host.deletedSubscriptionIDs()
+        XCTAssertEqual(deletedIDs, [relaunched.subscriptionID])
+
+        let afterConfirmedDeletion = makeRealBoundaryFixture(stateKey: stateKey)
+        await afterConfirmedDeletion.boundary.stop()
+        let events = await afterConfirmedDeletion.host.events()
+        XCTAssertEqual(events, [], "confirmed deletion must clear persisted ownership")
+        await previous.boundary.stop()
+    }
+
+    func testLegacySerializedStateAllowsSubscriptionCleanupWithoutNewEngine() async {
+        let stateKey = "CloudSyncLegacySubscription.\(UUID().uuidString)"
+        defer {
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+        UserDefaults.standard.set(Data("previous engine state".utf8), forKey: stateKey)
+        let fixture = makeRealBoundaryFixture(stateKey: stateKey)
+
+        await fixture.boundary.stop()
+
+        let deletedIDs = await fixture.host.deletedSubscriptionIDs()
+        XCTAssertEqual(deletedIDs, [fixture.subscriptionID])
+        let initialEvents = await fixture.host.events()
+        XCTAssertEqual(initialEvents.first, .prepareResources)
+        let nextLaunch = makeRealBoundaryFixture(stateKey: stateKey)
+        await nextLaunch.boundary.stop()
+        let events = await nextLaunch.host.events()
+        XCTAssertEqual(events, [], "old serialization must not undo a confirmed deletion")
+    }
+
+    func testPersistedSubscriptionOwnershipSurvivesLiveHostResourceFailure() async {
+        let stateKey = "CloudSyncOwnedSubscriptionUnavailable.\(UUID().uuidString)"
+        let ownershipKey = stateKey + ".SubscriptionMayExist"
+        defer { UserDefaults.standard.removeObject(forKey: ownershipKey) }
+        UserDefaults.standard.set(true, forKey: ownershipKey)
+        let host = LiveCloudKitEngineHost(
+            containerIdentifier: "iCloud.test.unentitled",
+            containerProvider: DefaultCloudKitContainerProvider(entitledContainerIdentifiers: { [] })
+        )
+        let boundary = CKSyncEngineBoundary(
+            engineHost: host, stateKey: stateKey,
+            subscriptionID: "CloudSyncOwnedSubscriptionUnavailable"
+        )
+
+        await boundary.stop()
+
+        XCTAssertTrue(
+            UserDefaults.standard.bool(forKey: ownershipKey),
+            "a live host without resources did not confirm deletion"
+        )
+    }
+
     func testAccountSwitchRetiresEngineAndClearsStaleSerializedStateBeforeRestart() async {
         let stateKey = "CloudSyncAccountSwitchTests-\(UUID().uuidString)"
         defer { UserDefaults.standard.removeObject(forKey: stateKey) }
@@ -3338,6 +3429,8 @@ private final class RecordingCloudKitEngineHost: CloudKitEngineHosting, @uncheck
     private var availability: CloudSyncAccountAvailability = .privateAccount
     private var recordedStatePresenceAtEngineCreation: [Bool] = []
     private var fetchHook: (@Sendable (PingScopeCKSyncEngineDelegate) async -> Void)?
+    private var sendHook: (@Sendable (PingScopeCKSyncEngineDelegate) async -> Void)?
+    private var engineConstructionFailures = 0
 
     init(
         deleteError: CKError?,
@@ -3379,15 +3472,23 @@ private final class RecordingCloudKitEngineHost: CloudKitEngineHosting, @uncheck
         stateSerialization: CKSyncEngine.State.Serialization?,
         delegate: any CKSyncEngineDelegate,
         subscriptionID: CKSubscription.ID
-    ) -> CloudKitEngineHandle {
+    ) throws -> CloudKitEngineHandle {
         let handle = CloudKitEngineHandle()
-        lock.withLock {
+        try lock.withLock {
+            if engineConstructionFailures > 0 {
+                engineConstructionFailures -= 1
+                throw CloudSyncBoundaryError.inactive
+            }
             activeHandles.insert(handle)
             delegates[handle] = delegate as? PingScopeCKSyncEngineDelegate
             recordedStatePresenceAtEngineCreation.append(serializedStateExists())
             recordedEvents.append(.createEngine(subscriptionID: subscriptionID))
         }
         return handle
+    }
+
+    func failEngineConstruction(times: Int) {
+        lock.withLock { engineConstructionFailures = times }
     }
 
     func addPendingDatabaseChanges(
@@ -3430,6 +3531,13 @@ private final class RecordingCloudKitEngineHost: CloudKitEngineHosting, @uncheck
                 })
             )
         }
+        if let delegate = outcome.0, let hook = lock.withLock({ sendHook }) {
+            await hook(delegate)
+        }
+    }
+
+    func setSendHook(_ hook: @escaping @Sendable (PingScopeCKSyncEngineDelegate) async -> Void) {
+        lock.withLock { sendHook = hook }
     }
 
     func fetchChanges(on handle: CloudKitEngineHandle) async throws {
