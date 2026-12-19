@@ -31,7 +31,9 @@ public struct CloudSyncHostVersion: Equatable, Sendable {
     }
 
     public static func == (lhs: CloudSyncHostVersion, rhs: CloudSyncHostVersion) -> Bool {
-        lhs.config == rhs.config && lhs.modifiedAt == rhs.modifiedAt
+        lhs.config == rhs.config
+            && lhs.modifiedAt == rhs.modifiedAt
+            && lhs.queuedAt == rhs.queuedAt
     }
 }
 

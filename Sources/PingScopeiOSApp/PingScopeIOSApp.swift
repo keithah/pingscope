@@ -371,6 +371,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
     @Published private(set) var historyLocationTaggingEnabled: Bool
     private var lastHistoryRefreshAt: Date?
     private var lastPublishedWidgetSnapshot: WidgetSnapshot?
+    private var widgetSnapshotPublishTask: Task<Void, Never>?
+    private var widgetSnapshotPublishToken: UUID?
     private var lastWidgetTimelineReloadAt: Date?
     private let widgetPublishPolicy = WidgetSnapshotPublishPolicy()
     private var powerMonitor: PowerActivityMonitor?
@@ -2252,6 +2254,22 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     private func publishWidgetSnapshot(allHostsSnapshots: [LiveMonitorSessionSnapshot]? = nil) async {
+        let previous = widgetSnapshotPublishTask
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.performWidgetSnapshotPublish(allHostsSnapshots: allHostsSnapshots)
+        }
+        widgetSnapshotPublishToken = token
+        widgetSnapshotPublishTask = task
+        await task.value
+        if widgetSnapshotPublishToken == token {
+            widgetSnapshotPublishTask = nil
+        }
+    }
+
+    private func performWidgetSnapshotPublish(allHostsSnapshots: [LiveMonitorSessionSnapshot]? = nil) async {
         let generatedAt = Date()
         let scopeAtEntry = hostScope
         let liveSnapshots: [LiveMonitorSessionSnapshot]

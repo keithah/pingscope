@@ -25,8 +25,9 @@ public enum TimeoutRaceOutcome<Value: Sendable>: Sendable {
 /// pinning its caller.
 public enum TimeoutRace {
     /// Runs `operation`, returning `.timeout` if `duration` elapses first.
-    /// If the caller is cancelled, returns `.cancelled` immediately and
-    /// cancels both children.
+    /// If the caller is cancelled, resolves `.cancelled` without waiting for
+    /// the operation, cancels both children, and joins them within two
+    /// seconds.
     public static func run<Value: Sendable>(
         _ duration: Duration,
         operation: @escaping @Sendable () async throws -> Value

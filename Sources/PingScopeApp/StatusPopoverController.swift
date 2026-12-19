@@ -114,7 +114,9 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         // Never orphan a previously shown popover (e.g. status-item popover
         // open, then overlay graph click calls show() directly).
         if let popover {
-            if !popover.isDetached {
+            if popover.isDetached {
+                popover.contentViewController?.view.window?.close()
+            } else {
                 popover.performClose(nil)
             }
             self.popover = nil
@@ -186,10 +188,12 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidDetach(_ popover: NSPopover) {
+        guard popover === self.popover else { return }
         finishDetach()
     }
 
     func detachableWindow(for popover: NSPopover) -> NSWindow? {
+        guard popover === self.popover else { return nil }
         guard let window = makeDetachedWindow() else { return nil }
         // AppKit does not call popoverDidDetach when it uses a replacement
         // window supplied here, so run the same cleanup on this path too.

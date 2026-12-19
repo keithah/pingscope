@@ -1,5 +1,7 @@
 import Foundation
 
+private let boundedBufferMaximumCapacity = 1_000_000
+
 public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
     public private(set) var capacity: Int
     private var storage: [Element?]
@@ -56,7 +58,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
     }
 
     public init(capacity: Int) {
-        self.capacity = max(1, capacity)
+        self.capacity = min(max(1, capacity), boundedBufferMaximumCapacity)
         self.storage = Array(repeating: nil, count: self.capacity)
         self.startIndex = 0
         self.storedCount = 0
@@ -64,7 +66,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
     }
 
     public init(elements: [Element], capacity: Int) {
-        self.capacity = max(1, capacity)
+        self.capacity = min(max(1, capacity), boundedBufferMaximumCapacity)
         self.storage = Array(repeating: nil, count: self.capacity)
         self.startIndex = 0
         let retainedElements = elements.suffix(self.capacity)
@@ -144,7 +146,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
     }
 
     public mutating func setCapacity(_ newCapacity: Int) {
-        let normalizedCapacity = max(1, newCapacity)
+        let normalizedCapacity = min(max(1, newCapacity), boundedBufferMaximumCapacity)
         guard normalizedCapacity != capacity else { return }
 
         let retainedElements = Array(elements.suffix(normalizedCapacity))
@@ -180,7 +182,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         // A corrupt/hostile payload must not allocate `capacity` slots
         // blindly (capacity == Int.max traps/OOMs). Reject capacities above
         // a fixed cap before allocating storage.
-        guard decodedCapacity <= 1_000_000 else {
+        guard decodedCapacity <= boundedBufferMaximumCapacity else {
             throw DecodingError.dataCorruptedError(
                 forKey: .capacity,
                 in: container,

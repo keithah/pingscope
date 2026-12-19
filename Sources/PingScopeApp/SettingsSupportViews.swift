@@ -352,7 +352,11 @@ struct UnitNumberField: View {
 
     private static func text(for value: Double) -> String {
         guard value.isFinite else { return "0" }
-        return "\(Int(min(max(value.rounded(), -9e18), 9e18)))"
+        let clamped = min(max(value, -9e18), 9e18)
+        if clamped == clamped.rounded() {
+            return "\(Int(clamped))"
+        }
+        return String(clamped)
     }
 
     private static func number(from text: String) -> Double? {

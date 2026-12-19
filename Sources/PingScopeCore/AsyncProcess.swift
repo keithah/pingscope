@@ -360,7 +360,8 @@ private final class ProcessBox: @unchecked Sendable {
             let lateDescendants = captureDescendantProcesses(
                 of: parentProcessID,
                 expectedRootIdentity: rootIdentity,
-                excluding: knownIdentities
+                excluding: knownIdentities,
+                deadline: deadline
             )
             for descendant in lateDescendants {
                 knownIdentities.insert(descendant.identity)
@@ -408,17 +409,18 @@ private final class ProcessBox: @unchecked Sendable {
     private func captureDescendantProcesses(
         of rootProcessID: pid_t,
         expectedRootIdentity: AsyncProcessInstanceIdentity? = nil,
-        excluding knownIdentities: Set<AsyncProcessInstanceIdentity> = []
+        excluding knownIdentities: Set<AsyncProcessInstanceIdentity> = [],
+        deadline: ContinuousClock.Instant? = nil
     ) -> [AsyncProcessCapturedProcess] {
         guard rootProcessID > 0,
               let rootIdentity = currentProcessIdentity(rootProcessID) else { return [] }
         if let expectedRootIdentity, rootIdentity != expectedRootIdentity { return [] }
         // Cleanup must not itself become the denial of service: a forking
-        // child would otherwise keep the walk (and its pgrep spawns) ahead
-        // of any signal forever. Cap both the count and the walk duration;
-        // the caller re-sweeps before KILL to catch post-TERM spawns.
-        let maxDescendants = 256
-        let captureDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        // child would otherwise keep the walk ahead of any signal forever.
+        // Bound the walk by time, and honour an enclosing TERM grace deadline
+        // so a late sweep cannot delay escalation past that budget.
+        let ownDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let captureDeadline = deadline.map { min($0, ownDeadline) } ?? ownDeadline
         var descendants: [AsyncProcessCapturedProcess] = []
         var pendingParents = [
             AsyncProcessCapturedProcess(
@@ -429,14 +431,14 @@ private final class ProcessBox: @unchecked Sendable {
         var seen = Set([rootProcessID])
 
         captureLoop: while let parent = pendingParents.popLast() {
-            if descendants.count >= maxDescendants || ContinuousClock.now >= captureDeadline {
+            if ContinuousClock.now >= captureDeadline {
                 logger?("async process descendant capture truncated count=\(descendants.count)")
                 break
             }
             guard parent.isCurrent else { continue }
             let childProcessIDs = directChildProcessIDs(of: parent.identity.processID)
             // Recheck the parent after the lookup: its PID may have been
-            // reaped and reused while pgrep ran. Discard children from a
+            // reaped and reused while the lookup ran. Discard children from a
             // replacement tree.
             guard parent.isCurrent else { continue }
             for childProcessID in childProcessIDs
@@ -450,9 +452,7 @@ private final class ProcessBox: @unchecked Sendable {
                     pendingParents.append(child)
                     continue
                 }
-                // Check inside the fan-out too: one parent with a huge
-                // number of children must not bypass the cap/deadline.
-                if descendants.count >= maxDescendants || ContinuousClock.now >= captureDeadline {
+                if ContinuousClock.now >= captureDeadline {
                     logger?("async process descendant capture truncated count=\(descendants.count)")
                     break captureLoop
                 }
@@ -464,59 +464,26 @@ private final class ProcessBox: @unchecked Sendable {
     }
 
     private func directChildProcessIDs(of parentProcessID: pid_t) -> [pid_t] {
-        let childLookup = Process()
-        let output = Pipe()
-        childLookup.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        childLookup.arguments = ["-P", "\(parentProcessID)"]
-        childLookup.standardOutput = output
-        childLookup.standardError = FileHandle.nullDevice
-        do {
-            try childLookup.run()
-            // Bounded drain: pgrep should exit immediately, but never let
-            // descendant discovery hang on its pipe. Poll in slices up to a
-            // 2s deadline, then terminate the helper.
-            let readHandle = output.fileHandleForReading
-            var data = Data()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-            while ContinuousClock.now < deadline {
-                var pollFD = pollfd(fd: readHandle.fileDescriptor, events: Int16(POLLIN), revents: 0)
-                let result = poll(&pollFD, 1, 50)
-                if result > 0 {
-                    let chunk = (try? readHandle.read(upToCount: 8_192)) ?? Data()
-                    if chunk.isEmpty { break }
-                    data.append(chunk)
-                    if data.count > 1_048_576 { break }
-                } else if result < 0 && errno != EINTR {
-                    break
-                }
+        guard parentProcessID > 0 else { return [] }
+        // Direct kernel lookup: fast, complete, and it spawns no helper whose
+        // own lifetime would need to be bounded by the TERM grace budget.
+        var capacity = 64
+        let maximumCapacity = 65_536
+        while capacity <= maximumCapacity {
+            var buffer = [pid_t](repeating: 0, count: capacity)
+            let byteCount = Int32(capacity * MemoryLayout<pid_t>.size)
+            let result = proc_listchildpids(parentProcessID, &buffer, byteCount)
+            if result < 0 {
+                logger?("async process descendant discovery failed errno=\(errno)")
+                return []
             }
-            if childLookup.isRunning {
-                childLookup.terminate()
+            let count = Int(result)
+            if count < capacity {
+                return Array(buffer.prefix(count)).filter { $0 > 0 }
             }
-            // Bound the reap too: a pgrep that ignores SIGTERM must not pin
-            // a cleanup worker forever. Poll for exit, escalate to SIGKILL,
-            // and abandon the helper if it still refuses to die (the OS
-            // reaps the zombie when this process exits).
-            let reapDeadline = ContinuousClock.now.advanced(by: .seconds(1))
-            while childLookup.isRunning, ContinuousClock.now < reapDeadline {
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-            if childLookup.isRunning {
-                kill(childLookup.processIdentifier, SIGKILL)
-                let killDeadline = ContinuousClock.now.advanced(by: .seconds(1))
-                while childLookup.isRunning, ContinuousClock.now < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.01)
-                }
-            }
-            if !childLookup.isRunning {
-                childLookup.waitUntilExit()
-            }
-            guard let text = String(data: data, encoding: .utf8) else { return [] }
-            return text.split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
-        } catch {
-            logger?("async process descendant discovery failed: \(error)")
-            return []
+            capacity *= 2
         }
+        return []
     }
 
 }
@@ -728,10 +695,10 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
         while true {
             let cancelled = lock.withLock { isCancelled }
             if cancelled {
-                guard operations.waitForReadable != nil else { return (data, true) }
+                guard operations.waitForReadable != nil else { return (data, truncated) }
                 postCancelChunks += 1
                 if postCancelChunks > maxPostCancelChunks {
-                    return (data, true)
+                    return (data, truncated)
                 }
             }
             if let waitForReadable = operations.waitForReadable {
@@ -743,12 +710,13 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
                     // No data within a poll slice and cancellation was
                     // requested: stop instead of blocking forever behind a
                     // writer (e.g. a grandchild) that never closes the pipe.
-                    return (data, true)
+                    // This is early termination, not a byte-cap hit.
+                    return (data, truncated)
                 } else {
                     continue
                 }
             } else if cancelled {
-                return (data, true)
+                return (data, truncated)
             }
             guard let chunk = operations.read(8_192), !chunk.isEmpty else {
                 return (data, truncated)

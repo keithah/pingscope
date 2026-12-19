@@ -145,6 +145,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var isTestingDraftHost = false
     @Published var editingHostID: UUID?
     @Published var isCreatingHost = false
+    var pendingDraftEnablesLocalNetworkProbes = false
     @Published var showsAdvancedHostFields = false
     @Published private(set) var gatewayDetectionText: String?
     @Published var notificationRules: NotificationRuleSet {
@@ -757,6 +758,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         host.displayName = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         host.address = host.address.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedHost = host
+        if pendingDraftEnablesLocalNetworkProbes {
+            allowsLocalNetworkProbes = true
+        }
         applyHostOptimistically(savedHost)
         clearDraftHost()
         performUserHostMutation { runtime in
@@ -767,6 +771,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     func clearDraftHost() {
         editingHostID = nil
         isCreatingHost = false
+        pendingDraftEnablesLocalNetworkProbes = false
         showsAdvancedHostFields = false
         draftHostID = UUID()
         draftHostName = ""
@@ -1040,8 +1045,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 // action succeeded.
                 if (self.editingHostID == nil && !self.isCreatingHost)
                     || self.editingHostID == gatewayHost.id {
-                    self.allowsLocalNetworkProbes = true
-                    self.loadDraft(from: gatewayHost)
+                    self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)
                     self.gatewayDetectionText = "\(gatewayHost.address) detected — review and tap Save Host"
                 } else {
                     self.gatewayDetectionText = "\(gatewayHost.address) detected — save or cancel the open editor first"

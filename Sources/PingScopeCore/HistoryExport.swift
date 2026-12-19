@@ -471,10 +471,10 @@ private extension JSONEncoder {
     static var historyEncoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .custom { date, encoder in
-            var container = encoder.singleValueContainer()
-            try container.encode(exportTimestampFormatter().string(from: date))
-        }
+        // JSON stays in the standard whole-second .iso8601 form so existing
+        // readers using .iso8601 can decode it. CSV and text keep fractional
+        // timestamps via exportTimestampFormatter().
+        encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
 

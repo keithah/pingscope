@@ -190,6 +190,9 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             let legacyResult = UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load()
             if migratesFromStandard, legacyResult.source == .unreadable {
                 stashUnreadableLegacyBlob()
+                if let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
+                    defaults.set(legacyScope, forKey: hostScopeKey)
+                }
                 return (defaultHosts, nil, nil)
             }
             if migratesFromStandard,
