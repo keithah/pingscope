@@ -1024,35 +1024,37 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             } else {
                 Optional<HostConfig>.none
             }
-            await MainActor.run {
-                guard let host = resolvedHost else {
-                    self.gatewayDetectionText = "No default gateway found"
-                    return
-                }
-                var gatewayHost = host
-                if let existingHost = self.snapshot.hosts.first(where: {
-                    $0.address == host.address || $0.displayName == host.displayName
-                }) {
-                    gatewayHost.id = existingHost.id
-                }
-                // Draft-only: the editor's Save adds the host, Cancel truly
-                // cancels (previously the host was upserted immediately and
-                // Cancel could not undo it). Don't clobber an unrelated
-                // in-progress edit — or a new-host draft in progress
-                // (isCreatingHost with no editingHostID) — with the detected
-                // draft, and don't enable local-network probing unless the
-                // draft is actually shown. In the blocked case the detected
-                // draft is discarded, so the status text must say why no
-                // editor opened — "<address> detected" alone reads like the
-                // action succeeded.
-                if (self.editingHostID == nil && !self.isCreatingHost)
-                    || self.editingHostID == gatewayHost.id {
-                    self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)
-                    self.gatewayDetectionText = "\(gatewayHost.address) detected — review and tap Save Host"
-                } else {
-                    self.gatewayDetectionText = "\(gatewayHost.address) detected — save or cancel the open editor first"
-                }
-            }
+            await MainActor.run { self.presentDetectedGatewayDraft(resolvedHost) }
+        }
+    }
+
+    func presentDetectedGatewayDraft(_ resolvedHost: HostConfig?) {
+        guard let host = resolvedHost else {
+            self.gatewayDetectionText = "No default gateway found"
+            return
+        }
+        var gatewayHost = host
+        if let existingHost = self.snapshot.hosts.first(where: {
+            $0.address == host.address || $0.displayName == host.displayName
+        }) {
+            gatewayHost.id = existingHost.id
+        }
+        // Draft-only: the editor's Save adds the host, Cancel truly
+        // cancels (previously the host was upserted immediately and
+        // Cancel could not undo it). Don't clobber an unrelated
+        // in-progress edit — or a new-host draft in progress
+        // (isCreatingHost with no editingHostID) — with the detected
+        // draft, and don't enable local-network probing unless the
+        // draft is actually shown. In the blocked case the detected
+        // draft is discarded, so the status text must say why no
+        // editor opened — "<address> detected" alone reads like the
+        // action succeeded.
+        if (self.editingHostID == nil && !self.isCreatingHost)
+            || self.editingHostID == gatewayHost.id {
+            self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)
+            self.gatewayDetectionText = "\(gatewayHost.address) detected — review and tap Save Host"
+        } else {
+            self.gatewayDetectionText = "\(gatewayHost.address) detected — save or cancel the open editor first"
         }
     }
 

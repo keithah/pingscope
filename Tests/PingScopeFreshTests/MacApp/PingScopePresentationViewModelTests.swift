@@ -536,6 +536,35 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertTrue(model.allowsLocalNetworkProbes)
     }
 
+    func testCancelledOrBlockedGatewayDraftNeverEnablesLocalProbes() {
+        let previous = UserDefaults.standard.allowsLocalNetworkProbes
+        defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
+        let model = PingScopeModel()
+        model.allowsLocalNetworkProbes = false
+        let gateway = DefaultGatewayDetector.gatewayHost(address: "192.168.1.1")
+        model.presentDetectedGatewayDraft(gateway)
+        XCTAssertFalse(model.allowsLocalNetworkProbes)
+        XCTAssertTrue(model.pendingDraftEnablesLocalNetworkProbes)
+        model.clearDraftHost()
+        XCTAssertFalse(model.allowsLocalNetworkProbes)
+        XCTAssertFalse(model.pendingDraftEnablesLocalNetworkProbes)
+
+        let unrelated = HostConfig(displayName: "Unrelated", address: "1.1.1.1")
+        model.loadDraft(from: unrelated)
+        model.presentDetectedGatewayDraft(gateway)
+        XCTAssertEqual(model.draftHost.id, unrelated.id)
+        XCTAssertFalse(model.pendingDraftEnablesLocalNetworkProbes)
+        XCTAssertFalse(model.allowsLocalNetworkProbes)
+        XCTAssertTrue(model.gatewayDetectionText?.contains("save or cancel the open editor first") == true)
+
+        model.beginAddingHost()
+        let draftID = model.draftHost.id
+        model.presentDetectedGatewayDraft(gateway)
+        XCTAssertEqual(model.draftHost.id, draftID)
+        XCTAssertFalse(model.pendingDraftEnablesLocalNetworkProbes)
+        XCTAssertFalse(model.allowsLocalNetworkProbes)
+    }
+
     func testStarlinkDetectionEnablesLocalNetworkForDetectedDish() {
         let oldAllowsLocalNetworkProbes = UserDefaults.standard.allowsLocalNetworkProbes
         defer {

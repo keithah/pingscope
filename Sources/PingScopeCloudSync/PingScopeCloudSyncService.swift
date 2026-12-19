@@ -147,8 +147,13 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             .compactMap(UUID.init(uuidString:)))
         if !ids.isEmpty {
             await tombstoneStore.markPendingSampleDeletions(Array(ids))
-            guard let persisted = try? await tombstoneStore.pendingSampleDeletions(),
-                  ids.isSubset(of: persisted) else {
+            let persisted: Set<UUID>?
+            if let metadataStore = tombstoneStore as? any CloudSyncHistoryMetadataStoring {
+                persisted = try? await metadataStore.pendingSampleDeletions(matching: Array(ids))
+            } else {
+                persisted = try? await tombstoneStore.pendingSampleDeletions()
+            }
+            guard let persisted, ids.isSubset(of: persisted) else {
                 DebugLog.write("CloudKit legacy sample deletion import failed; source retained")
                 return false
             }
