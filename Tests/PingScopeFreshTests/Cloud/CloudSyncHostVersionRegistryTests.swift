@@ -226,6 +226,73 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         XCTAssertEqual(versions.count, 1)
     }
 
+    func testNonFiniteStoredTimestampsDoNotBlockSaneHostVersions() async throws {
+        for invalidTimestamp in [Double.nan, Double.infinity, -Double.infinity] {
+            let suiteName = "CloudSyncNonFiniteHostVersion.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let host = localHost()
+            let unaffectedHost = localHost("Unaffected")
+            let now = Date()
+            let unaffectedTimestamp = now.addingTimeInterval(3_600)
+            let seed = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            await seed.recordIfNotSuperseded([
+                CloudSyncHostVersion(config: host, modifiedAt: now),
+                CloudSyncHostVersion(config: unaffectedHost, modifiedAt: unaffectedTimestamp)
+            ])
+            let key = "PingScope.CloudSync.HostModifiedAt"
+            defaults.set([
+                host.id.uuidString: invalidTimestamp,
+                unaffectedHost.id.uuidString: unaffectedTimestamp.timeIntervalSince1970
+            ], forKey: key)
+            let persisted = try XCTUnwrap(defaults.dictionary(forKey: key) as? [String: Double])
+            XCTAssertFalse(try XCTUnwrap(persisted[host.id.uuidString]).isFinite, "the fixture must retain its invalid value")
+
+            let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let restoredTimestamp = await registry.modifiedAt(for: host.id)
+            let restoredConfig = await registry.config(for: host.id)
+            let unaffected = await registry.modifiedAt(for: unaffectedHost.id)
+            XCTAssertNil(restoredTimestamp, "nonfinite ordering metadata must be discarded")
+            XCTAssertEqual(restoredConfig, host, "discarding a timestamp must retain the accepted configuration")
+            XCTAssertEqual(
+                try XCTUnwrap(unaffected).timeIntervalSince1970,
+                unaffectedTimestamp.timeIntervalSince1970,
+                accuracy: 0.000_001,
+                "valid peer-clock ordering must survive reload"
+            )
+
+            var peer = host
+            peer.displayName = "Sane peer edit"
+            let peerVersion = CloudSyncHostVersion(config: peer, modifiedAt: now.addingTimeInterval(10))
+            let conflictTimestamp = await registry.conflictModifiedAt(for: host.id)
+            let localVersion = CloudSyncHostVersion(config: host, modifiedAt: conflictTimestamp ?? .distantPast)
+            XCTAssertEqual(CloudSyncConflictResolver.resolve(local: localVersion, remote: peerVersion), peerVersion)
+
+            let initialVersions = await registry.initialVersions(for: [host], capturedAt: now, now: now)
+            let initial = try XCTUnwrap(initialVersions.first)
+            XCTAssertTrue(initial.modifiedAt.timeIntervalSince1970.isFinite)
+            XCTAssertEqual(initial.modifiedAt, now, "initial upload must replace the unusable stored timestamp")
+            var edit = host
+            edit.displayName = "Sane local edit"
+            let changedVersions = await registry.changedVersions(for: [edit], modifiedAt: now.addingTimeInterval(1))
+            let changed = try XCTUnwrap(changedVersions.first)
+            XCTAssertTrue(changed.modifiedAt.timeIntervalSince1970.isFinite)
+            XCTAssertGreaterThan(changed.modifiedAt, initial.modifiedAt)
+            XCTAssertEqual(CloudSyncConflictResolver.resolve(local: changed, remote: peerVersion), peerVersion)
+
+            await registry.applyBatch([peerVersion], confirmingDeletions: [])
+            let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let acceptedConfig = await reloaded.config(for: host.id)
+            let acceptedTimestamp = await reloaded.modifiedAt(for: host.id)
+            XCTAssertEqual(acceptedConfig, peer)
+            XCTAssertEqual(
+                try XCTUnwrap(acceptedTimestamp).timeIntervalSince1970,
+                peerVersion.modifiedAt.timeIntervalSince1970,
+                accuracy: 0.000_001
+            )
+        }
+    }
+
     func testSupportedPeerClockSkewOrderingSurvivesRestart() async throws {
         let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
@@ -356,6 +423,148 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             // deletion's accept time.
             let reAdded = await registry.changedVersions(for: [remote], modifiedAt: Date())
             XCTAssertEqual(reAdded.count, 1)
+        }
+    }
+
+    func testExplicitReservationsRejectOlderCapturesAndLateAcknowledgementsAfterClockRollback() async throws {
+        try await withRegistry { registry in
+            let original = localHost("Acknowledged")
+            let acceptedAt = Date()
+            await registry.recordIfNotSuperseded([
+                CloudSyncHostVersion(config: original, modifiedAt: acceptedAt)
+            ])
+            var firstEdit = original
+            firstEdit.displayName = "A"
+            var latestEdit = original
+            latestEdit.displayName = "B"
+            let firstQueuedAt = acceptedAt.addingTimeInterval(3_600)
+            let latestQueuedAt = acceptedAt.addingTimeInterval(-60)
+            await registry.reserveHostEdits([firstEdit], modifiedAt: firstQueuedAt)
+            let firstVersions = await registry.changedVersions(for: [firstEdit], modifiedAt: firstQueuedAt)
+            let first = try XCTUnwrap(firstVersions.first)
+            await registry.reserveHostEdits([latestEdit], modifiedAt: latestQueuedAt)
+            let latestVersions = await registry.changedVersions(for: [latestEdit], modifiedAt: latestQueuedAt)
+            let latest = try XCTUnwrap(latestVersions.first)
+
+            XCTAssertGreaterThan(latest.modifiedAt, first.modifiedAt, "reservation order must survive clock rollback")
+            XCTAssertEqual(latest.queuedAt, latestQueuedAt)
+            let acknowledgedBeforeUpload = await registry.config(for: original.id)
+            XCTAssertEqual(acknowledgedBeforeUpload, original)
+            let staleCaptures = await registry.changedVersions(for: [firstEdit], modifiedAt: firstQueuedAt)
+            XCTAssertTrue(staleCaptures.isEmpty, "a delayed A must not mint above B's reservation")
+            let queuedBeforeLatestReservation = await registry.filterStillCurrent([first])
+            XCTAssertTrue(queuedBeforeLatestReservation.isEmpty, "the coordinator's queued worker must reject A")
+            await registry.recordIfNotSuperseded([first])
+            let afterLateAcknowledgement = await registry.config(for: original.id)
+            XCTAssertEqual(afterLateAcknowledgement, original, "an in-flight A acknowledgement must not replace B's intent")
+
+            let staleInitial = await registry.initialVersions(for: [firstEdit], capturedAt: firstQueuedAt)
+            let currentInitial = await registry.initialVersions(for: [latestEdit], capturedAt: firstQueuedAt)
+            XCTAssertTrue(staleInitial.isEmpty)
+            XCTAssertEqual(currentInitial, [latest], "initial upload must reuse the exact reservation and original queue time")
+            let retry = await registry.changedVersions(
+                for: [latestEdit], modifiedAt: latestQueuedAt.addingTimeInterval(30)
+            )
+            XCTAssertEqual(retry, [latest], "retry capture time must not change the reserved wire version or original queue time")
+
+            await registry.recordIfNotSuperseded([latest])
+            let staleAfterSuccess = await registry.changedVersions(for: [firstEdit], modifiedAt: firstQueuedAt)
+            XCTAssertTrue(staleAfterSuccess.isEmpty, "acknowledging B must not reopen the earlier A capture")
+            await registry.recordIfNotSuperseded([first])
+            let finalConfig = await registry.config(for: original.id)
+            let finalTimestamp = await registry.modifiedAt(for: original.id)
+            XCTAssertEqual(finalConfig, latestEdit)
+            XCTAssertEqual(finalTimestamp, latest.modifiedAt)
+        }
+    }
+
+    func testExplicitReservationsAllowIntentionalReversionAtTheSameQueueTime() async throws {
+        try await withRegistry { registry in
+            let firstEdit = localHost("A")
+            var secondEdit = firstEdit
+            secondEdit.displayName = "B"
+            let queuedAt = Date()
+            await registry.reserveHostEdits([firstEdit], modifiedAt: queuedAt)
+            let firstVersions = await registry.changedVersions(for: [firstEdit], modifiedAt: queuedAt)
+            let first = try XCTUnwrap(firstVersions.first)
+            await registry.reserveHostEdits([secondEdit], modifiedAt: queuedAt)
+            let secondVersions = await registry.changedVersions(for: [secondEdit], modifiedAt: queuedAt)
+            let second = try XCTUnwrap(secondVersions.first)
+            await registry.recordIfNotSuperseded([second])
+            await registry.reserveHostEdits([firstEdit], modifiedAt: queuedAt)
+            let revertedVersions = await registry.changedVersions(for: [firstEdit], modifiedAt: queuedAt)
+            let reverted = try XCTUnwrap(revertedVersions.first)
+
+            XCTAssertGreaterThan(reverted.modifiedAt, second.modifiedAt)
+            XCTAssertEqual(reverted.queuedAt, queuedAt)
+            let oldCandidates = await registry.filterStillCurrent([first, second])
+            XCTAssertTrue(oldCandidates.isEmpty, "equal original times must not make old wire versions current")
+            let oldSecondCapture = await registry.changedVersions(for: [secondEdit], modifiedAt: queuedAt)
+            XCTAssertTrue(oldSecondCapture.isEmpty)
+            // A caller with the same config and queue time is indistinguishable
+            // from this latest A; reusing its version still sends only current A.
+            let identicalCapture = await registry.changedVersions(for: [firstEdit], modifiedAt: queuedAt)
+            XCTAssertEqual(identicalCapture, [reverted])
+            await registry.recordIfNotSuperseded(identicalCapture)
+            let finalConfig = await registry.config(for: firstEdit.id)
+            XCTAssertEqual(finalConfig, firstEdit)
+        }
+    }
+
+    func testExplicitReservationsAreSupersededByRemoteAcceptanceAndDeletion() async throws {
+        try await withRegistry { registry in
+            let local = localHost()
+            var remote = local
+            remote.displayName = "Newer peer"
+            let queuedAt = Date().addingTimeInterval(60)
+            await registry.reserveHostEdits([local], modifiedAt: queuedAt)
+            let reservedVersions = await registry.changedVersions(for: [local], modifiedAt: queuedAt)
+            let reserved = try XCTUnwrap(reservedVersions.first)
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: reserved.modifiedAt.addingTimeInterval(1))],
+                confirmingDeletions: []
+            )
+            let staleAfterRemote = await registry.changedVersions(for: [local], modifiedAt: queuedAt)
+            let staleCandidates = await registry.filterStillCurrent([reserved])
+            XCTAssertTrue(staleAfterRemote.isEmpty)
+            XCTAssertTrue(staleCandidates.isEmpty, "actual remote acceptance invalidates an explicit reservation even after clock rollback")
+            await registry.recordIfNotSuperseded([reserved])
+            let acceptedRemote = await registry.config(for: local.id)
+            XCTAssertEqual(acceptedRemote, remote)
+
+            let recoveryCapture = queuedAt.addingTimeInterval(1)
+            let staleInitial = await registry.initialVersions(for: [local], capturedAt: recoveryCapture)
+            XCTAssertTrue(staleInitial.isEmpty)
+            let recovery = await registry.initialVersions(for: [remote], capturedAt: recoveryCapture)
+            XCTAssertEqual(recovery, [
+                CloudSyncHostVersion(
+                    config: remote, modifiedAt: reserved.modifiedAt.addingTimeInterval(1), queuedAt: recoveryCapture
+                )
+            ], "recovery must republish the current accepted peer state")
+            let recoveryCandidates = await registry.filterStillCurrent(recovery)
+            XCTAssertEqual(recoveryCandidates, recovery)
+
+            await registry.reserveHostEdits([local], modifiedAt: queuedAt)
+            let afterRemoteVersions = await registry.changedVersions(for: [local], modifiedAt: queuedAt)
+            let afterRemote = try XCTUnwrap(afterRemoteVersions.first)
+            XCTAssertGreaterThan(afterRemote.modifiedAt, reserved.modifiedAt)
+            let supersededRecovery = await registry.filterStillCurrent(recovery)
+            XCTAssertTrue(supersededRecovery.isEmpty, "a new local reservation must supersede recovery's earlier snapshot")
+            await registry.markPendingDeletion(local.id)
+            let deletingCandidates = await registry.filterStillCurrent([afterRemote])
+            XCTAssertTrue(deletingCandidates.isEmpty)
+            await registry.confirmDeletion(local.id)
+            let staleAfterDeletion = await registry.changedVersions(for: [local], modifiedAt: queuedAt)
+            XCTAssertTrue(staleAfterDeletion.isEmpty, "confirming deletion must not reopen the queued save")
+            await registry.recordIfNotSuperseded([afterRemote])
+            let deletedConfig = await registry.config(for: local.id)
+            XCTAssertNil(deletedConfig)
+            await registry.reserveHostEdits([local], modifiedAt: queuedAt)
+            let recreatedVersions = await registry.changedVersions(for: [local], modifiedAt: queuedAt)
+            let recreated = try XCTUnwrap(recreatedVersions.first)
+            XCTAssertGreaterThan(recreated.modifiedAt, afterRemote.modifiedAt)
+            let recreatedCandidates = await registry.filterStillCurrent([recreated])
+            XCTAssertEqual(recreatedCandidates, [recreated])
         }
     }
 

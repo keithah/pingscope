@@ -2395,6 +2395,89 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.hostStore.load().state?.hosts.first?.displayName, "Local Edit")
     }
 
+    func testQueuedHostUploadReusesLatestReservationAcrossFailureAndAcknowledgement() async throws {
+        let original = HostConfig(displayName: "Acknowledged", address: "original.example")
+        let firstEdit = HostConfig(id: original.id, displayName: "A", address: original.address)
+        let latestEdit = HostConfig(id: original.id, displayName: "B", address: original.address)
+        let fixture = makeServiceFixture(hosts: [original], failingUploadAttempts: [2])
+        defer { fixture.cleanup() }
+        await fixture.service.setEnabled(true, hosts: [original])
+        await fixture.boundary.resetUploads()
+
+        let firstQueuedAt = Date().addingTimeInterval(3_600)
+        let latestQueuedAt = firstQueuedAt.addingTimeInterval(-60)
+        // Both app callers reserve immediately after saving, before their
+        // upload task waits for earlier work. Replay the resulting FIFO calls
+        // after B has already reserved, with the clock rolled back meanwhile.
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [firstEdit]))
+        await fixture.service.reserveHostEdits([firstEdit], modifiedAt: firstQueuedAt)
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [latestEdit]))
+        await fixture.service.reserveHostEdits([latestEdit], modifiedAt: latestQueuedAt)
+        let beforeUploads = CloudSyncHostVersionRegistry(suiteName: fixture.suiteName)
+        let reservedTimestampValue = await beforeUploads.conflictModifiedAt(for: original.id)
+        let reservedTimestamp = try XCTUnwrap(reservedTimestampValue)
+        let acknowledgedBeforeUpload = await beforeUploads.config(for: original.id)
+        let attemptsAfterReservation = await fixture.boundary.uploadAttemptCount()
+        XCTAssertEqual(acknowledgedBeforeUpload, original, "reservation must not acknowledge B")
+        XCTAssertEqual(attemptsAfterReservation, 1, "reservation must not send a record")
+
+        let staleSkipped = await fixture.service.uploadHosts([firstEdit], modifiedAt: firstQueuedAt)
+        let attemptsAfterStaleCapture = await fixture.boundary.uploadAttemptCount()
+        XCTAssertTrue(staleSkipped)
+        XCTAssertEqual(attemptsAfterStaleCapture, 1, "A must not upload above B's reserved timestamp")
+        let firstAttempt = await fixture.service.uploadHosts([latestEdit], modifiedAt: latestQueuedAt)
+        XCTAssertFalse(firstAttempt)
+        let afterFailure = CloudSyncHostVersionRegistry(suiteName: fixture.suiteName)
+        let acknowledgedAfterFailure = await afterFailure.config(for: original.id)
+        XCTAssertEqual(acknowledgedAfterFailure, original)
+        let staleAfterFailure = await fixture.service.uploadHosts([firstEdit], modifiedAt: firstQueuedAt)
+        XCTAssertTrue(staleAfterFailure)
+        // The already-enabled path retries through uploadHosts with a fresh
+        // Date, while the reservation must retain its original queue time.
+        await fixture.service.setEnabled(true, hosts: [latestEdit])
+        let attemptsAfterRetry = await fixture.boundary.uploadAttemptCount()
+        XCTAssertEqual(attemptsAfterRetry, 3, "re-enabling active sync must retry the current reserved config")
+
+        let uploaded = await fixture.boundary.uploadedHostVersions()
+        XCTAssertEqual(uploaded.map(\.config), [latestEdit])
+        XCTAssertEqual(
+            try XCTUnwrap(uploaded.first).modifiedAt.timeIntervalSince1970,
+            reservedTimestamp.timeIntervalSince1970,
+            accuracy: 0.000_001,
+            "retry must reuse B's reserved wire timestamp"
+        )
+        let staleAfterSuccess = await fixture.service.uploadHosts([firstEdit], modifiedAt: firstQueuedAt)
+        let finalAttempts = await fixture.boundary.uploadAttemptCount()
+        XCTAssertTrue(staleAfterSuccess)
+        XCTAssertEqual(finalAttempts, 3, "acknowledging B must not make delayed A eligible again")
+        let acknowledged = CloudSyncHostVersionRegistry(suiteName: fixture.suiteName)
+        let finalConfig = await acknowledged.config(for: original.id)
+        XCTAssertEqual(finalConfig, latestEdit)
+
+        let peer = HostConfig(id: original.id, displayName: "Newer peer", address: original.address)
+        let peerRecord = try MonitoredHostRecordMapper.record(
+            from: peer, modifiedAt: reservedTimestamp.addingTimeInterval(1)
+        )
+        let peerAccepted = await fixture.service.applyRemoteChanges(records: [peerRecord])
+        XCTAssertTrue(peerAccepted)
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [peer])
+        let staleAfterPeer = await fixture.service.uploadHosts([latestEdit], modifiedAt: latestQueuedAt)
+        XCTAssertTrue(staleAfterPeer)
+        let attemptsAfterPeer = await fixture.boundary.uploadAttemptCount()
+        XCTAssertEqual(attemptsAfterPeer, finalAttempts)
+        await fixture.service.setEnabled(false, hosts: [])
+        await fixture.boundary.resetUploads()
+        await fixture.service.setEnabled(true, hosts: [peer])
+        let recoveryUploads = await fixture.boundary.uploadedHostVersions()
+        XCTAssertEqual(recoveryUploads.map(\.config), [peer], "re-enabling must republish the accepted current state")
+        XCTAssertEqual(
+            try XCTUnwrap(recoveryUploads.first).modifiedAt.timeIntervalSince1970,
+            reservedTimestamp.addingTimeInterval(1).timeIntervalSince1970,
+            accuracy: 0.000_001
+        )
+        await fixture.service.setEnabled(false, hosts: [])
+    }
+
     func testStartupFetchPreservesNewerReservedLocalEditAfterLostAcknowledgement() async throws {
         let suite = "CloudSyncPendingLocalEditRestart.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -3,8 +3,10 @@ import XCTest
 
 final class DebugLogTests: XCTestCase {
     private var logDirectory: URL?
+    private var previousLogURLOverride: String?
 
     override func setUpWithError() throws {
+        previousLogURLOverride = getenv("PINGSCOPE_DEBUG_LOG_URL").map { String(cString: $0) }
         try super.setUpWithError()
         // Isolate: never truncate/write the developer's real debug log.
         let directory = FileManager.default.temporaryDirectory
@@ -14,7 +16,12 @@ final class DebugLogTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        unsetenv("PINGSCOPE_DEBUG_LOG_URL")
+        if let previousLogURLOverride {
+            setenv("PINGSCOPE_DEBUG_LOG_URL", previousLogURLOverride, 1)
+        } else {
+            unsetenv("PINGSCOPE_DEBUG_LOG_URL")
+        }
+        previousLogURLOverride = nil
         if let logDirectory {
             try? FileManager.default.removeItem(at: logDirectory)
         }
