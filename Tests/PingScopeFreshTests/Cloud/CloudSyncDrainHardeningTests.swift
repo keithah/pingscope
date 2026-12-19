@@ -5,6 +5,104 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testQuotaFailureKeepsBackoffWhenSamplesArriveDuringAndAfterUpload() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = ManualCloudSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        try await history.appendAndWait([sample])
+        await boundary.setFailures([sample.id: [CKError(.quotaExceeded)]])
+        await boundary.setNextSampleUploadHook {
+            try? await history.appendAndWait([.success(hostID: UUID(), latency: .milliseconds(2))])
+            await service.samplesDidBecomeDurable()
+        }
+        await service.setEnabled(true, hosts: [])
+        await sleeper.waitForSleepStart()
+        await service.samplesDidBecomeDurable()
+        let batches = await boundary.sampleBatches()
+        XCTAssertEqual(batches.count, 1)
+        XCTAssertEqual(sleeper.pendingDelays(), [.seconds(1)])
+        XCTAssertTrue(sleeper.releaseNext())
+        await history.waitForUnsyncedQueueToEmpty()
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testLegacySampleTombstonesMigrateOnlyAfterDurableReadback() async throws {
+        let suite = "CloudSyncLegacyDeletion.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let blocker = directory.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let store = SQLiteHistoryStore(url: blocker.appendingPathComponent("History.sqlite"))
+        let id = UUID()
+        let key = "PingScope.CloudSync.PendingSampleDeletions"
+        defaults.set([id.uuidString], forKey: key)
+        let boundary = DrainHardeningBoundary()
+        await boundary.setAvailability(.unavailable)
+        let service = PingScopeCloudSyncService(
+            historyStore: store, hostStore: DrainHardeningHostStore(hosts: []),
+            boundary: boundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        await service.setEnabled(true, hosts: [])
+        XCTAssertEqual(defaults.stringArray(forKey: key), [id.uuidString])
+        let status = await service.status()
+        XCTAssertEqual(status, .off)
+
+        try FileManager.default.removeItem(at: blocker)
+        await service.setEnabled(true, hosts: [])
+        let migrated = await SQLiteHistoryStore(url: blocker.appendingPathComponent("History.sqlite")).pendingSampleDeletions()
+        XCTAssertEqual(migrated, [id])
+        XCTAssertNil(defaults.object(forKey: key))
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testEntireDeferredBatchStopsWithoutScanningTheBacklog() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        let samples = (0..<750).map { _ in PingResult.success(hostID: UUID(), latency: .milliseconds(1)) }
+        try await history.appendAndWait(samples)
+        await boundary.setFailures(Dictionary(uniqueKeysWithValues: samples.map { ($0.id, [CKError(.permissionFailure)]) }))
+        await service.setEnabled(true, hosts: [])
+        let batches = await boundary.sampleBatches()
+        let pending = await history.unsyncedIDs()
+        XCTAssertEqual(batches.map(\.count), [300])
+        XCTAssertEqual(pending.count, 750)
+
+        await boundary.setFailures([:])
+        _ = await service.uploadSamples([])
+        let remaining = await history.unsyncedIDs()
+        XCTAssertTrue(remaining.isEmpty, "recovery must retry the parked rows")
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testPausedPreferredSyncStillQueuesSampleDeletions() async throws {
+        let suite = "CloudSyncPausedDeletion.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
+        let boundary = DrainHardeningBoundary()
+        let service = PingScopeCloudSyncService(
+            historyStore: DrainHardeningOutbox(), hostStore: DrainHardeningHostStore(hosts: []),
+            boundary: boundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        await service.setEnabled(false, hosts: [])
+        let id = UUID()
+        await service.markSampleDeletions([id])
+        let before = await boundary.deletionBatches()
+        XCTAssertTrue(before.isEmpty)
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let after = await boundary.deletionBatches()
+        XCTAssertTrue(after.flatMap { $0 }.contains(id))
+        defaults.set(false, forKey: PingScopeCloudSyncPreference.enabledKey)
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testTrickledDurableSamplesAccumulateIntoOneDrainBatch() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -111,6 +209,9 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             let fresh = PingResult.success(hostID: UUID(), latency: .milliseconds(Double(expectedCount)))
             try await history.appendAndWait([fresh])
             await service.samplesDidBecomeDurable()
+            let batchesBeforeRetry = await boundary.sampleBatches()
+            XCTAssertEqual(batchesBeforeRetry.count, expectedCount - 1)
+            XCTAssertTrue(sleeper.releaseNext())
             await sleeper.waitForBackoffCount(expectedCount)
         }
 
@@ -247,7 +348,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
-    func testFreshDurableSignalDuringSuspendedUploadPrioritizesDrainOverRetry() async throws {
+    func testFreshDurableSignalDuringSuspendedUploadPreservesServerRetryDelay() async throws {
         let history = DrainHardeningOutbox()
         let boundary = SuspendedRetryBoundary()
         let sleeper = ManualCloudSleeper()
@@ -271,10 +372,15 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.samplesDidBecomeDurable()
         await boundary.releaseFirstUpload()
         _ = await initialUpload.value
+        await sleeper.waitForSleepStart()
 
         let batches = await boundary.sampleBatches()
-        XCTAssertEqual(batches, [[first.id], [first.id, fresh.id]])
-        XCTAssertEqual(sleeper.pendingDelays(), [])
+        XCTAssertEqual(batches, [[first.id]])
+        XCTAssertEqual(sleeper.pendingDelays(), [.seconds(5)])
+        XCTAssertTrue(sleeper.releaseNext())
+        await history.waitForUnsyncedQueueToEmpty()
+        let retried = await boundary.sampleBatches()
+        XCTAssertEqual(retried, [[first.id], [first.id, fresh.id]])
         await service.setEnabled(false, hosts: [])
     }
 
@@ -728,6 +834,7 @@ private enum DrainHardeningOutboxError: Error {
 }
 
 private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
+    private var nextSampleUploadHook: (@Sendable () async -> Void)?
     private var failuresBySampleID: [UUID: [CKError]] = [:]
     private var sampleBatchesStorage: [[UUID]] = []
     private var deletionBatchesStorage: [[UUID]] = []
@@ -761,6 +868,9 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
             let waiters = sampleBatchWaiters.filter { sampleBatchesStorage.count >= $0.count }
             sampleBatchWaiters.removeAll { sampleBatchesStorage.count >= $0.count }
             waiters.forEach { $0.continuation.resume() }
+            let hook = nextSampleUploadHook
+            nextSampleUploadHook = nil
+            await hook?()
         }
         if remainingWholeUploadFailures > 0 {
             remainingWholeUploadFailures -= 1
@@ -793,6 +903,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     }
 
     func setFailures(_ values: [UUID: [CKError]]) { failuresBySampleID = values }
+    func setNextSampleUploadHook(_ hook: @escaping @Sendable () async -> Void) { nextSampleUploadHook = hook }
     func setUnknownSampleIDs(_ ids: Set<UUID>) { unknownSampleIDs = ids }
     func failWholeUploads(count: Int) { remainingWholeUploadFailures = count }
     func setAvailability(_ availability: CloudSyncAccountAvailability) { self.availability = availability }
@@ -882,6 +993,14 @@ private final class GatedBackoffRecordingSleeper: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return recordedDelays
+    }
+
+    func releaseNext() -> Bool {
+        let continuation = lock.withLock {
+            pending.keys.first.flatMap { pending.removeValue(forKey: $0) }
+        }
+        continuation?.resume()
+        return continuation != nil
     }
 
     private func cancel(id: UUID) {

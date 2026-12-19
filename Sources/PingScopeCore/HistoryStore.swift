@@ -67,6 +67,16 @@ public protocol PendingSampleDeletionStoring: Sendable {
     func confirmSampleDeletions(_ ids: [UUID]) async
 }
 
+/// Cloud sync metadata colocated with history so deletes and their outbox
+/// entries commit together, and rejected host versions use indexed lookups.
+public protocol CloudSyncHistoryMetadataStoring: PendingSampleDeletionStoring {
+    func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws
+    func rejectedHostVersionReceipt(
+        hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
+    ) async throws -> Date?
+    func removeRejectedHostVersions(hostID: UUID) async throws
+}
+
 public protocol PingHistoryStore: Sendable {
     func append(_ result: PingResult) async
     func append(_ results: [PingResult]) async
@@ -211,7 +221,7 @@ public extension PingHistoryStore {
     }
 }
 
-public final class SQLiteHistoryStore: PingHistoryStore, PendingSampleDeletionStoring, @unchecked Sendable {
+public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadataStoring, @unchecked Sendable {
     private let worker: SQLiteHistoryWorker
 
     public init(url: URL, retention: Duration = .days(7), logger: (@Sendable (String) -> Void)? = nil) {
@@ -364,8 +374,11 @@ public final class SQLiteHistoryStore: PingHistoryStore, PendingSampleDeletionSt
     /// Installs the handler fired after append-driven retention pruning
     /// commits (see worker documentation). Sync compositions use this to
     /// mirror retention deletions to CloudKit.
-    public func setRetentionPruneHandler(_ handler: (@Sendable ([UUID]) async -> Void)?) {
-        worker.setRetentionPruneHandler(handler)
+    public func setRetentionPruneHandler(
+        shouldMirrorDeletions: @escaping @Sendable () -> Bool = { true },
+        _ handler: (@Sendable ([UUID]) async -> Void)?
+    ) {
+        worker.setRetentionPruneHandler(shouldMirrorDeletions: shouldMirrorDeletions, handler)
     }
 
     public func prune(olderThan cutoff: Date) async {
@@ -386,6 +399,22 @@ public final class SQLiteHistoryStore: PingHistoryStore, PendingSampleDeletionSt
 
     public func confirmSampleDeletions(_ ids: [UUID]) async {
         await worker.confirmSampleDeletions(ids)
+    }
+
+    public func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws {
+        try await worker.deleteSamples(ids: ids, markPendingDeletions: true)
+    }
+
+    public func rejectedHostVersionReceipt(
+        hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
+    ) async throws -> Date? {
+        try await worker.rejectedHostVersionReceipt(
+            hostID: hostID, wireModifiedAt: wireModifiedAt, receivedAtIfNew: receivedAtIfNew
+        )
+    }
+
+    public func removeRejectedHostVersions(hostID: UUID) async throws {
+        try await worker.removeRejectedHostVersions(hostID: hostID)
     }
 }
 
@@ -429,6 +458,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     /// to CloudKit. Explicit prune() does not fire it (the syncing wrapper
     /// propagates those itself). Set via setRetentionPruneHandler.
     private var retentionPruneHandler: (@Sendable ([UUID]) async -> Void)?
+    private var shouldMirrorRetentionDeletions: @Sendable () -> Bool = { false }
     private let remoteUpsertChunkSize: Int
     private let failingRemoteUpsertChunk: Int?
 
@@ -456,8 +486,14 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         finalizeCachedStatements()
     }
 
-    func setRetentionPruneHandler(_ handler: (@Sendable ([UUID]) async -> Void)?) {
-        queue.sync { retentionPruneHandler = handler }
+    func setRetentionPruneHandler(
+        shouldMirrorDeletions: @escaping @Sendable () -> Bool,
+        _ handler: (@Sendable ([UUID]) async -> Void)?
+    ) {
+        queue.sync {
+            retentionPruneHandler = handler
+            shouldMirrorRetentionDeletions = shouldMirrorDeletions
+        }
     }
 
     func append(_ result: PingResult) async {
@@ -759,7 +795,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 // forces an fsync; only pay that when expired rows actually
                 // exist to reclaim — an empty prune runs every interval.
                 let hasExpired = try self.hasSamples(olderThan: cutoff)
-                _ = try self.pruneSync(olderThan: cutoff)
+                try self.withImmediateTransaction {
+                    _ = try self.pruneSync(olderThan: cutoff)
+                }
                 if hasExpired {
                     _ = try? self.execute("PRAGMA wal_checkpoint(TRUNCATE);")
                 }
@@ -821,19 +859,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try await performWithSQLiteRetry {
                 try self.openIfNeeded()
                 try self.withImmediateTransaction {
-                    try self.withStatement(
-                        "INSERT OR IGNORE INTO pending_sample_deletions (id) VALUES (?);"
-                    ) { statement in
-                        for id in ids {
-                            self.bindText(id.uuidString, to: 1, in: statement)
-                            let result = sqlite3_step(statement)
-                            guard result == SQLITE_DONE else {
-                                throw self.sqliteError(.stepFailed, code: result)
-                            }
-                            sqlite3_reset(statement)
-                            sqlite3_clear_bindings(statement)
-                        }
-                    }
+                    try self.markPendingSampleDeletionsSync(ids)
                 }
             }
         } catch {
@@ -857,11 +883,65 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func deleteSamples(ids: [UUID]) async throws {
+    private func markPendingSampleDeletionsSync(_ ids: [UUID]) throws {
+        try withStatement("INSERT OR IGNORE INTO pending_sample_deletions (id) VALUES (?);") { statement in
+            for id in ids {
+                bindText(id.uuidString, to: 1, in: statement)
+                let result = sqlite3_step(statement)
+                guard result == SQLITE_DONE else { throw sqliteError(.stepFailed, code: result) }
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+            }
+        }
+    }
+
+    func rejectedHostVersionReceipt(
+        hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
+    ) async throws -> Date? {
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            if let receivedAtIfNew {
+                try self.withStatement("""
+                    INSERT OR IGNORE INTO rejected_host_versions (host_id, wire_modified_at, received_at)
+                    VALUES (?, ?, ?);
+                    """) { statement in
+                    self.bindText(hostID.uuidString, to: 1, in: statement)
+                    sqlite3_bind_double(statement, 2, wireModifiedAt.timeIntervalSince1970)
+                    sqlite3_bind_double(statement, 3, receivedAtIfNew.timeIntervalSince1970)
+                    let result = sqlite3_step(statement)
+                    guard result == SQLITE_DONE else { throw self.sqliteError(.stepFailed, code: result) }
+                }
+            }
+            return try self.withStatement("""
+                SELECT received_at FROM rejected_host_versions WHERE host_id = ? AND wire_modified_at = ?;
+                """) { statement in
+                self.bindText(hostID.uuidString, to: 1, in: statement)
+                sqlite3_bind_double(statement, 2, wireModifiedAt.timeIntervalSince1970)
+                let result = sqlite3_step(statement)
+                if result == SQLITE_DONE { return nil }
+                guard result == SQLITE_ROW else { throw self.sqliteError(.stepFailed, code: result) }
+                return Date(timeIntervalSince1970: sqlite3_column_double(statement, 0))
+            }
+        }
+    }
+
+    func removeRejectedHostVersions(hostID: UUID) async throws {
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            try self.withStatement("DELETE FROM rejected_host_versions WHERE host_id = ?;") { statement in
+                self.bindText(hostID.uuidString, to: 1, in: statement)
+                let result = sqlite3_step(statement)
+                guard result == SQLITE_DONE else { throw self.sqliteError(.stepFailed, code: result) }
+            }
+        }
+    }
+
+    func deleteSamples(ids: [UUID], markPendingDeletions: Bool = false) async throws {
         guard !ids.isEmpty else { return }
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
             try self.withImmediateTransaction {
+                if markPendingDeletions { try self.markPendingSampleDeletionsSync(ids) }
                 try self.executeIDBatches(ids: ids) { placeholders in
                     "DELETE FROM ping_samples WHERE id IN (\(placeholders));"
                 }
@@ -957,6 +1037,14 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try execute("""
             CREATE TABLE IF NOT EXISTS pending_sample_deletions (
                 id TEXT PRIMARY KEY
+            );
+            """)
+            try execute("""
+            CREATE TABLE IF NOT EXISTS rejected_host_versions (
+                host_id TEXT NOT NULL,
+                wire_modified_at REAL NOT NULL,
+                received_at REAL NOT NULL,
+                PRIMARY KEY (host_id, wire_modified_at)
             );
             """)
         } catch {
@@ -1372,6 +1460,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         var prunedIDs: [UUID] = []
         if retentionPruneHandler != nil {
             prunedIDs = try prunedSampleIDs(olderThan: cutoff, excludingIDs: excludingIDs)
+            if shouldMirrorRetentionDeletions() {
+                try markPendingSampleDeletionsSync(prunedIDs)
+            }
         }
         guard !excludingIDs.isEmpty else {
             try withStatement("DELETE FROM ping_samples WHERE timestamp < ?;") { statement in

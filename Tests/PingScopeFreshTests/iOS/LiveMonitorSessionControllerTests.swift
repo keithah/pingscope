@@ -2054,6 +2054,30 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(store.loadHostsReadOnly().map(\.id), hosts.map(\.id))
     }
 
+    func testReadOnlyHostResolutionUsesLegacyOnlyWhenSharedSourceIsMissing() throws {
+        let sharedSuite = "ReadOnlyHosts.shared.\(UUID().uuidString)"
+        let legacySuite = "ReadOnlyHosts.legacy.\(UUID().uuidString)"
+        let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        defer {
+            shared.removePersistentDomain(forName: sharedSuite)
+            legacy.removePersistentDomain(forName: legacySuite)
+        }
+        let legacyHost = HostConfig(displayName: "Old host", address: "1.1.1.1")
+        try UserDefaultsSharedHostStore(defaults: legacy, legacyPlatform: .iOS)
+            .save(SharedHostStoreState(hosts: [legacyHost]))
+        let defaults = [HostConfig.defaultInternet]
+        let store = PingScopeIOSHostStore(
+            defaults: shared, defaultHosts: defaults, migratesFromStandard: true, legacyDefaults: legacy
+        )
+        XCTAssertEqual(store.loadHostsReadOnly(), [legacyHost])
+        XCTAssertNil(shared.object(forKey: SharedHostStoreKeys.current))
+        let unreadable = Data("not a host envelope".utf8)
+        shared.set(unreadable, forKey: SharedHostStoreKeys.current)
+        XCTAssertEqual(store.loadHostsReadOnly(), defaults)
+        XCTAssertEqual(shared.data(forKey: SharedHostStoreKeys.current), unreadable)
+    }
+
     func testIOSHostStorePersistsAllHostsIndependentlyFromConcreteSelection() {
         let suite = "PingScopeIOSHostScopeTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

@@ -258,6 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.cancelPendingOverlayFramePersist()
         let frame = NSRect(x: 80, y: 620, width: 240, height: 96)
         model.overlayFrame = frame
+        UITestingEnvironment.defaults.overlayFrame = frame
         overlayController?.window?.setFrame(frame, display: true)
     }
 

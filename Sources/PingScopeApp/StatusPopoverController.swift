@@ -67,6 +67,7 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
     var animates = true
 
     private var popover: NSPopover?
+    private weak var replacementDetachedWindow: NSWindow?
     private var lastWillCloseUptime: TimeInterval?
     private var closedByOutsideClick = false
     private var applicationBeforePopover: NSRunningApplication?
@@ -115,6 +116,8 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         // open, then overlay graph click calls show() directly).
         // An explicit show request replaces the prior presentation, including
         // a detached window, so the controller owns only one presentation.
+        replacementDetachedWindow?.close()
+        replacementDetachedWindow = nil
         if let popover {
             if popover.isDetached {
                 popover.contentViewController?.view.window?.close()
@@ -197,6 +200,7 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
     func detachableWindow(for popover: NSPopover) -> NSWindow? {
         guard popover === self.popover else { return nil }
         guard let window = makeDetachedWindow() else { return nil }
+        replacementDetachedWindow = window
         // AppKit does not call popoverDidDetach when it uses a replacement
         // window supplied here, so run the same cleanup on this path too.
         finishDetach()

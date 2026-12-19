@@ -3,6 +3,49 @@ import SQLite3
 @testable import PingScopeCore
 
 final class HistoryStoreTests: XCTestCase {
+    func testSampleDeletionAndTombstoneCommitTogetherAndRollBackTogether() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        try await store.appendAndWait([sample])
+        try installFailingHistoryPruneTrigger(url: url)
+        do {
+            try await store.deleteSamplesAndMarkPendingDeletions(ids: [sample.id])
+            XCTFail("delete should fail")
+        } catch {}
+        let failedPending = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        let retained = await store.samples(hostID: sample.hostID, since: .distantPast, limit: 10)
+        XCTAssertTrue(failedPending.isEmpty, "a failed row delete must roll back its tombstone")
+        XCTAssertEqual(retained.map(\.id), [sample.id])
+
+        try removeFailingHistoryPruneTrigger(url: url)
+        try await store.deleteSamplesAndMarkPendingDeletions(ids: [sample.id])
+        let reopened = SQLiteHistoryStore(url: url)
+        let pending = await reopened.pendingSampleDeletions()
+        let rows = await reopened.samples(hostID: sample.hostID, since: .distantPast, limit: 10)
+        XCTAssertEqual(pending, [sample.id])
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testRejectedHostReceiptKeepsTheFirstValueAndRemovesOnlyOneHost() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let id = UUID(), otherID = UUID()
+        let wire = Date(timeIntervalSince1970: 200_000)
+        let received = Date(timeIntervalSince1970: 100)
+        _ = try await store.rejectedHostVersionReceipt(hostID: id, wireModifiedAt: wire, receivedAtIfNew: received)
+        _ = try await store.rejectedHostVersionReceipt(hostID: otherID, wireModifiedAt: wire, receivedAtIfNew: received)
+        let first = try await SQLiteHistoryStore(url: url).rejectedHostVersionReceipt(
+            hostID: id, wireModifiedAt: wire, receivedAtIfNew: wire
+        )
+        XCTAssertEqual(first, received)
+        try await store.removeRejectedHostVersions(hostID: id)
+        let removed = try await store.rejectedHostVersionReceipt(hostID: id, wireModifiedAt: wire, receivedAtIfNew: nil)
+        let preserved = try await store.rejectedHostVersionReceipt(hostID: otherID, wireModifiedAt: wire, receivedAtIfNew: nil)
+        XCTAssertNil(removed)
+        XCTAssertEqual(preserved, received)
+    }
+
     func testPendingSampleDeletionsSurviveReopenAndPartialConfirmationWithoutEviction() async throws {
         let url = temporaryHistoryURL()
         let ids = (0..<10_001).map { _ in UUID() }
@@ -316,6 +359,9 @@ final class HistoryStoreTests: XCTestCase {
         let old = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: base).withHostMetadata(from: host)
         await store.append(old)
         await store.append(.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120)).withHostMetadata(from: host))
+
+        let pending = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        XCTAssertTrue(pending.contains(old.id), "the deletion must be durable before its detached callback runs")
 
         // Handler fires detached after commit; poll briefly.
         for _ in 0..<50 where recorder.recorded.isEmpty {

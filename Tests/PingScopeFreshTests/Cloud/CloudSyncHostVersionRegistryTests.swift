@@ -6,10 +6,28 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testRemoteDeletionRejectsQueuedHostSaveButAllowsLaterRecreation() async throws {
+        try await withRegistry { registry in
+            let host = localHost()
+            let queued = CloudSyncHostVersion(config: host, modifiedAt: Date().addingTimeInterval(-10))
+            await registry.applyBatch([], confirmingDeletions: [host.id])
+            let filtered = await registry.filterStillCurrent([queued])
+            XCTAssertTrue(filtered.isEmpty)
+            await registry.recordIfNotSuperseded([queued])
+            let restored = await registry.config(for: host.id)
+            XCTAssertNil(restored)
+            let recreated = await registry.changedVersions(for: [host], modifiedAt: Date().addingTimeInterval(1))
+            XCTAssertEqual(recreated.count, 1)
+        }
+    }
+
     func testFarFutureRejectionSurvivesMovedHorizonInterveningVersionsAndRestart() async throws {
         let suiteName = "CloudSyncFutureAnchors.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
-        let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("History.sqlite")
+        let registry = CloudSyncHostVersionRegistry(suiteName: suiteName, metadataStore: SQLiteHistoryStore(url: url))
         let id = UUID()
         let received = Date()
         let wire = received.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew + 1)
@@ -24,7 +42,7 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             for: id, wireModifiedAt: wire.addingTimeInterval(10), receivedAt: received
         )
 
-        let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName, metadataStore: SQLiteHistoryStore(url: url))
         let repeated = await reloaded.farFutureCutoff(
             for: id, wireModifiedAt: wire, receivedAt: received.addingTimeInterval(2)
         )
@@ -33,6 +51,27 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             for: id, wireModifiedAt: wire.addingTimeInterval(100), receivedAt: wire.addingTimeInterval(100)
         )
         XCTAssertNil(laterSane, "new sane versions must remain eligible")
+        XCTAssertNil(UserDefaults(suiteName: suiteName)?.object(forKey: "PingScope.CloudSync.FarFutureHostAnchors"))
+    }
+
+    func testLegacyRejectedVersionsMigrateBeforeTheHorizonMoves() async throws {
+        let suite = "CloudSyncAnchorMigration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let id = UUID()
+        let received = Date().timeIntervalSince1970
+        let wire = received + CloudSyncHostVersionRegistry.maximumClockSkew + 1
+        defaults.set([id.uuidString: ["wire": wire, "received": received]], forKey: "PingScope.CloudSync.FarFutureHostAnchors")
+        let registry = CloudSyncHostVersionRegistry(suiteName: suite, metadataStore: store)
+        let cutoff = await registry.farFutureCutoff(
+            for: id, wireModifiedAt: Date(timeIntervalSince1970: wire),
+            receivedAt: Date(timeIntervalSince1970: wire + 100)
+        )
+        XCTAssertEqual(cutoff, Date(timeIntervalSince1970: received + CloudSyncHostVersionRegistry.maximumClockSkew))
+        XCTAssertNil(defaults.object(forKey: "PingScope.CloudSync.FarFutureHostAnchors"))
     }
 
     private func withRegistry(

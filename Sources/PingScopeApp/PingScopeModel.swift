@@ -374,8 +374,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                     historyStore: sqliteHistoryStore,
                     hostStore: UserDefaultsSharedHostStore(legacyPlatform: .macOS)
                 )
-                sqliteHistoryStore.setRetentionPruneHandler { [weak service] ids in
-                    await service?.deleteSamples(ids: ids)
+                sqliteHistoryStore.setRetentionPruneHandler(
+                    shouldMirrorDeletions: { PingScopeCloudSyncPreference.isEnabled() }
+                ) { [weak service] _ in
+                    await service?.drainPendingSampleDeletions()
                 }
                 historyStore = NetworkCapturedHistoryStore(
                     destination: CloudSyncingHistoryStore(destination: sqliteHistoryStore, service: service),
@@ -758,7 +760,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         host.displayName = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         host.address = host.address.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedHost = host
-        if pendingDraftEnablesLocalNetworkProbes {
+        if pendingDraftEnablesLocalNetworkProbes && savedHost.requiresLocalNetworkPermission {
             allowsLocalNetworkProbes = true
         }
         applyHostOptimistically(savedHost)

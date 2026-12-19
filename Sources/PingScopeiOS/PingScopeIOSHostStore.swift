@@ -70,8 +70,19 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     /// Hosts as stored, without any load side effects (no default seeding).
     /// For intent/extension processes that must not write another suite.
     public func loadHostsReadOnly() -> [HostConfig] {
-        guard let state = sharedStore.load().state else { return [] }
-        return HostConfig.sanitizedHosts(state.hosts)
+        let loaded = sharedStore.load()
+        if let state = loaded.state {
+            let hosts = HostConfig.sanitizedHosts(state.hosts)
+            return hosts.isEmpty ? defaultHosts : hosts
+        }
+        guard loaded.source == .missing else { return defaultHosts }
+        guard migratesFromStandard else { return [] }
+        let legacy = UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load()
+        if let state = legacy.state {
+            let hosts = HostConfig.sanitizedHosts(state.hosts)
+            return hosts.isEmpty ? defaultHosts : hosts
+        }
+        return legacy.source == .unreadable ? defaultHosts : []
     }
 
     public func load() -> PingScopeIOSHostState {
