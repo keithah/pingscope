@@ -565,6 +565,35 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertFalse(model.allowsLocalNetworkProbes)
     }
 
+    func testDetectedGatewayReusesConfiguredHostAndReplacesOnlyItsOwnDraft() {
+        let previous = UserDefaults.standard.allowsLocalNetworkProbes
+        defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
+        let model = PingScopeModel()
+        model.allowsLocalNetworkProbes = false
+        var configured = DefaultGatewayDetector.gatewayHost(address: "192.168.1.1")
+        configured.interval = .seconds(23)
+        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: configured, latencyMilliseconds: 10))
+        let detected = DefaultGatewayDetector.gatewayHost(address: configured.address)
+        XCTAssertNotEqual(detected.id, configured.id)
+
+        model.presentDetectedGatewayDraft(detected)
+        XCTAssertEqual(model.draftHost.id, configured.id)
+        XCTAssertEqual(model.draftHost.interval, detected.interval)
+        XCTAssertEqual(model.snapshot.hosts, [configured], "detection must not save the preset before review")
+        XCTAssertFalse(model.allowsLocalNetworkProbes)
+
+        model.loadDraft(from: configured)
+        model.presentDetectedGatewayDraft(detected)
+        XCTAssertEqual(model.editingHostID, configured.id)
+        XCTAssertEqual(model.draftHost.id, configured.id)
+        XCTAssertEqual(model.draftHost.address, detected.address)
+        XCTAssertEqual(model.draftHost.interval, detected.interval)
+        XCTAssertTrue(model.gatewayDetectionText?.contains("review and tap Save Host") == true)
+        model.addDraftHost()
+        XCTAssertEqual(model.snapshot.hosts.map(\.id), [configured.id], "Save must replace the existing host, not add a duplicate")
+        XCTAssertTrue(model.allowsLocalNetworkProbes)
+    }
+
     func testStarlinkDetectionEnablesLocalNetworkForDetectedDish() {
         let oldAllowsLocalNetworkProbes = UserDefaults.standard.allowsLocalNetworkProbes
         defer {
