@@ -1085,6 +1085,91 @@ final class RuntimeBehaviorTests: XCTestCase {
         await runtime.stop()
     }
 
+    func testOverlappingRuntimeResetsPreservePauseAndShareHistoryDeletion() async {
+        let historyStore = SuspendedResetHistoryStore()
+        let probeFactory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
+        let runtime = PingRuntime(
+            scheduler: MeasurementScheduler(probeFactory: probeFactory),
+            historyStore: historyStore
+        )
+        let firstReset = Task { await runtime.reset() }
+        await historyStore.waitUntilDeletionStarts()
+        await runtime.stopMeasurements()
+        let secondCall = SchedulerCallState()
+        let secondReset = Task {
+            await runtime.reset()
+            await secondCall.recordReturn()
+        }
+        for _ in 0..<100 { await Task.yield() }
+
+        let returnedDuringDeletion = await secondCall.didReturn
+        let measurementsDuringDeletion = await probeFactory.createdProbeCount
+        XCTAssertFalse(returnedDuringDeletion, "every reset caller must await the shared deletion")
+        XCTAssertEqual(measurementsDuringDeletion, 0)
+
+        await historyStore.releaseDeletions()
+        await firstReset.value
+        await secondReset.value
+        for _ in 0..<100 { await Task.yield() }
+        let deletionCount = await historyStore.deletionCount
+        let measurementsAfterReset = await probeFactory.createdProbeCount
+        XCTAssertEqual(deletionCount, 1, "overlapping reset calls must not launch independent deletions")
+        XCTAssertEqual(measurementsAfterReset, 0, "the second reset must not erase the deferred pause")
+        await runtime.stop()
+    }
+
+    func testOverlappingRuntimeResetsApplyLatestExplicitStartAfterDeletion() async {
+        let historyStore = SuspendedResetHistoryStore()
+        let probeFactory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
+        let runtime = PingRuntime(
+            scheduler: MeasurementScheduler(probeFactory: probeFactory),
+            historyStore: historyStore
+        )
+        let firstReset = Task { await runtime.reset() }
+        await historyStore.waitUntilDeletionStarts()
+        await runtime.stop()
+        let secondReset = Task { await runtime.reset() }
+        for _ in 0..<100 { await Task.yield() }
+        await runtime.start()
+        let measurementsDuringDeletion = await probeFactory.createdProbeCount
+        XCTAssertEqual(measurementsDuringDeletion, 0, "a deferred start must wait for deletion")
+
+        await historyStore.releaseDeletions()
+        await firstReset.value
+        await secondReset.value
+        for _ in 0..<100 where await probeFactory.createdProbeCount == 0 { await Task.yield() }
+        let deletionCount = await historyStore.deletionCount
+        let measurementsAfterReset = await probeFactory.createdProbeCount
+        XCTAssertEqual(deletionCount, 1)
+        XCTAssertGreaterThan(measurementsAfterReset, 0, "the latest explicit start must win over the earlier stop")
+        await runtime.stop()
+    }
+
+    func testOverlappingRuntimeResetsRestartWithoutExplicitLifecycleRequest() async {
+        let historyStore = SuspendedResetHistoryStore()
+        let probeFactory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
+        let runtime = PingRuntime(
+            scheduler: MeasurementScheduler(probeFactory: probeFactory),
+            historyStore: historyStore
+        )
+        let firstReset = Task { await runtime.reset() }
+        await historyStore.waitUntilDeletionStarts()
+        let secondReset = Task { await runtime.reset() }
+        for _ in 0..<100 { await Task.yield() }
+        let measurementsDuringDeletion = await probeFactory.createdProbeCount
+        XCTAssertEqual(measurementsDuringDeletion, 0)
+
+        await historyStore.releaseDeletions()
+        await firstReset.value
+        await secondReset.value
+        for _ in 0..<100 where await probeFactory.createdProbeCount == 0 { await Task.yield() }
+        let deletionCount = await historyStore.deletionCount
+        let measurementsAfterReset = await probeFactory.createdProbeCount
+        XCTAssertEqual(deletionCount, 1)
+        XCTAssertGreaterThan(measurementsAfterReset, 0, "a reset without an explicit lifecycle request resumes monitoring")
+        await runtime.stop()
+    }
+
     func testRuntimeStopFlushesPendingHistoryFromCancelledTask() async throws {
         let host = HostConfig(displayName: "Example", address: "example.com")
         let historyStore = DelayedHistoryStore(appendDelay: .milliseconds(1))
@@ -1345,26 +1430,40 @@ final class RuntimeBehaviorTests: XCTestCase {
         let host = HostConfig(
             displayName: "Example",
             address: "example.com",
+            interval: .seconds(5),
             thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
         )
+        // Anchor recorded while the wall clock was 10 minutes fast, followed
+        // by the next current probe after the clock is corrected backwards.
+        let results: [PingResult] = [
+            .success(hostID: host.id, latency: .milliseconds(5), timestamp: Date().addingTimeInterval(600)),
+            .failure(hostID: host.id, reason: .timeout, timestamp: Date())
+        ]
+        let probe = RecordingProbe(results: results)
+        let clock = ManualClock()
         let runtime = PingRuntime(
             hostStore: HostStore(defaultHosts: [host]),
-            scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory())
+            scheduler: MeasurementScheduler(probeFactory: StaticProbeFactory(probe: probe), clock: clock),
+            historyStore: DelayedHistoryStore(appendDelay: .zero)
         )
         let alertStream = await runtime.alerts()
-
-        // Anchor recorded while the wall clock was 10 minutes fast.
-        await runtime.ingest(.success(
-            hostID: host.id,
-            latency: .milliseconds(5),
-            timestamp: Date().addingTimeInterval(600)
-        ))
+        await runtime.start()
+        try await clock.waitForSleepers(atLeast: 1)
+        clock.advance(by: .seconds(5))
+        try await clock.waitForSleepers(atLeast: 1)
         // The clock is corrected backwards; the next current probe result is
         // older than the stale anchor but must still count immediately (not
         // be dropped for the first downAfterFailures probes).
-        await runtime.ingest(.failure(hostID: host.id, reason: .timeout, timestamp: Date()))
+        var stored: [PingResult] = []
+        for _ in 0..<100 {
+            stored = await runtime.historySamples(hostID: host.id, since: .distantPast)
+            if stored.count == 2 { break }
+            await Task.yield()
+        }
         let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(stored.count, 2)
         XCTAssertEqual(snapshot.healthByHost[host.id]?.status, .down)
+        XCTAssertEqual(snapshot.healthByHost[host.id]?.latestResult?.id, results[1].id)
         await runtime.stop()
 
         let decisions = await collectDecisions(from: alertStream)
@@ -1372,6 +1471,52 @@ final class RuntimeBehaviorTests: XCTestCase {
             decisions.isEmpty,
             "current failure after a backward clock step must alert: \(decisions)"
         )
+    }
+
+    func testRuntimeAcceptsBufferedSchedulerFailuresAfterShortBackwardClockCorrection() async throws {
+        let host = HostConfig(
+            displayName: "Example",
+            address: "example.com",
+            interval: .seconds(5),
+            thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 2)
+        )
+        // All timestamps precede ingestion, as when a delayed consumer drains
+        // results after the clock has caught up with its pre-correction anchor.
+        let base = Date(timeIntervalSince1970: 21_000)
+        let results: [PingResult] = [
+            .success(hostID: host.id, latency: .milliseconds(5), timestamp: base.addingTimeInterval(10)),
+            .failure(hostID: host.id, reason: .timeout, timestamp: base.addingTimeInterval(1)),
+            .failure(hostID: host.id, reason: .timeout, timestamp: base.addingTimeInterval(5))
+        ]
+        let probe = RecordingProbe(results: results)
+        let clock = ManualClock()
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host]),
+            scheduler: MeasurementScheduler(probeFactory: StaticProbeFactory(probe: probe), clock: clock),
+            historyStore: DelayedHistoryStore(appendDelay: .zero),
+            notificationRules: NotificationRuleSet(cooldown: .seconds(0), alertTypes: [.hostDown])
+        )
+        let alertStream = await runtime.alerts()
+        await runtime.start()
+        try await clock.waitForSleepers(atLeast: 1)
+        clock.advance(by: .seconds(5))
+        try await clock.waitForSleepers(atLeast: 1)
+        clock.advance(by: .seconds(5))
+        try await clock.waitForSleepers(atLeast: 1)
+
+        var stored: [PingResult] = []
+        for _ in 0..<100 {
+            stored = await runtime.historySamples(hostID: host.id, since: .distantPast)
+            if stored.count == 3 { break }
+            await Task.yield()
+        }
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(stored.count, 3, "all three measured results must reach ingestion")
+        XCTAssertEqual(snapshot.healthByHost[host.id]?.status, .down)
+        XCTAssertEqual(snapshot.healthByHost[host.id]?.latestResult?.id, results[2].id)
+        await runtime.stop()
+        let decisions = await collectDecisions(from: alertStream)
+        XCTAssertEqual(decisions, [.hostDown(hostID: host.id)])
     }
 
     func testRuntimeForwardsCadenceInputsToScheduler() async throws {
@@ -1913,6 +2058,54 @@ private actor ControlledHistoryStore: PingHistoryStore {
     }
 
     func releaseAppends() {
+        isReleased = true
+        releaseWaiters.forEach { $0.resume() }
+        releaseWaiters.removeAll()
+    }
+}
+
+private actor SuspendedResetHistoryStore: PingHistoryStore {
+    private(set) var deletionCount = 0
+    private var stored: [PingResult] = []
+    private var isReleased = false
+    private var deletionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func append(_ result: PingResult) async {
+        stored.append(result)
+    }
+
+    func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] {
+        Array(stored.filter { $0.hostID == hostID && $0.timestamp >= since }.prefix(limit))
+    }
+
+    func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] {
+        Array(stored
+            .filter { $0.hostID == hostID && $0.timestamp >= since }
+            .sorted { $0.timestamp > $1.timestamp }
+            .prefix(max(1, limit)))
+    }
+
+    func prune(olderThan cutoff: Date) async {
+        stored.removeAll { $0.timestamp < cutoff }
+    }
+
+    func deleteAll() async {
+        deletionCount += 1
+        deletionWaiters.forEach { $0.resume() }
+        deletionWaiters.removeAll()
+        if !isReleased {
+            await withCheckedContinuation { releaseWaiters.append($0) }
+        }
+        stored.removeAll()
+    }
+
+    func waitUntilDeletionStarts() async {
+        guard deletionCount == 0 else { return }
+        await withCheckedContinuation { deletionWaiters.append($0) }
+    }
+
+    func releaseDeletions() {
         isReleased = true
         releaseWaiters.forEach { $0.resume() }
         releaseWaiters.removeAll()

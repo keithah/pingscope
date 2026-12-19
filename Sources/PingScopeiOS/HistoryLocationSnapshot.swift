@@ -261,6 +261,7 @@ public struct PingScopeIOSHistoryLocationPolicy: Equatable, Sendable {
 
 public enum PingScopeIOSHistoryLocationEvent: Equatable, Sendable {
     case setState(keepAliveEnabled: Bool, taggingEnabled: Bool, monitoringActive: Bool)
+    case refreshFixIfNeeded(lastFixAt: Date?, now: Date)
     case requestTaggingAuthorization
     case requestKeepAliveAuthorization
     case authorizationChanged(PingScopeIOSHistoryLocationAuthorization)
@@ -283,6 +284,7 @@ public struct PingScopeIOSHistoryLocationStateMachine: Sendable {
     private var taggingEnabled = false
     private var monitoringActive = false
     private var pendingAlwaysEscalation = false
+    private var lastFixRefreshAt: Date?
 
     public init(authorization: PingScopeIOSHistoryLocationAuthorization) {
         self.authorization = authorization
@@ -293,6 +295,8 @@ public struct PingScopeIOSHistoryLocationStateMachine: Sendable {
     ) -> [PingScopeIOSHistoryLocationCommand] {
         var authorizationCommands: [PingScopeIOSHistoryLocationCommand] = []
         switch event {
+        case let .refreshFixIfNeeded(lastFixAt, now):
+            return fixRefreshCommands(lastFixAt: lastFixAt, now: now)
         case let .setState(keepAliveEnabled, taggingEnabled, monitoringActive):
             self.keepAliveEnabled = keepAliveEnabled
             self.taggingEnabled = taggingEnabled
@@ -333,7 +337,33 @@ public struct PingScopeIOSHistoryLocationStateMachine: Sendable {
         )
         let transitionCommands = commands(from: policy, to: nextPolicy)
         policy = nextPolicy
+        if nextPolicy.accuracy != .tagging {
+            lastFixRefreshAt = nil
+        }
         return authorizationCommands + transitionCommands
+    }
+
+    private mutating func fixRefreshCommands(
+        lastFixAt: Date?,
+        now: Date
+    ) -> [PingScopeIOSHistoryLocationCommand] {
+        guard policy.updatesActive, policy.accuracy == .tagging else { return [] }
+        // Distance filtering need not deliver another fix while stationary.
+        // Reacquire before the five-minute freshness limit; failed acquisition
+        // retries are bounded to the same four-minute interval.
+        let refreshInterval: TimeInterval = 240
+        if let lastFixAt {
+            let age = now.timeIntervalSince(lastFixAt)
+            guard age >= refreshInterval || age < -60 else { return [] }
+        }
+        if let lastFixRefreshAt {
+            let sinceRefresh = now.timeIntervalSince(lastFixRefreshAt)
+            if sinceRefresh >= 0, sinceRefresh < refreshInterval { return [] }
+        }
+        lastFixRefreshAt = now
+        // Core Location documents stop/start as producing a new initial fix;
+        // requestLocation() does nothing while standard updates are running.
+        return [.stopUpdatingLocation, .startUpdatingLocation]
     }
 
     private func commands(

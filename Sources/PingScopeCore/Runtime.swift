@@ -622,7 +622,6 @@ public actor PingRuntime {
     private let networkDiagnoser = NetworkPerspectiveDiagnoser()
     private var healthByHost: [UUID: HostHealth] = [:]
     private var samplesByHost: [UUID: SampleSeries] = [:]
-    private var staleCountsByHost: [UUID: Int] = [:]
     private var streamTask: Task<Void, Never>?
     /// Consumers handed off by a lifecycle op but not joined yet. Held in
     /// actor state, not in the op's locals: a later op that finds
@@ -633,6 +632,9 @@ public actor PingRuntime {
     /// True while `reset()` is clearing history/state: measurement starts
     /// are deferred so no consumer can write into a history being deleted.
     private var isDestructiveReset = false
+    /// Overlapping reset callers await the same owner through deletion and
+    /// the final lifecycle handoff, preserving its deferred request slot.
+    private var resetTask: Task<Void, Never>?
     private enum MeasurementRequestDuringReset {
         case start
         case stop
@@ -802,7 +804,7 @@ public actor PingRuntime {
         }
         streamTask = Task { [weak self] in
             for await result in resultStream {
-                await self?.ingest(result)
+                await self?.ingest(result, measurementGeneration: generation)
             }
         }
         publishSnapshot()
@@ -861,34 +863,31 @@ public actor PingRuntime {
     }
 
     public func ingest(_ result: PingResult) async {
+        await ingest(result, measurementGeneration: nil)
+    }
+
+    private func ingest(_ result: PingResult, measurementGeneration: UInt?) async {
         if cachedHosts.isEmpty {
             await refreshHostCache()
         }
+        if let measurementGeneration, measurementGeneration != lifecycleGeneration {
+            // A retired consumer may still deliver buffered results. Preserve
+            // their history without changing the current session's health.
+            await historyWriter?.append(result)
+            return
+        }
         let host = hostByID[result.hostID]
         var health = healthByHost[result.hostID] ?? HostHealth(hostID: result.hostID, thresholds: host?.thresholds ?? .defaults)
-        // Stale result (buffered from a previous scheduler generation and
-        // delivered after newer samples): keep it in history, but never let
-        // it regress health or re-evaluate transitions out of order.
-        if let latestTimestamp = health.latestResult?.timestamp, result.timestamp < latestTimestamp {
-            // An anchor recorded before a backwards clock step sits in our
-            // future, so EVERY result after the step looks older by
-            // construction. That is a clock correction, not out-of-order
-            // delivery: re-anchor immediately. Discarding until the 3-strike
-            // fallback would swallow the first `downAfterFailures` probes of
-            // a real outage and delay its alert by that many intervals.
-            if latestTimestamp > Date() {
-                staleCountsByHost[result.hostID] = 0
-            } else {
-                let staleCount = (staleCountsByHost[result.hostID] ?? 0) + 1
-                staleCountsByHost[result.hostID] = staleCount
-                guard staleCount >= 3 else {
-                    await historyWriter?.append(result)
-                    return
-                }
-                staleCountsByHost[result.hostID] = 0
-            }
-        } else {
-            staleCountsByHost[result.hostID] = 0
+        // Each scheduler host loop measures serially, and replacement consumers
+        // join their predecessors before consuming. That order remains valid
+        // across wall-clock corrections, including when results are buffered
+        // until after the old timestamp has passed. Direct ingestion carries
+        // no such order guarantee, so older timestamps remain history-only.
+        if measurementGeneration == nil,
+           let latestTimestamp = health.latestResult?.timestamp,
+           result.timestamp < latestTimestamp {
+            await historyWriter?.append(result)
+            return
         }
         let previousStatus = health.status
         health.ingest(result)
@@ -1097,6 +1096,10 @@ public actor PingRuntime {
     }
 
     public func reset() async {
+        if let resetTask {
+            await resetTask.value
+            return
+        }
         // Enter the destructive phase synchronously (no await before this
         // write) so no lifecycle op can install a consumer while history is
         // being deleted. Starts requested during the reset are recorded and
@@ -1104,6 +1107,12 @@ public actor PingRuntime {
         lifecycleGeneration &+= 1
         isDestructiveReset = true
         measurementRequestDuringReset = nil
+        let task = Task { await performReset() }
+        resetTask = task
+        await task.value
+    }
+
+    private func performReset() async {
         // Retire and join the result consumer before the first suspension: a
         // result delivered during the awaits below would re-create health,
         // sample, history, and alert state from the pre-reset session.
@@ -1114,10 +1123,6 @@ public actor PingRuntime {
         await refreshHostCache()
         healthByHost.removeAll()
         samplesByHost.removeAll()
-        // Health anchors are gone, so their out-of-order counters are
-        // meaningless too; keeping them would drop the first results of the
-        // new session.
-        staleCountsByHost.removeAll()
         pendingAlertEvents.clear()
         broadOutageCoordinator.reset()
         alertEngine.resetState()
@@ -1137,6 +1142,7 @@ public actor PingRuntime {
         case .stopMeasurements:
             await stopMeasurements()
         }
+        resetTask = nil
     }
 
     public func historySamples(hostID: UUID, since: Date, limit: Int = 10_000) async -> [PingResult] {

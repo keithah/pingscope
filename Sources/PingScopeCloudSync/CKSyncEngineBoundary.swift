@@ -18,6 +18,7 @@ func cloudSyncErrorSummary(_ error: Error) -> String {
         case .missingContainerEntitlement(let containerID): return "missingContainerEntitlement(\(containerID))"
         case .accountStatusTimedOut: return "accountStatusTimedOut"
         case .remoteApplyFailed: return "remoteApplyFailed"
+        case .unconfirmedDeletions: return "unconfirmedDeletions"
         }
     }
     // True NSError instances only: Swift enums bridge to NSError on cast
@@ -37,6 +38,7 @@ enum CloudSyncBoundaryError: Error, Equatable {
     case missingContainerEntitlement(String)
     case accountStatusTimedOut
     case remoteApplyFailed
+    case unconfirmedDeletions
 }
 
 struct CloudKitEngineHandle: Hashable, Sendable {
@@ -637,11 +639,20 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
                 + deletions.map(CKSyncEngine.PendingRecordZoneChange.deleteRecord),
             to: engineHandle
         )
-        try await engineHost.sendChanges(on: engineHandle)
-        if let failure = await delegate.deleteFailure(for: deletions) {
+        do {
+            try await engineHost.sendChanges(on: engineHandle)
+        } catch {
+            _ = await delegate.consumeSaveConfirmation(for: records.map(\.recordID))
+            _ = await delegate.consumeDeleteConfirmation(for: deletions)
+            throw error
+        }
+        let saves = await delegate.consumeSaveConfirmation(for: records.map(\.recordID))
+        let deletes = await delegate.consumeDeleteConfirmation(for: deletions)
+        if let failure = deletes.failure {
             throw failure
         }
-        return await delegate.consumeSaveConfirmation(for: records.map(\.recordID))
+        guard deletes.allConfirmed else { throw CloudSyncBoundaryError.unconfirmedDeletions }
+        return saves
     }
 
     private func ensureDelegate() -> PingScopeCKSyncEngineDelegate {
@@ -705,6 +716,8 @@ actor PingScopeCKSyncEngineDelegateState {
     private var awaitingRecordSaveIDs: Set<CKRecord.ID> = []
     private var confirmedRecordSaveIDs: Set<CKRecord.ID> = []
     private var failedRecordSaves: [CKRecord.ID: CKError] = [:]
+    private var awaitingDeletionIDs: Set<CKRecord.ID> = []
+    private var confirmedDeletionIDs: Set<CKRecord.ID> = []
     private var failedDeletions: [CKRecord.ID: CKError] = [:]
 
     func setActive(_ value: Bool) {
@@ -738,6 +751,8 @@ actor PingScopeCKSyncEngineDelegateState {
         awaitingRecordSaveIDs.removeAll(keepingCapacity: false)
         confirmedRecordSaveIDs.removeAll(keepingCapacity: false)
         failedRecordSaves.removeAll(keepingCapacity: false)
+        awaitingDeletionIDs.removeAll(keepingCapacity: false)
+        confirmedDeletionIDs.removeAll(keepingCapacity: false)
         failedDeletions.removeAll(keepingCapacity: false)
         return completedDeferredCancellation
     }
@@ -798,7 +813,11 @@ actor PingScopeCKSyncEngineDelegateState {
             confirmedRecordSaveIDs.remove(id)
             failedRecordSaves[id] = nil
         }
-        for id in deletions { failedDeletions[id] = nil }
+        for id in deletions {
+            awaitingDeletionIDs.insert(id)
+            confirmedDeletionIDs.remove(id)
+            failedDeletions[id] = nil
+        }
         return true
     }
 
@@ -835,15 +854,38 @@ actor PingScopeCKSyncEngineDelegateState {
 
     func recordDeleteFailures(_ failures: [CKRecord.ID: CKError]) {
         guard active else { return }
-        for (id, error) in failures { failedDeletions[id] = error }
+        for (id, error) in failures where awaitingDeletionIDs.contains(id) {
+            if error.code == .unknownItem {
+                // A per-record absence confirms this ID, including after an
+                // earlier failed attempt within the same send operation.
+                confirmedDeletionIDs.insert(id)
+                failedDeletions[id] = nil
+            } else {
+                confirmedDeletionIDs.remove(id)
+                failedDeletions[id] = error
+            }
+        }
     }
 
     func recordDeleteSuccess(_ ids: [CKRecord.ID]) {
-        for id in ids { failedDeletions[id] = nil }
+        guard active else { return }
+        for id in ids where awaitingDeletionIDs.contains(id) {
+            confirmedDeletionIDs.insert(id)
+            failedDeletions[id] = nil
+        }
     }
 
     func deleteFailure(for ids: [CKRecord.ID]) -> CKError? {
         ids.lazy.compactMap { self.failedDeletions[$0] }.first
+    }
+
+    func consumeDeleteConfirmation(for ids: [CKRecord.ID]) -> (allConfirmed: Bool, failure: CKError?) {
+        let requestedIDs = Set(ids)
+        let result = (requestedIDs.isSubset(of: confirmedDeletionIDs), deleteFailure(for: ids))
+        awaitingDeletionIDs.subtract(requestedIDs)
+        confirmedDeletionIDs.subtract(requestedIDs)
+        for id in requestedIDs { failedDeletions[id] = nil }
+        return result
     }
 
     func isActive() -> Bool { active }
@@ -853,6 +895,8 @@ actor PingScopeCKSyncEngineDelegateState {
         awaitingRecordSaves: Int,
         confirmedRecordSaves: Int,
         failedRecordSaves: Int,
+        awaitingDeletions: Int,
+        confirmedDeletions: Int,
         failedDeletions: Int
     ) {
         (
@@ -860,6 +904,8 @@ actor PingScopeCKSyncEngineDelegateState {
             awaitingRecordSaveIDs.count,
             confirmedRecordSaveIDs.count,
             failedRecordSaves.count,
+            awaitingDeletionIDs.count,
+            confirmedDeletionIDs.count,
             failedDeletions.count
         )
     }
@@ -972,6 +1018,9 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         await state.remove(savedRecordIDs)
     }
     func deleteFailure(for ids: [CKRecord.ID]) async -> CKError? { await state.deleteFailure(for: ids) }
+    func consumeDeleteConfirmation(for ids: [CKRecord.ID]) async -> (allConfirmed: Bool, failure: CKError?) {
+        await state.consumeDeleteConfirmation(for: ids)
+    }
     func isStaged(_ id: CKRecord.ID) async -> Bool { await state.isStaged(id) }
     func recordDeleteSuccess(_ ids: [CKRecord.ID]) async { await state.recordDeleteSuccess(ids) }
 
@@ -1036,9 +1085,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
                     .deleteRecord($0)
                 })
             }
-            await state.recordDeleteFailures(
-                changes.failedRecordDeletes.filter { $0.value.code != .unknownItem }
-            )
+            await state.recordDeleteFailures(changes.failedRecordDeletes)
         case let .fetchedDatabaseChanges(changes):
             if changes.deletions.contains(where: { $0.zoneID == PingScopeCloudKitModel.zoneID }) {
                 syncEngine.state.add(pendingDatabaseChanges: [

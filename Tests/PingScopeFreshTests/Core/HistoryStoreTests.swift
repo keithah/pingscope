@@ -1282,6 +1282,43 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(text.contains("Timed out  Failed"))
     }
 
+    func testSQLiteJSONExportKeepsTelemetryWhenStoredFloatsAreNonFinite() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let host = HostConfig(displayName: "Starlink", address: "dish.example")
+        let now = Date()
+        let samples = [Double.nan, .infinity, -.infinity].enumerated().map { index, loss in
+            var telemetry = StarlinkTelemetry(state: "CONNECTED", downlinkThroughputBps: 80_000_000)
+            telemetry.popPingDropRate = loss
+            return PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(20),
+                timestamp: now.addingTimeInterval(Double(index)),
+                metadata: ProbeMetadata(starlink: telemetry)
+            )
+        }
+        try await store.appendAndWait(samples)
+        let readback = await store.samples(hostID: host.id, since: now, limit: 10)
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("telemetry-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let count = try await store.exportSamples(host: host, since: now, format: .json, to: destination)
+        XCTAssertEqual(count, samples.count)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for data in [
+            try Data(contentsOf: destination),
+            try HistoryExporter.data(samples: readback, host: host, format: .json)
+        ] {
+            let exported = try decoder.decode(HistoryExportDocumentProbe.self, from: data)
+            XCTAssertEqual(exported.samples.map(\.id), samples.map(\.id))
+            for sample in exported.samples {
+                let telemetry = try XCTUnwrap(sample.metadata.starlink)
+                XCTAssertNil(telemetry.popPingDropRate)
+                XCTAssertEqual(telemetry.downlinkThroughputBps, 80_000_000)
+                XCTAssertEqual(telemetry.state, "CONNECTED")
+            }
+        }
+    }
+
     func testHistoryExporterJSONStripsLocationAndSSIDButKeepsNormalizedInterfaceAndVPN() throws {
         let host = HostConfig(displayName: "Host", address: "example.com")
         let location = SampleLocation(latitude: 37.7749, longitude: -122.4194, horizontalAccuracy: 10, networkName: "HomeWiFi", networkInterface: "en0")

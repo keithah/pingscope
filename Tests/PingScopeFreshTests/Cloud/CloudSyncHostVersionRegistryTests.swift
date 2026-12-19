@@ -353,4 +353,119 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             XCTAssertEqual(reAdded.count, 1)
         }
     }
+
+    func testQueuedHostEditsAdvancePastUnconfirmedVersionsWithoutRecordingSuccess() async throws {
+        try await withRegistry { registry in
+            let remote = HostConfig(displayName: "Remote", address: "remote.example")
+            let acceptedAt = Date().addingTimeInterval(3_600)
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: acceptedAt)],
+                confirmingDeletions: []
+            )
+            let queuedAt = Date().addingTimeInterval(1)
+            var firstEdit = remote
+            firstEdit.displayName = "First edit"
+            var secondEdit = remote
+            secondEdit.displayName = "Second edit"
+
+            let firstVersions = await registry.changedVersions(for: [firstEdit], modifiedAt: queuedAt)
+            let secondVersions = await registry.changedVersions(
+                for: [secondEdit], modifiedAt: queuedAt.addingTimeInterval(1)
+            )
+            let first = try XCTUnwrap(firstVersions.first)
+            let second = try XCTUnwrap(secondVersions.first)
+            XCTAssertGreaterThan(second.modifiedAt, first.modifiedAt)
+            XCTAssertEqual(CloudSyncConflictResolver.resolve(local: first, remote: second), second)
+            let acceptedConfig = await registry.config(for: remote.id)
+            let acceptedTimestamp = await registry.modifiedAt(for: remote.id)
+            XCTAssertEqual(acceptedConfig, remote, "queueing must not record an upload as successful")
+            XCTAssertEqual(acceptedTimestamp, acceptedAt)
+
+            let retried = await registry.changedVersions(
+                for: [secondEdit], modifiedAt: queuedAt.addingTimeInterval(2)
+            )
+            XCTAssertEqual(retried.count, 1, "an unconfirmed host configuration must remain retryable")
+            XCTAssertGreaterThan(try XCTUnwrap(retried.first).modifiedAt, second.modifiedAt)
+        }
+    }
+
+    func testInitialHostVersionsShareMonotonicFloorWithQueuedEdits() async throws {
+        try await withRegistry { registry in
+            let remote = HostConfig(displayName: "Remote", address: "remote.example")
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(3_600))],
+                confirmingDeletions: []
+            )
+            let now = Date().addingTimeInterval(1)
+            var firstEdit = remote
+            firstEdit.displayName = "Initial snapshot edit"
+            var secondEdit = remote
+            secondEdit.displayName = "Queued edit"
+            var thirdEdit = remote
+            thirdEdit.displayName = "Next initial snapshot edit"
+
+            let first = await registry.initialVersions(for: [firstEdit], capturedAt: now, now: now)
+            let second = await registry.changedVersions(for: [secondEdit], modifiedAt: now)
+            let third = await registry.initialVersions(for: [thirdEdit], capturedAt: now, now: now)
+
+            XCTAssertGreaterThan(try XCTUnwrap(second.first).modifiedAt, try XCTUnwrap(first.first).modifiedAt)
+            XCTAssertGreaterThan(try XCTUnwrap(third.first).modifiedAt, try XCTUnwrap(second.first).modifiedAt)
+            let acceptedConfig = await registry.config(for: remote.id)
+            XCTAssertEqual(acceptedConfig, remote)
+        }
+    }
+
+    func testRevertingToAcceptedConfigWhileEditIsUnconfirmedQueuesANewerVersion() async throws {
+        try await withRegistry { registry in
+            let remote = HostConfig(displayName: "Remote", address: "remote.example")
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(3_600))],
+                confirmingDeletions: []
+            )
+            let queuedAt = Date().addingTimeInterval(1)
+            var edit = remote
+            edit.displayName = "Temporary edit"
+            let queuedEdit = await registry.changedVersions(for: [edit], modifiedAt: queuedAt)
+            let reverted = await registry.changedVersions(
+                for: [remote], modifiedAt: queuedAt.addingTimeInterval(1)
+            )
+
+            XCTAssertEqual(reverted.count, 1, "a queued edit can reach a peer before its confirmation returns")
+            if let reverted = reverted.first {
+                XCTAssertGreaterThan(reverted.modifiedAt, try XCTUnwrap(queuedEdit.first).modifiedAt)
+            }
+        }
+    }
+
+    func testUnconfirmedHostVersionFloorSurvivesRegistryRecreation() async throws {
+        let suite = "CloudSyncQueuedHostVersionRestart.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let registry = CloudSyncHostVersionRegistry(suiteName: suite)
+        let remote = HostConfig(displayName: "Remote", address: "remote.example")
+        let acceptedAt = Date().addingTimeInterval(3_600)
+        await registry.applyBatch(
+            [CloudSyncHostVersion(config: remote, modifiedAt: acceptedAt)],
+            confirmingDeletions: []
+        )
+        var firstEdit = remote
+        firstEdit.displayName = "Server save with lost acknowledgement"
+        let firstVersions = await registry.changedVersions(for: [firstEdit], modifiedAt: Date())
+        let first = try XCTUnwrap(firstVersions.first)
+        var nextEdit = remote
+        nextEdit.displayName = "Latest saved local configuration"
+
+        let reloaded = CloudSyncHostVersionRegistry(suiteName: suite)
+        let restoredConfig = await reloaded.config(for: remote.id)
+        let restoredTimestamp = await reloaded.modifiedAt(for: remote.id)
+        XCTAssertEqual(restoredConfig, remote, "reserving a wire timestamp must not record upload success")
+        XCTAssertEqual(
+            try XCTUnwrap(restoredTimestamp).timeIntervalSince1970,
+            acceptedAt.timeIntervalSince1970,
+            accuracy: 0.000_001
+        )
+        let nextVersions = await reloaded.initialVersions(for: [nextEdit], capturedAt: Date())
+        let next = try XCTUnwrap(nextVersions.first)
+        XCTAssertGreaterThan(next.modifiedAt, first.modifiedAt)
+        XCTAssertEqual(CloudSyncConflictResolver.resolve(local: first, remote: next), next)
+    }
 }

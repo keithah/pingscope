@@ -5,6 +5,28 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testBatchUnknownItemKeepsEveryUnconfirmedDeletionForRetry() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let ids = [UUID(), UUID()]
+        await service.markSampleDeletions(ids)
+        await boundary.failWholeUploads(count: 1, error: CKError(.unknownItem))
+        await service.drainPendingSampleDeletions()
+
+        let pending = try await history.pendingSampleDeletions()
+        XCTAssertEqual(pending, Set(ids), "a batch error does not identify which individual record is absent")
+        try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches.map(Set.init), [Set(ids), Set(ids)])
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testDeferredPagesContinueAutomaticallyWithoutRetryingParkedPrefix() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -1307,6 +1329,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     private var sampleAttemptDatesStorage: [Date] = []
     private var hostConfigsStorage: [HostConfig] = []
     private var remainingWholeUploadFailures = 0
+    private var wholeUploadError: Error = DrainHardeningBoundaryError.forced
     private var unknownSampleIDs: Set<UUID> = []
     private var sampleBatchWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private var availability: CloudSyncAccountAvailability = .privateAccount
@@ -1343,7 +1366,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
         }
         if remainingWholeUploadFailures > 0 {
             remainingWholeUploadFailures -= 1
-            throw DrainHardeningBoundaryError.forced
+            throw wholeUploadError
         }
         for record in records where record.recordType == PingScopeCloudKitModel.RecordType.monitoredHost {
             if let host = MonitoredHostRecordMapper.monitoredHost(from: record)?.config {
@@ -1375,7 +1398,10 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     func setNextSampleUploadHook(_ hook: @escaping @Sendable () async -> Void) { nextSampleUploadHook = hook }
     func setNextDeletionUploadHook(_ hook: @escaping @Sendable () async -> Void) { nextDeletionUploadHook = hook }
     func setUnknownSampleIDs(_ ids: Set<UUID>) { unknownSampleIDs = ids }
-    func failWholeUploads(count: Int) { remainingWholeUploadFailures = count }
+    func failWholeUploads(count: Int, error: Error = DrainHardeningBoundaryError.forced) {
+        remainingWholeUploadFailures = count
+        wholeUploadError = error
+    }
     func setAvailability(_ availability: CloudSyncAccountAvailability) { self.availability = availability }
     func emitAccountChange() async {
         let handler = accountChangeHandler

@@ -12,6 +12,7 @@ final class HistoryLocationService {
     private var controller: HistoryLocationController?
     private var stateMachine: PingScopeIOSHistoryLocationStateMachine
     private var activationTask: Task<Void, Never>?
+    private var fixRefreshTask: Task<Void, Never>?
     private var keepAliveEnabled = false
     private var taggingEnabled = false
     private var monitoringActive = false
@@ -23,6 +24,10 @@ final class HistoryLocationService {
         self.stateMachine = PingScopeIOSHistoryLocationStateMachine(authorization: authorization)
         self.controller = nil
         handle(.authorizationChanged(authorization))
+    }
+
+    deinit {
+        fixRefreshTask?.cancel()
     }
 
     func activate() {
@@ -116,10 +121,38 @@ final class HistoryLocationService {
             authorized: authorization == .whenInUse || authorization == .always
         )
         controller?.perform(commands)
+        updateFixRefreshTask()
         onStatusChange?(statusText())
         if authorization != previousAuthorization {
             onAuthorizationChange?(authorization)
         }
+    }
+
+    private func updateFixRefreshTask() {
+        guard stateMachine.policy.updatesActive,
+              stateMachine.policy.accuracy == .tagging else {
+            fixRefreshTask?.cancel()
+            fixRefreshTask = nil
+            return
+        }
+        guard fixRefreshTask == nil else { return }
+        fixRefreshTask = Task { [weak self] in
+            // This checks cached age, not GPS, once per minute. The state
+            // machine bounds reacquisition and leaves stale fixes excluded.
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.refreshFixIfNeeded()
+            }
+        }
+    }
+
+    private func refreshFixIfNeeded() {
+        handle(.refreshFixIfNeeded(lastFixAt: snapshotStore.snapshot().fixTimestamp, now: Date()))
     }
 }
 

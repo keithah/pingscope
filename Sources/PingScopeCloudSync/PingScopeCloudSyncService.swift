@@ -20,6 +20,7 @@ public typealias PingScopeCloudSyncAcceptedHostStateHandler = @Sendable (
 /// testable — they are the guards that decide whether a local edit uploads.
 actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     private static let defaultsKey = "PingScope.CloudSync.HostModifiedAt"
+    private static let queuedModifiedAtDefaultsKey = "PingScope.CloudSync.HostQueuedModifiedAt"
     private static let configDefaultsKey = "PingScope.CloudSync.HostConfig"
     private static let pendingDeletionDefaultsKey = "PingScope.CloudSync.PendingHostDeletions"
     private static let legacySampleDeletionDefaultsKey = "PingScope.CloudSync.PendingSampleDeletions"
@@ -46,6 +47,10 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     private var persistencePrepared = false
     private var preparationTask: Task<Bool, Never>?
     private var modifiedAtByID: [UUID: Date]
+    /// Reserved wire timestamps are not upload acknowledgements. Persist the
+    /// floor separately so a failed or unacknowledged save cannot cause a later
+    /// edit to reuse its timestamp, including after the service is recreated.
+    private var queuedModifiedAtByID: [UUID: Date]
     private var configByID: [UUID: HostConfig]
     /// Our-clock instant at which a REMOTE version was last accepted for a
     /// host. Queued-upload guards compare against this instead of the
@@ -87,6 +92,12 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         let latestRestorable = loadedAt.addingTimeInterval(Self.maximumClockSkew)
         self.modifiedAtByID = Dictionary(uniqueKeysWithValues: persisted.compactMap { key, value in
             guard let id = UUID(uuidString: key) else { return nil }
+            let stored = Date(timeIntervalSince1970: value)
+            return (id, stored > latestRestorable ? loadedAt : stored)
+        })
+        let queued = defaults.dictionary(forKey: Self.queuedModifiedAtDefaultsKey) as? [String: Double] ?? [:]
+        self.queuedModifiedAtByID = Dictionary(uniqueKeysWithValues: queued.compactMap { key, value in
+            guard let id = UUID(uuidString: key), value.isFinite else { return nil }
             let stored = Date(timeIntervalSince1970: value)
             return (id, stored > latestRestorable ? loadedAt : stored)
         })
@@ -183,19 +194,43 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     }
 
     func modifiedAt(for id: UUID) -> Date? {
-        // Accepted values are bounded by applyBatch/persist/load, so callers
-        // see the same version horizon for conflict resolution.
+        // Accepted values are bounded by applyBatch/persist/load. Reserved
+        // upload versions must not appear as acknowledgements through this read.
         modifiedAtByID[id]
     }
 
+    /// The currently persisted local configuration may be newer than its last
+    /// acknowledged upload. Protect that configuration during startup fetches
+    /// using the reserved version floor, without recording an acknowledgement.
+    func conflictModifiedAt(for id: UUID) -> Date? {
+        guard let reserved = queuedModifiedAtByID[id] else { return modifiedAtByID[id] }
+        return max(modifiedAtByID[id] ?? .distantPast, reserved)
+    }
+
     func config(for id: UUID) -> HostConfig? { configByID[id] }
+
+    private func hasUnconfirmedVersion(for id: UUID) -> Bool {
+        guard let reserved = queuedModifiedAtByID[id] else { return false }
+        return reserved > (modifiedAtByID[id] ?? .distantPast)
+    }
+
+    private func reserveModifiedAt(for id: UUID, at now: Date) -> Date {
+        let floor = max(
+            modifiedAtByID[id] ?? .distantPast,
+            queuedModifiedAtByID[id] ?? .distantPast
+        )
+        let reserved = max(now, floor.addingTimeInterval(0.001))
+        queuedModifiedAtByID[id] = reserved
+        return reserved
+    }
 
     func changedVersions(
         for hosts: [HostConfig],
         modifiedAt: Date
     ) -> [CloudSyncHostVersion] {
-        hosts.compactMap { host in
-            guard !pendingDeletionIDs.contains(host.id), configByID[host.id] != host else { return nil }
+        let versions: [CloudSyncHostVersion] = hosts.compactMap { host in
+            guard !pendingDeletionIDs.contains(host.id),
+                  configByID[host.id] != host || hasUnconfirmedVersion(for: host.id) else { return nil }
             // A queued upload captured before a newer REMOTE edit was
             // accepted must not overwrite it. Compare accept times, both on
             // our clock: comparing the remote's `modifiedAt` instead would
@@ -206,12 +241,13 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             if let remoteAcceptedAt = remoteAcceptedAtByID[host.id], remoteAcceptedAt > modifiedAt {
                 return nil
             }
-            // A later local edit must outrank the accepted remote version on
-            // every peer, even when that peer's clock runs ahead of ours.
-            let storedModifiedAt = modifiedAtByID[host.id] ?? .distantPast
-            let uploadModifiedAt = max(modifiedAt, storedModifiedAt.addingTimeInterval(0.001))
+            // A later local edit must outrank accepted and queued versions on
+            // every peer, even before an earlier upload is acknowledged.
+            let uploadModifiedAt = reserveModifiedAt(for: host.id, at: modifiedAt)
             return CloudSyncHostVersion(config: host, modifiedAt: uploadModifiedAt, queuedAt: modifiedAt)
         }
+        if !versions.isEmpty { persist() }
+        return versions
     }
 
     func initialVersions(
@@ -220,6 +256,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         now: Date = Date()
     ) -> [CloudSyncHostVersion] {
         var versions: [CloudSyncHostVersion] = []
+        var reservedVersion = false
         versions.reserveCapacity(hosts.count)
         for host in hosts {
             guard !pendingDeletionIDs.contains(host.id) else { continue }
@@ -228,15 +265,17 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             if let acceptedAt = remoteAcceptedAtByID[host.id], acceptedAt > capturedAt {
                 continue
             }
-            let storedModifiedAt = modifiedAtByID[host.id] ?? .distantPast
             let modifiedAt: Date
-            if configByID[host.id] == host, let stored = modifiedAtByID[host.id] {
+            if configByID[host.id] == host, !hasUnconfirmedVersion(for: host.id),
+               let stored = modifiedAtByID[host.id] {
                 modifiedAt = stored
             } else {
-                modifiedAt = max(now, storedModifiedAt.addingTimeInterval(0.001))
+                modifiedAt = reserveModifiedAt(for: host.id, at: now)
+                reservedVersion = true
             }
             versions.append(CloudSyncHostVersion(config: host, modifiedAt: modifiedAt, queuedAt: capturedAt))
         }
+        if reservedVersion { persist() }
         return versions
     }
 
@@ -396,6 +435,12 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             }),
             forKey: Self.defaultsKey
         )
+        defaults.set(
+            Dictionary(uniqueKeysWithValues: queuedModifiedAtByID.map { key, value in
+                (key.uuidString, value.timeIntervalSince1970)
+            }),
+            forKey: Self.queuedModifiedAtDefaultsKey
+        )
         let encoder = JSONEncoder()
         encoder.nonConformingFloatEncodingStrategy = .convertToString(
             positiveInfinity: "+Infinity",
@@ -533,7 +578,7 @@ private actor CloudSyncRemoteReceiver {
                 if let acceptedVersion = acceptedVersionsByID[localConfig.id] {
                     localModifiedAt = acceptedVersion.modifiedAt
                 } else {
-                    localModifiedAt = await versions.modifiedAt(for: localConfig.id) ?? .distantPast
+                    localModifiedAt = await versions.conflictModifiedAt(for: localConfig.id) ?? .distantPast
                 }
                 let localVersion = CloudSyncHostVersion(
                     config: localConfig,
@@ -1417,10 +1462,9 @@ public actor PingScopeCloudSyncService {
         }
         do {
             return try await coordinator.upload(samples: [], hosts: [], deletions: recordIDs)
-        } catch let error as CKError where error.code == .unknownItem {
-            // CloudKit deletions are idempotent; an already-absent record is success.
-            return true
         } catch {
+            // CloudKit deletions are idempotent, but only the boundary's
+            // per-record acknowledgement proves a particular ID is absent.
             return false
         }
     }
@@ -1584,8 +1628,6 @@ public actor PingScopeCloudSyncService {
         }
         do {
             return try await coordinator.upload(samples: [], hosts: [], deletions: recordIDs)
-        } catch let error as CKError where error.code == .unknownItem {
-            return true
         } catch {
             return false
         }
