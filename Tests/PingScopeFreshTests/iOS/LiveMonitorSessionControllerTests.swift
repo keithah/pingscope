@@ -1139,6 +1139,35 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(samples[0].location)
     }
 
+    func testStopWaitsForHistoryWriteLeftRunningByAnEarlierFlushDeadline() async throws {
+        let host = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
+        let gate = IOSSuspendedHistoryCommitGate()
+        let history = IOSSuspendedLiveMonitorHistoryStore(gate: gate)
+        let clock = ManualClock()
+        let probe = RecordingProbe(results: [.success(hostID: host.id, latency: .milliseconds(18))])
+        let controller = LiveMonitorSessionController(
+            host: host, probeFactory: StaticProbeFactory(probe: probe),
+            historyStore: history, clock: clock, now: { clock.currentDate }
+        )
+        await controller.start(duration: .continuous, at: clock.baseDate)
+        try await clock.waitForSleepers(atLeast: 1)
+        let firstStop = Task { await controller.stop() }
+        await gate.waitUntilCommitStarts()
+        await firstStop.value
+
+        let stopped = expectation(description: "second stop waits for outstanding commit")
+        stopped.isInverted = true
+        let secondStop = Task {
+            await controller.stop()
+            stopped.fulfill()
+        }
+        await fulfillment(of: [stopped], timeout: 0.1)
+        await gate.release()
+        await secondStop.value
+        let samples = await history.samples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(samples.count, 1)
+    }
+
     func testLiveHistoryWriteBufferSkipsDuplicateAndContinuesWithFreshRow() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-live-buffer-\(UUID().uuidString)", isDirectory: true)

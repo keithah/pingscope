@@ -58,6 +58,15 @@ public struct HistoryWeeklyDigestSample: Equatable, Sendable, Identifiable {
     }
 }
 
+/// Durable storage for sample-deletion tombstones that still need to reach
+/// CloudKit. SQLite-backed history stores implement this so the queue can grow
+/// without rewriting every ID into UserDefaults.
+public protocol PendingSampleDeletionStoring: Sendable {
+    func pendingSampleDeletions() async -> Set<UUID>
+    func markPendingSampleDeletions(_ ids: [UUID]) async
+    func confirmSampleDeletions(_ ids: [UUID]) async
+}
+
 public protocol PingHistoryStore: Sendable {
     func append(_ result: PingResult) async
     func append(_ results: [PingResult]) async
@@ -202,7 +211,7 @@ public extension PingHistoryStore {
     }
 }
 
-public final class SQLiteHistoryStore: PingHistoryStore, @unchecked Sendable {
+public final class SQLiteHistoryStore: PingHistoryStore, PendingSampleDeletionStoring, @unchecked Sendable {
     private let worker: SQLiteHistoryWorker
 
     public init(url: URL, retention: Duration = .days(7), logger: (@Sendable (String) -> Void)? = nil) {
@@ -365,6 +374,18 @@ public final class SQLiteHistoryStore: PingHistoryStore, @unchecked Sendable {
 
     public func deleteAll() async {
         await worker.deleteAll()
+    }
+
+    public func pendingSampleDeletions() async -> Set<UUID> {
+        await worker.pendingSampleDeletions()
+    }
+
+    public func markPendingSampleDeletions(_ ids: [UUID]) async {
+        await worker.markPendingSampleDeletions(ids)
+    }
+
+    public func confirmSampleDeletions(_ ids: [UUID]) async {
+        await worker.confirmSampleDeletions(ids)
     }
 }
 
@@ -766,6 +787,76 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
+    func pendingSampleDeletions() async -> Set<UUID> {
+        do {
+            return try await performWithSQLiteRetry {
+                try self.openIfNeeded()
+                var ids = Set<UUID>()
+                try self.withStatement(
+                    "SELECT id FROM pending_sample_deletions ORDER BY rowid ASC;"
+                ) { statement in
+                    while true {
+                        let result = sqlite3_step(statement)
+                        if result == SQLITE_DONE { break }
+                        guard result == SQLITE_ROW else {
+                            throw self.sqliteError(.stepFailed, code: result)
+                        }
+                        if let text = self.text(at: 0, in: statement),
+                           let id = UUID(uuidString: text) {
+                            ids.insert(id)
+                        }
+                    }
+                }
+                return ids
+            }
+        } catch {
+            logger?("pending sample deletion query failed: \(error)")
+            return []
+        }
+    }
+
+    func markPendingSampleDeletions(_ ids: [UUID]) async {
+        guard !ids.isEmpty else { return }
+        do {
+            try await performWithSQLiteRetry {
+                try self.openIfNeeded()
+                try self.withImmediateTransaction {
+                    try self.withStatement(
+                        "INSERT OR IGNORE INTO pending_sample_deletions (id) VALUES (?);"
+                    ) { statement in
+                        for id in ids {
+                            self.bindText(id.uuidString, to: 1, in: statement)
+                            let result = sqlite3_step(statement)
+                            guard result == SQLITE_DONE else {
+                                throw self.sqliteError(.stepFailed, code: result)
+                            }
+                            sqlite3_reset(statement)
+                            sqlite3_clear_bindings(statement)
+                        }
+                    }
+                }
+            }
+        } catch {
+            logger?("pending sample deletion mark failed: \(error)")
+        }
+    }
+
+    func confirmSampleDeletions(_ ids: [UUID]) async {
+        guard !ids.isEmpty else { return }
+        do {
+            try await performWithSQLiteRetry {
+                try self.openIfNeeded()
+                try self.withImmediateTransaction {
+                    try self.executeIDBatches(ids: ids) { placeholders in
+                        "DELETE FROM pending_sample_deletions WHERE id IN (\(placeholders));"
+                    }
+                }
+            }
+        } catch {
+            logger?("pending sample deletion confirm failed: \(error)")
+        }
+    }
+
     func deleteSamples(ids: [UUID]) async throws {
         guard !ids.isEmpty else { return }
         try await performWithSQLiteRetry {
@@ -863,6 +954,11 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_host_time_id ON ping_samples(host_id, timestamp, id);")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_timestamp ON ping_samples(timestamp);")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_unsynced_time ON ping_samples(synced, timestamp DESC);")
+            try execute("""
+            CREATE TABLE IF NOT EXISTS pending_sample_deletions (
+                id TEXT PRIMARY KEY
+            );
+            """)
         } catch {
             // Never cache a half-initialized connection: openIfNeeded no-ops once
             // connection.db is set, which would make withSQLiteRetry retry against
@@ -1357,9 +1453,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 ? value
                 : nil
         }
-        let lossFractionOverride = sqlite3_column_type(statement, 5) == SQLITE_NULL
-            ? nil
-            : sqlite3_column_double(statement, 5)
+        let lossType = sqlite3_column_type(statement, 5)
+        let lossFractionOverride = lossType == SQLITE_INTEGER || lossType == SQLITE_FLOAT
+            ? sqlite3_column_double(statement, 5)
+            : nil
         return HistoryWeeklyDigestSample(
             id: id,
             hostID: hostID,

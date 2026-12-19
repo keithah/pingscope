@@ -411,6 +411,7 @@ private actor LiveHistoryWriteBuffer {
     private let flushDelay: Duration
     private var pending: BoundedBuffer<PingResult>
     private var flushTask: Task<Void, Never>?
+    private var forcedDrain: AsyncFirstResult<Bool>?
     private var consecutiveFailureCount = 0
     private var lastFailureLogAt: Date?
 
@@ -436,16 +437,15 @@ private actor LiveHistoryWriteBuffer {
     }
 
     func flushNow() async {
-        await cancelFlushTask()
-        let pendingBeforeFlush = pending.count
         // Overall deadline: race the drain against 2s so a failing store
         // (retry backoff up to 8s, or a stuck append) cannot wedge flush
-        // callers. The drain itself continues detached on this actor if it
-        // loses the race; its appends remain actor-serialized. Both children
-        // are joined once the race is decided: the deadline sleeper never
-        // outlives a fast drain, and a decided drain is not left suspended.
+        // callers. Retain the same drain across deadlines, including any
+        // scheduled write already in flight, so later flushes join it.
+        // Only the completion observer and deadline are cancelled; the
+        // durable write continues and is never duplicated.
+        let completion = startForcedDrain()
         let race = AsyncFirstResult<Bool>()
-        let drainTask = Task { await race.finish(await self.drainAll()) }
+        let observer = Task { await race.finish((try? await completion.value()) ?? false) }
         let deadline = Task {
             // Unconditional finish: resolves the race even if this child is
             // cancelled, so race.value() can never hang.
@@ -457,13 +457,29 @@ private actor LiveHistoryWriteBuffer {
         // its deadline) instead of returning immediately with pending data.
         let completed = await Task.detached { (try? await race.value()) ?? false }.value
         deadline.cancel()
+        observer.cancel()
         await deadline.value
-        if completed {
-            drainTask.cancel()
-            await drainTask.value
-        } else if pendingBeforeFlush > 0 {
+        await observer.value
+        if !completed {
             NSLog("PingScope iOS history forced flush incomplete pending=\(pending.count)")
         }
+    }
+
+    private func startForcedDrain() -> AsyncFirstResult<Bool> {
+        if let forcedDrain { return forcedDrain }
+        let completion = AsyncFirstResult<Bool>()
+        forcedDrain = completion
+        let scheduled = flushTask
+        flushTask = nil
+        scheduled?.cancel()
+        Task {
+            await scheduled?.value
+            let completed = await drainAll()
+            forcedDrain = nil
+            if !pending.isEmpty { scheduleDelayedFlush() }
+            await completion.finish(completed)
+        }
+        return completion
     }
 
     func diagnosticsForTesting() -> (pendingCount: Int, consecutiveFailureCount: Int) {
@@ -471,7 +487,7 @@ private actor LiveHistoryWriteBuffer {
     }
 
     private func scheduleDelayedFlush() {
-        guard flushTask == nil else { return }
+        guard flushTask == nil, forcedDrain == nil else { return }
         flushTask = Task { [flushDelay] in
             do {
                 try await Task.sleep(for: flushDelay)
@@ -484,7 +500,7 @@ private actor LiveHistoryWriteBuffer {
     }
 
     private func scheduleImmediateFlush() {
-        guard flushTask == nil else { return }
+        guard flushTask == nil, forcedDrain == nil else { return }
         flushTask = Task {
             guard !Task.isCancelled else { return }
             await flushScheduled()
@@ -547,11 +563,4 @@ private actor LiveHistoryWriteBuffer {
         try? await Task.sleep(for: .milliseconds(Double(milliseconds)))
     }
 
-    private func cancelFlushTask() async {
-        while let task = flushTask {
-            flushTask = nil
-            task.cancel()
-            await task.value
-        }
-    }
 }

@@ -6,6 +6,35 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testFarFutureRejectionSurvivesMovedHorizonInterveningVersionsAndRestart() async throws {
+        let suiteName = "CloudSyncFutureAnchors.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let id = UUID()
+        let received = Date()
+        let wire = received.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew + 1)
+        let firstCutoff = await registry.farFutureCutoff(for: id, wireModifiedAt: wire, receivedAt: received)
+        XCTAssertNotNil(firstCutoff)
+
+        let sane = await registry.farFutureCutoff(
+            for: id, wireModifiedAt: received.addingTimeInterval(0.5), receivedAt: received
+        )
+        XCTAssertNil(sane)
+        _ = await registry.farFutureCutoff(
+            for: id, wireModifiedAt: wire.addingTimeInterval(10), receivedAt: received
+        )
+
+        let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let repeated = await reloaded.farFutureCutoff(
+            for: id, wireModifiedAt: wire, receivedAt: received.addingTimeInterval(2)
+        )
+        XCTAssertEqual(repeated, firstCutoff, "another version must not erase a rejected wire timestamp")
+        let laterSane = await reloaded.farFutureCutoff(
+            for: id, wireModifiedAt: wire.addingTimeInterval(100), receivedAt: wire.addingTimeInterval(100)
+        )
+        XCTAssertNil(laterSane, "new sane versions must remain eligible")
+    }
+
     private func withRegistry(
         _ body: (CloudSyncHostVersionRegistry) async throws -> Void
     ) async throws {

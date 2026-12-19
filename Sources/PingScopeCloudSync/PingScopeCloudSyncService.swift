@@ -18,13 +18,11 @@ public typealias PingScopeCloudSyncAcceptedHostStateHandler = @Sendable (
 /// Host version registry: LWW timestamps, configs, and tombstones.
 /// Internal (not private) so the supersede/clamp rules are directly
 /// testable — they are the guards that decide whether a local edit uploads.
-actor CloudSyncHostVersionRegistry {
+actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     private static let defaultsKey = "PingScope.CloudSync.HostModifiedAt"
     private static let configDefaultsKey = "PingScope.CloudSync.HostConfig"
     private static let pendingDeletionDefaultsKey = "PingScope.CloudSync.PendingHostDeletions"
-    private static let pendingSampleDeletionDefaultsKey = "PingScope.CloudSync.PendingSampleDeletions"
     private static let farFutureAnchorDefaultsKey = "PingScope.CloudSync.FarFutureHostAnchors"
-    private static let maximumPendingSampleDeletions = 10_000
     /// Maximum accepted peer clock skew (one day). Versions inside this
     /// horizon keep their wire timestamps so LWW ordering survives restarts.
     /// Records beyond it are poisoned clock skew and cannot block sane edits.
@@ -55,8 +53,9 @@ actor CloudSyncHostVersionRegistry {
     /// `modifiedAt`, which is also our clock.
     private var remoteAcceptedAtByID: [UUID: Date]
     private var pendingDeletionIDs: Set<UUID>
-    private var pendingSampleDeletionIDs: Set<UUID>
-    private var pendingSampleDeletionOrder: [UUID]
+    // Nonpersistent history stores use this in-memory fallback. Production
+    // SQLite stores keep their deletion outbox beside the history rows.
+    private var pendingSampleDeletionIDs: Set<UUID> = []
     /// First receive time for a host record whose wire timestamp was beyond
     /// the skew horizon. Anchoring the cutoff to that first receipt keeps a
     /// rejected redelivery rejected, even when it arrives after the horizon
@@ -65,7 +64,7 @@ actor CloudSyncHostVersionRegistry {
         let wireModifiedAt: Double
         let receivedAt: Double
     }
-    private var farFutureAnchorsByID: [UUID: FarFutureAnchor]
+    private var farFutureAnchorsByID: [UUID: [FarFutureAnchor]]
 
     init(
         suiteName: String? = nil,
@@ -105,20 +104,21 @@ actor CloudSyncHostVersionRegistry {
             (defaults.stringArray(forKey: Self.pendingDeletionDefaultsKey) ?? [])
                 .compactMap(UUID.init(uuidString:))
         )
-        let loadedSampleDeletions = (defaults.stringArray(forKey: Self.pendingSampleDeletionDefaultsKey) ?? [])
-            .compactMap(UUID.init(uuidString:))
-        var seenSampleDeletions = Set<UUID>()
-        self.pendingSampleDeletionOrder = loadedSampleDeletions.filter {
-            seenSampleDeletions.insert($0).inserted
-        }
-        self.pendingSampleDeletionIDs = seenSampleDeletions
-        let rawAnchors = defaults.dictionary(forKey: Self.farFutureAnchorDefaultsKey)
-            as? [String: [String: Double]] ?? [:]
+        let rawAnchors = defaults.dictionary(forKey: Self.farFutureAnchorDefaultsKey) ?? [:]
         self.farFutureAnchorsByID = Dictionary(uniqueKeysWithValues: rawAnchors.compactMap { key, values in
-            guard let id = UUID(uuidString: key),
-                  let wire = values["wire"],
-                  let received = values["received"] else { return nil }
-            return (id, FarFutureAnchor(wireModifiedAt: wire, receivedAt: received))
+            guard let id = UUID(uuidString: key) else { return nil }
+            let entries: [[String: Double]]
+            if let previous = values as? [String: Double] {
+                entries = [previous]
+            } else {
+                entries = values as? [[String: Double]] ?? []
+            }
+            let anchors = entries.compactMap { entry -> FarFutureAnchor? in
+                guard let wire = entry["wire"], let received = entry["received"],
+                      wire.isFinite, received.isFinite else { return nil }
+                return FarFutureAnchor(wireModifiedAt: wire, receivedAt: received)
+            }
+            return anchors.isEmpty ? nil : (id, anchors)
         })
     }
 
@@ -190,18 +190,17 @@ actor CloudSyncHostVersionRegistry {
     ) -> Date? {
         let wire = wireModifiedAt.timeIntervalSince1970
         let received = receivedAt.timeIntervalSince1970
-        if let anchor = farFutureAnchorsByID[id], anchor.wireModifiedAt == wire {
+        if let anchor = farFutureAnchorsByID[id]?.first(where: { $0.wireModifiedAt == wire }) {
             let cutoff = anchor.receivedAt + Self.maximumClockSkew
             return wire > cutoff ? Date(timeIntervalSince1970: cutoff) : nil
         }
         if wire > received + Self.maximumClockSkew {
-            farFutureAnchorsByID[id] = FarFutureAnchor(wireModifiedAt: wire, receivedAt: received)
+            farFutureAnchorsByID[id, default: []].append(FarFutureAnchor(wireModifiedAt: wire, receivedAt: received))
             persist()
-            return receivedAt.addingTimeInterval(Self.maximumClockSkew)
+            return Date(timeIntervalSince1970: received + Self.maximumClockSkew)
         }
-        if farFutureAnchorsByID.removeValue(forKey: id) != nil {
-            persist()
-        }
+        // A sane edit or another poisoned version must not erase earlier
+        // rejections: CloudKit can redeliver those versions after the horizon moves.
         return nil
     }
 
@@ -286,33 +285,11 @@ actor CloudSyncHostVersionRegistry {
     func pendingSampleDeletions() -> Set<UUID> { pendingSampleDeletionIDs }
 
     func markPendingSampleDeletions(_ ids: [UUID]) {
-        guard !ids.isEmpty else { return }
-        var addedAny = false
-        for id in ids where pendingSampleDeletionIDs.insert(id).inserted {
-            pendingSampleDeletionOrder.append(id)
-            addedAny = true
-        }
-        guard addedAny else { return }
-        // Bound the durable tombstone queue: while uploads fail, an unbounded
-        // set would make every UserDefaults rewrite larger and larger. Drop
-        // the oldest queued IDs past the cap.
-        if pendingSampleDeletionOrder.count > Self.maximumPendingSampleDeletions {
-            let overflow = pendingSampleDeletionOrder.count - Self.maximumPendingSampleDeletions
-            let dropped = pendingSampleDeletionOrder.prefix(overflow)
-            pendingSampleDeletionOrder.removeFirst(overflow)
-            pendingSampleDeletionIDs.subtract(dropped)
-        }
-        persist()
+        pendingSampleDeletionIDs.formUnion(ids)
     }
 
     func confirmSampleDeletions(_ ids: [UUID]) {
-        guard !ids.isEmpty else { return }
-        let before = pendingSampleDeletionIDs.count
         pendingSampleDeletionIDs.subtract(ids)
-        guard pendingSampleDeletionIDs.count != before else { return }
-        let removed = Set(ids)
-        pendingSampleDeletionOrder.removeAll { removed.contains($0) }
-        persist()
     }
 
     private func persist() {
@@ -336,12 +313,8 @@ actor CloudSyncHostVersionRegistry {
             pendingDeletionIDs.map(\.uuidString).sorted(),
             forKey: Self.pendingDeletionDefaultsKey
         )
-        defaults.set(
-            pendingSampleDeletionOrder.map(\.uuidString),
-            forKey: Self.pendingSampleDeletionDefaultsKey
-        )
-        let anchors = Dictionary(uniqueKeysWithValues: farFutureAnchorsByID.map { key, value in
-            (key.uuidString, ["wire": value.wireModifiedAt, "received": value.receivedAt])
+        let anchors = Dictionary(uniqueKeysWithValues: farFutureAnchorsByID.map { key, values in
+            (key.uuidString, values.map { ["wire": $0.wireModifiedAt, "received": $0.receivedAt] })
         })
         defaults.set(anchors, forKey: Self.farFutureAnchorDefaultsKey)
         onPersist()
@@ -352,16 +325,19 @@ private actor CloudSyncRemoteReceiver {
     private let historyStore: any PingHistoryStore
     private let hostStore: any SharedHostStoring
     private let versions: CloudSyncHostVersionRegistry
+    private let tombstoneStore: any PendingSampleDeletionStoring
     private var acceptedHostStateHandler: PingScopeCloudSyncAcceptedHostStateHandler?
 
     init(
         historyStore: any PingHistoryStore,
         hostStore: any SharedHostStoring,
-        versions: CloudSyncHostVersionRegistry
+        versions: CloudSyncHostVersionRegistry,
+        tombstoneStore: any PendingSampleDeletionStoring
     ) {
         self.historyStore = historyStore
         self.hostStore = hostStore
         self.versions = versions
+        self.tombstoneStore = tombstoneStore
     }
 
     func setAcceptedHostStateHandler(_ handler: PingScopeCloudSyncAcceptedHostStateHandler?) {
@@ -379,7 +355,7 @@ private actor CloudSyncRemoteReceiver {
         // Never resurrect samples this device has already deleted locally
         // and is still trying to delete in CloudKit (pending tombstones),
         // e.g. when a fresh engine refetches before the deletion drain.
-        let pendingSampleDeletions = await versions.pendingSampleDeletions()
+        let pendingSampleDeletions = await tombstoneStore.pendingSampleDeletions()
         let visibleSampleRecords = sampleRecords.filter { record in
             guard let id = UUID(uuidString: record.recordID.recordName) else { return true }
             return !pendingSampleDeletions.contains(id)
@@ -389,7 +365,7 @@ private actor CloudSyncRemoteReceiver {
             // A local delete can commit after the tombstone snapshot above
             // and before this write. Reconcile against tombstones recorded
             // during the apply so a deleted sample does not stay restored.
-            let currentTombstones = await versions.pendingSampleDeletions()
+            let currentTombstones = await tombstoneStore.pendingSampleDeletions()
             let newlyTombstonedIDs = visibleSampleRecords.compactMap { record -> UUID? in
                 guard let id = UUID(uuidString: record.recordID.recordName),
                       currentTombstones.contains(id),
@@ -473,7 +449,7 @@ private actor CloudSyncRemoteReceiver {
                 // Only clear tombstones after the local delete actually
                 // succeeded: clearing them on failure would leave the local
                 // row stuck with no retry (the engine will not redeliver).
-                await versions.confirmSampleDeletions(remotelyDeletedSampleIDs)
+                await tombstoneStore.confirmSampleDeletions(remotelyDeletedSampleIDs)
             }
         } catch {
             DebugLog.write("CloudKit remote sample delete failed; tombstones kept: \(cloudSyncErrorSummary(error))")
@@ -527,6 +503,7 @@ public actor PingScopeCloudSyncService {
     private let receiver: CloudSyncRemoteReceiver
     private let coordinator: PingScopeCloudSyncCoordinator
     private let versions: CloudSyncHostVersionRegistry
+    private let tombstoneStore: any PendingSampleDeletionStoring
     private let sleep: @Sendable (Duration) async throws -> Void
     private let beforeDisableCoordinatorTeardown: @Sendable () async -> Void
     private let afterDisableAuthorizationTeardown: @Sendable () async -> Void
@@ -550,10 +527,12 @@ public actor PingScopeCloudSyncService {
         hostStore: any SharedHostStoring
     ) {
         let versions = CloudSyncHostVersionRegistry()
+        let tombstoneStore = (historyStore as? any PendingSampleDeletionStoring) ?? versions
         let receiver = CloudSyncRemoteReceiver(
             historyStore: historyStore,
             hostStore: hostStore,
-            versions: versions
+            versions: versions,
+            tombstoneStore: tombstoneStore
         )
         let boundary = CKSyncEngineBoundary { records, deletions in
             await receiver.apply(records: records, deletions: deletions)
@@ -562,6 +541,7 @@ public actor PingScopeCloudSyncService {
         self.hostStore = hostStore
         self.receiver = receiver
         self.versions = versions
+        self.tombstoneStore = tombstoneStore
         self.coordinator = PingScopeCloudSyncCoordinator(boundary: boundary)
         self.sleep = { try await Task.sleep(for: $0) }
         self.beforeDisableCoordinatorTeardown = {}
@@ -585,15 +565,18 @@ public actor PingScopeCloudSyncService {
             suiteName: registrySuiteName,
             onPersist: registryPersistenceObserver
         )
+        let tombstoneStore = (historyStore as? any PendingSampleDeletionStoring) ?? versions
         let receiver = CloudSyncRemoteReceiver(
             historyStore: historyStore,
             hostStore: hostStore,
-            versions: versions
+            versions: versions,
+            tombstoneStore: tombstoneStore
         )
         self.historyStore = historyStore
         self.hostStore = hostStore
         self.receiver = receiver
         self.versions = versions
+        self.tombstoneStore = tombstoneStore
         self.coordinator = PingScopeCloudSyncCoordinator(
             boundary: boundary,
             recordBuilder: recordBuilder
@@ -1253,7 +1236,7 @@ public actor PingScopeCloudSyncService {
         // would let a later fetch restore the sample. An explicit opt-out sets
         // requestedSyncEnabled false and creates no tombstones.
         guard !ids.isEmpty, requestedSyncEnabled else { return }
-        await versions.markPendingSampleDeletions(ids)
+        await tombstoneStore.markPendingSampleDeletions(ids)
     }
 
     /// Runs the pending-deletion drain detached so enabling sync (and the
@@ -1269,7 +1252,7 @@ public actor PingScopeCloudSyncService {
     public func drainPendingSampleDeletions() async {
         let drainLifecycle = lifecycleGeneration
         guard isSyncEnabled, requestedSyncEnabled else { return }
-        let pendingIDs = await versions.pendingSampleDeletions().sorted { $0.uuidString < $1.uuidString }
+        let pendingIDs = await tombstoneStore.pendingSampleDeletions().sorted { $0.uuidString < $1.uuidString }
         let batchSize = 200
         for startIndex in stride(from: 0, to: pendingIDs.count, by: batchSize) {
             guard drainLifecycle == lifecycleGeneration,
@@ -1284,7 +1267,7 @@ public actor PingScopeCloudSyncService {
             guard drainLifecycle == lifecycleGeneration,
                   isSyncEnabled,
                   requestedSyncEnabled else { return }
-            await versions.confirmSampleDeletions(batch)
+            await tombstoneStore.confirmSampleDeletions(batch)
         }
     }
 

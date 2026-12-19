@@ -1240,8 +1240,6 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // A lost upload is recovered on next launch: the caches are not
         // seeded from loaded hosts, and the service registry dedupes
         // against its own persisted versions.
-        let previousCloudSyncHostIDs = lastCloudSyncHostIDs
-        let previousCloudSyncHostsByID = lastCloudSyncHostsByID
         lastCloudSyncHostIDs = currentIDs
         lastCloudSyncHostsByID = hostsByID
         // Chained serially: concurrent persist tasks completing out of
@@ -1265,10 +1263,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             if !uploaded,
                lastCloudSyncHostIDs == currentIDs,
                lastCloudSyncHostsByID == hostsByID {
-                // Keep the edit eligible for the next persist retry instead
-                // of leaving it only for the next launch.
-                lastCloudSyncHostIDs = previousCloudSyncHostIDs
-                lastCloudSyncHostsByID = previousCloudSyncHostsByID
+                // An earlier queued state may also have failed. Invalidate
+                // deduplication instead of restoring an unconfirmed state.
+                // Keep IDs so subsequent removals still queue tombstones.
+                lastCloudSyncHostsByID.removeAll()
             }
             for id in deletedIDs { await cloudSyncService.deleteHost(id: id) }
         }

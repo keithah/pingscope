@@ -579,6 +579,43 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testSampleDeletionBacklogSurvivesServiceRestartAndDrainsEveryID() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("History.sqlite")
+        let suite = "CloudSyncDeletionRestart.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let firstBoundary = DrainHardeningBoundary()
+        await firstBoundary.setAvailability(.unavailable)
+        let firstStore = SQLiteHistoryStore(url: url)
+        let first = PingScopeCloudSyncService(
+            historyStore: firstStore, hostStore: DrainHardeningHostStore(hosts: []),
+            boundary: firstBoundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        await first.setEnabled(true, hosts: [])
+        let ids = (0..<10_001).map { _ in UUID() }
+        await first.markSampleDeletions(ids)
+        let persisted = await firstStore.pendingSampleDeletions()
+        XCTAssertEqual(persisted.count, 10_001)
+        await first.setEnabled(false, hosts: [])
+
+        let nextBoundary = DrainHardeningBoundary()
+        let nextStore = SQLiteHistoryStore(url: url)
+        let next = PingScopeCloudSyncService(
+            historyStore: nextStore, hostStore: DrainHardeningHostStore(hosts: []),
+            boundary: nextBoundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        await next.setEnabled(true, hosts: [])
+        try await waitForDrain(timeout: .seconds(10)) {
+            await nextBoundary.deletionBatches().last?.count == 1
+        }
+        try await waitForDrain { await nextStore.pendingSampleDeletions().isEmpty }
+        let batches = await nextBoundary.deletionBatches()
+        XCTAssertTrue(Set(batches.flatMap { $0 }) == Set(ids), "all 10,001 deletions must reach the boundary")
+        XCTAssertTrue(batches.allSatisfy { $0.count <= 200 })
+        await next.setEnabled(false, hosts: [])
+    }
+
     func testDeleteSamplesWhileDisabledDoesNotQueueCloudTombstones() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()

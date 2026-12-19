@@ -194,7 +194,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertNil(result)
     }
 
-    func testMisprovisionedDefaultContainerParksPersistedActivationDisabled() async {
+    func testMisprovisionedDefaultContainerPausesRuntimeAndKeepsOptInVisible() async {
         let identifier = "iCloud.com.example.Misprovisioned"
         let provider = DefaultCloudKitContainerProvider(
             entitledContainerIdentifiers: { [identifier] },
@@ -233,7 +233,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         let state = await activation.activatePersisted(hosts: [])
 
-        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.isEnabled)
         XCTAssertTrue(state.statusText.contains("missingContainerEntitlement"))
     }
 
@@ -270,7 +270,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         let state = await activation.activatePersisted(hosts: [])
 
-        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.isEnabled)
         XCTAssertTrue(defaults.bool(forKey: PingScopeCloudSyncPreference.enabledKey))
         XCTAssertEqual(defaults.integer(forKey: PingScopeCloudSyncPreference.automaticStartFailureCountKey), 1)
         XCTAssertTrue(state.statusText.contains("retry"))
@@ -293,7 +293,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
             )
             let state = await activation.activatePersisted(hosts: [])
 
-            XCTAssertFalse(state.isEnabled)
+            XCTAssertTrue(state.isEnabled)
             XCTAssertTrue(defaults.bool(forKey: PingScopeCloudSyncPreference.enabledKey))
             XCTAssertEqual(
                 defaults.integer(forKey: PingScopeCloudSyncPreference.automaticStartFailureCountKey),
@@ -405,7 +405,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         let state = await activation.setEnabledByUser(true, hosts: [])
 
-        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.isEnabled, "the toggle must expose the saved opt-in so the user can revoke it")
         XCTAssertTrue(state.statusText.contains("paused"))
         // The user's explicit preference survives a transient failure; only
         // repeated AUTOMATIC startup failures may turn it off.
@@ -414,6 +414,17 @@ final class CloudSyncCoordinatorTests: XCTestCase {
             defaults.integer(forKey: PingScopeCloudSyncPreference.automaticStartFailureCountKey),
             0
         )
+
+        let disabled = await activation.setEnabledByUser(false, hosts: [])
+        XCTAssertFalse(disabled.isEnabled)
+        let nextLaunchService = RecordingActivationService(status: .idle)
+        let nextLaunch = PingScopeCloudSyncActivationController(
+            service: nextLaunchService, defaultsSuiteName: suiteName
+        )
+        let relaunchedState = await nextLaunch.activatePersisted(hosts: [])
+        let enableCalls = await nextLaunchService.enableCallCount()
+        XCTAssertFalse(relaunchedState.isEnabled)
+        XCTAssertEqual(enableCalls, 0, "revoking a paused opt-in must survive the next launch")
     }
 
     func testRepeatedAutomaticStartFailuresStopFuturePersistedAutoEnable() async {
@@ -1992,6 +2003,31 @@ final class CloudSyncCoordinatorTests: XCTestCase {
             [sane],
             "a redelivered poisoned record must not overwrite the sane version"
         )
+    }
+
+    func testRejectedExistingHostRedeliveryCannotWinAfterSkewHorizonMoves() async throws {
+        let host = HostConfig(displayName: "Local", address: "local.example")
+        let poisoned = HostConfig(id: host.id, displayName: "Poisoned", address: "poisoned.example")
+        let sane = HostConfig(id: host.id, displayName: "Sane", address: "sane.example")
+        let fixture = makeServiceFixture(hosts: [host])
+        defer { fixture.cleanup() }
+        await fixture.service.setEnabled(true, hosts: [host])
+        let received = Date()
+        let record = try MonitoredHostRecordMapper.record(
+            from: poisoned,
+            modifiedAt: received.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew + 1)
+        )
+        await fixture.service.applyRemoteChanges(records: [record])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [host])
+        await fixture.service.applyRemoteChanges(records: [
+            try MonitoredHostRecordMapper.record(from: sane, modifiedAt: received.addingTimeInterval(0.5))
+        ])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [sane])
+
+        try await Task.sleep(for: .milliseconds(1_200))
+        await fixture.service.applyRemoteChanges(records: [record])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [sane])
+        await fixture.service.setEnabled(false, hosts: [])
     }
 
     func testNewerFarFutureRemoteEditWinsAfterClockCorrection() async throws {

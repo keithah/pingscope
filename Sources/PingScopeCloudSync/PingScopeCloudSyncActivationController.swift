@@ -161,7 +161,7 @@ public actor PingScopeCloudSyncActivationController {
             ? "was turned off because it failed to start"
             : "is paused after a startup failure and will retry next launch"
         return PingScopeCloudSyncActivationState(
-            isEnabled: false,
+            isEnabled: !reachedAutomaticFailureThreshold,
             statusText: "iCloud sync \(action): \(message)"
         )
     }

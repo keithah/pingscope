@@ -3,6 +3,50 @@ import SQLite3
 @testable import PingScopeCore
 
 final class HistoryStoreTests: XCTestCase {
+    func testPendingSampleDeletionsSurviveReopenAndPartialConfirmationWithoutEviction() async throws {
+        let url = temporaryHistoryURL()
+        let ids = (0..<10_001).map { _ in UUID() }
+        let store = SQLiteHistoryStore(url: url)
+        await store.markPendingSampleDeletions(ids)
+        await store.markPendingSampleDeletions(Array(ids.prefix(3)))
+
+        let reopened = SQLiteHistoryStore(url: url)
+        let pending = await reopened.pendingSampleDeletions()
+        XCTAssertEqual(pending, Set(ids))
+        await reopened.confirmSampleDeletions(Array(ids.prefix(2)))
+        await reopened.confirmSampleDeletions([ids[0], UUID()])
+
+        let remaining = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        XCTAssertEqual(remaining, Set(ids.dropFirst(2)))
+        await reopened.confirmSampleDeletions(Array(ids.dropFirst(2)))
+        let empty = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        XCTAssertTrue(empty.isEmpty)
+    }
+
+    func testWeeklyDigestIgnoresNonFiniteLossWithoutChangingNumericLoss() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let hostID = UUID()
+        let now = Date()
+        let losses: [Double] = [.nan, .infinity, -.infinity, 0, 0.25, 1]
+        let samples = losses.enumerated().map { index, loss in
+            var sample = PingResult.success(
+                hostID: hostID,
+                latency: .milliseconds(10),
+                timestamp: now.addingTimeInterval(Double(index))
+            )
+            var telemetry = StarlinkTelemetry(state: "CONNECTED")
+            telemetry.popPingDropRate = loss
+            sample.metadata = ProbeMetadata(starlink: telemetry)
+            return sample
+        }
+        try await store.appendAndWait(samples)
+
+        let digest = await store.weeklyDigestSamples(
+            hostIDs: [hostID], since: now, through: now.addingTimeInterval(10)
+        )
+        XCTAssertEqual(digest.map(\.lossFractionOverride), [nil, nil, nil, 0, 0.25, 1])
+    }
+
     func testSQLiteHistoryStoreRoundTripsLocatedAndUnlocatedSamples() async throws {
         let url = temporaryHistoryURL()
         let host = HostConfig(displayName: "Example", address: "example.com")

@@ -42,11 +42,38 @@ restore_pingscope_defaults() {
     PINGSCOPE_DEFAULTS_SNAPSHOT_FILE=""
     return 0
   fi
-  # Import first, delete after: only remove the live domain once the
-  # snapshot is safely imported, and keep the backup file if import fails.
+  # Import restores saved values but merges keys. Remove only keys absent
+  # from the snapshot after import succeeds, and keep the backup on failure.
   local restored=0
   if defaults import com.hadm.PingScope "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}" 2>/dev/null; then
-    restored=1
+    local current_snapshot="" extra_keys="" key
+    if current_snapshot="$(mktemp)" && extra_keys="$(mktemp)" &&
+       defaults export com.hadm.PingScope "${current_snapshot}" 2>/dev/null &&
+       python3 - "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}" "${current_snapshot}" > "${extra_keys}" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as stream:
+    saved = plistlib.load(stream)
+with open(sys.argv[2], "rb") as stream:
+    current = plistlib.load(stream)
+if not isinstance(saved, dict) or not isinstance(current, dict):
+    raise ValueError("defaults snapshots must contain dictionaries")
+for key in current.keys() - saved.keys():
+    if "\0" in key:
+        raise ValueError("defaults key contains a NUL byte")
+    sys.stdout.buffer.write(key.encode("utf-8") + b"\0")
+PY
+    then
+      restored=1
+      while IFS= read -r -d '' key; do
+        if ! defaults delete com.hadm.PingScope "${key}" 2>/dev/null; then
+          restored=0
+          break
+        fi
+      done < "${extra_keys}"
+    fi
+    rm -f "${current_snapshot}" "${extra_keys}"
   fi
   if [[ "${restored}" == "1" ]]; then
     rm -f "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}"
