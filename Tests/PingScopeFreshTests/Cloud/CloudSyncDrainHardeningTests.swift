@@ -5,6 +5,193 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testDeferredPagesContinueAutomaticallyWithoutRetryingParkedPrefix() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        let deferred = (0..<600).map { _ in PingResult.success(hostID: UUID(), latency: .milliseconds(1)) }
+        let healthy = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+        try await history.appendAndWait(deferred + [healthy])
+        await boundary.setFailures(Dictionary(uniqueKeysWithValues: deferred.map {
+            ($0.id, Array(repeating: CKError(.permissionFailure), count: 4))
+        }))
+
+        await service.setEnabled(true, hosts: [])
+        for count in 1...2 {
+            try await waitForDrain { sleeper.backoffDelays().count == count }
+            let batches = await boundary.sampleBatches()
+            XCTAssertEqual(batches.map(\.count), Array(repeating: 300, count: count))
+            XCTAssertTrue(sleeper.releaseNext())
+        }
+        try await waitForDrain { await history.acknowledgedIDs().contains(healthy.id) }
+        try await Task.sleep(for: .milliseconds(20))
+
+        let batches = await boundary.sampleBatches()
+        let pending = await history.unsyncedIDs()
+        XCTAssertEqual(batches.map(\.count), [300, 300, 1])
+        XCTAssertEqual(Set(pending), Set(deferred.map(\.id)))
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(1), .seconds(1)])
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 0, "a completed scan must park its failed prefix")
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testAutomaticDeferredContinuationStopsAtEndOfEntirelyFailedBacklog() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        let deferred = (0..<600).map { _ in PingResult.success(hostID: UUID(), latency: .milliseconds(1)) }
+        try await history.appendAndWait(deferred)
+        await boundary.setFailures(Dictionary(uniqueKeysWithValues: deferred.map {
+            ($0.id, Array(repeating: CKError(.permissionFailure), count: 4))
+        }))
+
+        await service.setEnabled(true, hosts: [])
+        for count in 1...2 {
+            try await waitForDrain { sleeper.backoffDelays().count == count }
+            XCTAssertTrue(sleeper.releaseNext())
+        }
+        try await Task.sleep(for: .milliseconds(20))
+
+        let batches = await boundary.sampleBatches()
+        let pending = await history.unsyncedIDs()
+        XCTAssertEqual(batches.map(\.count), [300, 300])
+        XCTAssertEqual(pending.count, 600)
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(1), .seconds(1)])
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testFreshSampleDuringDeferredContinuationIsNotStranded() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        let base = Date()
+        let deferred = (0..<300).map {
+            PingResult.success(hostID: UUID(), latency: .milliseconds(1), timestamp: base.addingTimeInterval(-Double($0)))
+        }
+        try await history.appendAndWait(deferred)
+        await boundary.setFailures(Dictionary(uniqueKeysWithValues: deferred.map {
+            ($0.id, Array(repeating: CKError(.permissionFailure), count: 4))
+        }))
+        await service.setEnabled(true, hosts: [])
+        try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+        let fresh = PingResult.success(hostID: UUID(), latency: .milliseconds(2), timestamp: base.addingTimeInterval(1))
+        try await CloudSyncingHistoryStore(destination: history, service: service).appendAndWait([fresh])
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { (try? await history.unsyncedSampleIDs(matching: [fresh.id]).isEmpty) == true }
+        let pending = try await history.unsyncedSamples(limit: 400)
+        XCTAssertEqual(Set(pending.map(\.id)), Set(deferred.map(\.id)))
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testDeletionFailureRetriesWithCappedBackoffWithoutAnotherRequest() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let id = UUID()
+        await service.markSampleDeletions([id])
+        await boundary.failWholeUploads(count: 8)
+        await service.drainPendingSampleDeletions()
+
+        let expected: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(16), .seconds(32), .seconds(60), .seconds(60)]
+        for count in 1...expected.count {
+            try await waitForDrain { sleeper.backoffDelays().count == count }
+            let pending = try await history.pendingSampleDeletions()
+            let batches = await boundary.deletionBatches()
+            XCTAssertEqual(pending, [id])
+            XCTAssertEqual(batches.count, count, "one bounded send is allowed per retry")
+            XCTAssertEqual(sleeper.backoffDelays(), Array(expected.prefix(count)))
+            XCTAssertTrue(sleeper.releaseNext())
+        }
+        try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches, Array(repeating: [id], count: 9))
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testDeletionConfirmationFailureRetriesDurableTombstoneWithoutAnotherRequest() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let id = UUID()
+        await service.markSampleDeletions([id])
+        await history.failNextDeletionConfirmations(1)
+        await service.drainPendingSampleDeletions()
+        try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+        let pending = try await history.pendingSampleDeletions()
+        XCTAssertEqual(pending, [id])
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches, [[id], [id]])
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(1)])
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testDisablingCancelsDeletionRetryAndKeepsTombstones() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let id = UUID()
+        await service.markSampleDeletions([id])
+        await boundary.failWholeUploads(count: 1)
+        await service.drainPendingSampleDeletions()
+        try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+
+        await service.setEnabled(false, hosts: [])
+
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
+        XCTAssertFalse(sleeper.releaseNext())
+        let pending = try await history.pendingSampleDeletions()
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(pending, [id])
+        XCTAssertEqual(batches, [[id]])
+    }
+
+    func testDeletionRetryFindingEmptyQueueStopsAndResetsBackoff() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let id = UUID()
+        await service.markSampleDeletions([id])
+        await boundary.failWholeUploads(count: 1)
+        await service.drainPendingSampleDeletions()
+        try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+        // A fetched remote deletion can acknowledge the tombstone while the
+        // failed local send is waiting to retry.
+        try await history.confirmSampleDeletions([id])
+        XCTAssertTrue(sleeper.releaseNext())
+        try await Task.sleep(for: .milliseconds(20))
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches, [[id]])
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
+
+        await service.markSampleDeletions([UUID()])
+        await boundary.failWholeUploads(count: 1)
+        await service.drainPendingSampleDeletions()
+        try await waitForDrain { sleeper.backoffDelays().count == 2 }
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(1), .seconds(1)])
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testDeletionRequestedDuringFailedSendRetriesAfterBackoff() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1025,7 +1212,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
     }
 }
 
-private actor DrainHardeningOutbox: PingHistoryStore {
+private actor DrainHardeningOutbox: PingHistoryStore, PendingSampleDeletionStoring {
     private var values: [UUID: PingResult] = [:]
     private var order: [UUID] = []
     private var acknowledged: [UUID] = []
@@ -1034,6 +1221,19 @@ private actor DrainHardeningOutbox: PingHistoryStore {
     private var markAttempts = 0
     private var nextUnsyncedReadHook: (@Sendable () async -> Void)?
     private var insertionOrder: [UUID] = []
+    private var deletionIDs: Set<UUID> = []
+    private var remainingDeletionConfirmationFailures = 0
+
+    func pendingSampleDeletions() async throws -> Set<UUID> { deletionIDs }
+    func markPendingSampleDeletions(_ ids: [UUID]) async { deletionIDs.formUnion(ids) }
+    func confirmSampleDeletions(_ ids: [UUID]) async throws {
+        if remainingDeletionConfirmationFailures > 0 {
+            remainingDeletionConfirmationFailures -= 1
+            throw DrainHardeningOutboxError.forcedMarkFailure
+        }
+        deletionIDs.subtract(ids)
+    }
+    func failNextDeletionConfirmations(_ count: Int) { remainingDeletionConfirmationFailures = count }
 
     func append(_ result: PingResult) async { appendLocally([result]) }
     func append(_ results: [PingResult]) async { appendLocally(results) }
@@ -1263,6 +1463,10 @@ private final class GatedBackoffRecordingSleeper: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return recordedDelays
+    }
+
+    func pendingBackoffCount() -> Int {
+        lock.withLock { pending.count }
     }
 
     func releaseNext() -> Bool {

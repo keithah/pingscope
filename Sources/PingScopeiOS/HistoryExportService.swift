@@ -227,7 +227,10 @@ public final class HistoryExportCoordinator: ObservableObject {
         }
     }
 
-    public func activityDidFinish(completed: Bool) {
+    public func activityDidFinish(completed: Bool, payloadID: UUID? = nil) {
+        // A different sheet, or a delayed callback from an older one, must
+        // not discard an export that has not been presented yet.
+        if let payloadID, sharePayload?.id != payloadID { return }
         // Idempotent per request: both the sheet binding setter and the
         // completion handler can fire for one dismissal. The first call
         // bumps the generation (invalidating any in-flight export) and

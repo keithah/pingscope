@@ -210,6 +210,7 @@ extension PingScopeModel {
 
     func updateDetectedHostDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {
         guard editingHostID == previous.id else { return }
+        let previousDraftEndpoint = (draftHostAddress, draftMethod, draftPort, draftNetworkTier)
         if draftHostAddress == previous.address {
             draftHostAddress = updated.address
         }
@@ -222,7 +223,9 @@ extension PingScopeModel {
         if draftNetworkTier == previous.tier {
             draftNetworkTier = updated.tier
         }
-        invalidateDraftTest()
+        if previousDraftEndpoint != (draftHostAddress, draftMethod, draftPort, draftNetworkTier) {
+            invalidateDraftTest()
+        }
     }
 
     func ensureLocalNetworkProbesForSelectedLocalHost(_ snapshot: RuntimeSnapshot) {

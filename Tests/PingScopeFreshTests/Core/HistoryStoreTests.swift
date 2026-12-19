@@ -1848,6 +1848,42 @@ final class HistoryStoreTests: XCTestCase {
         )
     }
 
+    func testLegacyWidgetBlobSelectsNewestHealthOrSampleWithoutStaleLatency() async throws {
+        let suiteName = "pingscope-widget-legacy-order-\(UUID().uuidString)"
+        let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let hostID = UUID()
+        let healthDate = Date(timeIntervalSince1970: 6_000)
+        struct LegacyMirror: Decodable {
+            struct Result: Decodable {
+                let latencyMS: Double?
+                let isSuccess: Bool
+                let timestamp: Date
+            }
+            let results: [Result]
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        for offset in [-1.0, 0.0, 2.0] {
+            let sampleDate = healthDate.addingTimeInterval(offset)
+            await store.save(WidgetSnapshot(
+                primaryHostID: hostID,
+                hosts: [WidgetHost(id: hostID, displayName: "H", address: "1.1.1.1", method: .tcp, port: 443, isPrimary: true)],
+                health: [WidgetHostHealth(hostID: hostID, status: .healthy, latencyMilliseconds: 7, consecutiveFailureCount: 0, failureReason: nil, latestResultAt: healthDate)],
+                recentSamples: [WidgetSample(result: PingResult.failure(hostID: hostID, reason: .timeout, timestamp: sampleDate))],
+                networkStatus: .connected,
+                generatedAt: healthDate.addingTimeInterval(3)
+            ))
+            let raw = try XCTUnwrap(defaults.data(forKey: WidgetSnapshotStore.legacyKey))
+            let result = try XCTUnwrap(decoder.decode(LegacyMirror.self, from: raw).results.first)
+            XCTAssertEqual(result.timestamp, max(healthDate, sampleDate))
+            XCTAssertEqual(result.isSuccess, offset <= 0)
+            XCTAssertEqual(result.latencyMS, offset <= 0 ? 7 : nil)
+        }
+    }
+
     func testWidgetSnapshotStoreRefreshesLegacyBlobOnEverySave() async throws {
         let suiteName = "pingscope-widget-legacy-once-tests-\(UUID().uuidString)"
         let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")

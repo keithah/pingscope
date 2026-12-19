@@ -91,6 +91,8 @@ private struct ActivityKitLiveActivityDirectory: PingScopeIOSLiveActivityDirecto
 struct PingScopeIOSApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = PingScopeIOSAppModel()
+    @State private var shareSheetPayload: HistorySharePayload?
+    @State private var presentedSharePayloadID: UUID?
 
     var body: some Scene {
         WindowGroup {
@@ -247,14 +249,19 @@ struct PingScopeIOSApp: App {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 model.handleScenePhase(phase)
             }
-            .sheet(item: Binding(
-                get: { model.activeSharePayload },
-                set: { payload in
-                    if payload == nil { model.shareSheetDismissed() }
+            .onChange(of: model.activeSharePayload, initial: true) { _, _ in
+                presentNextSharePayloadIfReady()
+            }
+            .sheet(item: $shareSheetPayload, onDismiss: {
+                if let payloadID = presentedSharePayloadID {
+                    model.shareSheetDismissed(payloadID: payloadID)
                 }
-            )) { payload in
-                HistoryActivityViewController(files: payload.files) { completed in
-                    model.shareActivityDidFinish(completed: completed)
+                presentedSharePayloadID = nil
+                presentNextSharePayloadIfReady()
+            }) { payload in
+                HistoryActivityViewController(files: payload.files) { _ in
+                    guard shareSheetPayload?.id == payload.id else { return }
+                    shareSheetPayload = nil
                 }
             }
             .alert(
@@ -273,6 +280,14 @@ struct PingScopeIOSApp: App {
                 Text(model.historyExportErrorMessage ?? "The export could not be created.")
             }
         }
+    }
+
+    private func presentNextSharePayloadIfReady() {
+        // Hold the presented identity until onDismiss. A history export may
+        // finish behind diagnostics, but belongs to its own later sheet.
+        guard presentedSharePayloadID == nil, let payload = model.activeSharePayload else { return }
+        presentedSharePayloadID = payload.id
+        shareSheetPayload = payload
     }
 }
 
@@ -702,38 +717,12 @@ private final class PingScopeIOSAppModel: ObservableObject {
         }
     }
 
-    func historyShareActivityDidFinish(completed: Bool) {
-        historyExportCoordinator?.activityDidFinish(completed: completed)
-    }
-
-    func historyShareSheetDismissed() {
-        historyExportCoordinator?.activityDidFinish(completed: false)
-    }
-
-    func shareActivityDidFinish(completed: Bool) {
-        if let payload = diagnosticsSharePayload {
+    func shareSheetDismissed(payloadID: UUID) {
+        if let payload = diagnosticsSharePayload, payload.id == payloadID {
             payload.files.forEach { try? FileManager.default.removeItem(at: $0) }
             diagnosticsSharePayload = nil
-            // A pending history payload would reappear as the active sheet
-            // payload the moment diagnostics clears; retire it too so the
-            // finished sheet cannot resurrect with stale content.
-            if historySharePayload != nil {
-                historyExportCoordinator?.activityDidFinish(completed: completed)
-            }
         } else {
-            historyShareActivityDidFinish(completed: completed)
-        }
-    }
-
-    func shareSheetDismissed() {
-        if let payload = diagnosticsSharePayload {
-            payload.files.forEach { try? FileManager.default.removeItem(at: $0) }
-            diagnosticsSharePayload = nil
-            if historySharePayload != nil {
-                historyExportCoordinator?.activityDidFinish(completed: false)
-            }
-        } else {
-            historyShareSheetDismissed()
+            historyExportCoordinator?.activityDidFinish(completed: false, payloadID: payloadID)
         }
     }
 
@@ -879,6 +868,13 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 // the controller, so the retained enabled controller would
                 // otherwise resurrect probing on the next Start.
                 runLifecycleTask { model, context in
+                    if model.hostScope == .allHosts {
+                        if model.snapshot.host.id == savedHost.id {
+                            model.replaceRememberedFocusedHost(savedHost)
+                        }
+                        _ = await model.reconcileAllHostsAndRestorePostconditions(context: context)
+                        return
+                    }
                     model.cancelRefreshLoop()
                     await model.controller.stop(reason: .userStopped)
                     guard model.isCurrentLifecycle(context) else { return }
@@ -1541,6 +1537,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             wifiFetchPendingRefetch = true
             return
         }
+        let networkGeneration = historyLocationService.snapshotStore.networkGeneration
         wifiFetchTask = Task { @MainActor [weak self] in
             defer {
                 self?.wifiFetchTask = nil
@@ -1553,7 +1550,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
             self.historyLocationService.snapshotStore.updateFetchedWiFiName(
                 name,
                 hasWiFiInfoEntitlement: true,
-                authorization: self.historyLocationAuthorization
+                authorization: self.historyLocationAuthorization,
+                networkGeneration: networkGeneration
             )
         }
     }
@@ -1678,22 +1676,20 @@ private final class PingScopeIOSAppModel: ObservableObject {
         var acceptedControllerWasStopped = false
 
         func rollbackSupersededAcceptedReplacement() async {
-            guard acceptedControllerWasStopped, let acceptedRollbackSnapshot else { return }
-            if self.controller !== outgoingController {
-                await self.controller.stop(reason: .scopeSuspended)
-                self.controller = outgoingController
+            if acceptedControllerWasStopped, let acceptedRollbackSnapshot {
+                if self.controller !== outgoingController {
+                    await self.controller.stop(reason: .scopeSuspended)
+                    self.controller = outgoingController
+                }
+                await outgoingController.restoreAfterSupersededReconciliation(from: acceptedRollbackSnapshot)
+                self.hostScope = previousScope
+                self.allHostRows = priorAllHostRows
+                self.allHostGraphSeries = priorAllHostGraphSeries
             }
-            await outgoingController.restoreAfterSupersededReconciliation(from: acceptedRollbackSnapshot)
-            self.hostScope = previousScope
-            self.allHostRows = priorAllHostRows
-            self.allHostGraphSeries = priorAllHostGraphSeries
-            self.snapshot = acceptedRollbackSnapshot
-            self.monitorInsights = PingScopeIOSMonitorInsightsPresentation(
-                snapshots: [acceptedRollbackSnapshot],
-                activeNetworkInterface: self.historyLocationService.snapshotStore.snapshot().networkInterface
-            )
-            // The switch already ended the old Live Activity; a rollback
-            // that restored a live session needs it re-ensured.
+            // Preparation may have restored the controller itself before
+            // returning false. Its caller still cancelled the refresh loop,
+            // so restore presentation and refresh ownership in either case.
+            await self.refreshSnapshot()
             await self.ensureLiveActivityForPresentedSession()
             if self.isMonitoringActive, !self.refreshLoopDriver.isRunning {
                 self.startRefreshLoop()
@@ -2392,16 +2388,28 @@ private final class PingScopeIOSAppModel: ObservableObject {
             persistSnapshotAndHistory: { [weak self] in
                 guard let self, self.isCurrentLifecycle(context) else { return }
                 await self.refreshSnapshot()
-                guard self.isCurrentLifecycle(context) else { return }
-                await self.refreshHistory(force: true)
             }
         )
         guard isCurrentLifecycle(context) else { return }
-        UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
+        // stop() has a bounded drain and cannot prove durability. Force a
+        // flush here even for keep-alive sessions, which do not stop at all.
+        let historyFlushed = await flushMonitoringHistory()
+        guard isCurrentLifecycle(context) else { return }
+        await refreshHistory(force: true)
+        guard isCurrentLifecycle(context) else { return }
+        if historyFlushed {
+            UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
+        }
         if plan.continueLiveActivityUpdates {
             return
         }
         applyBackgroundKeepAlive()
+    }
+
+    private func flushMonitoringHistory() async -> Bool {
+        let focusedFlushed = await controller.flushHistory()
+        let allHostsFlushed = await multiHostCoordinator.flushHistory()
+        return focusedFlushed && allHostsFlushed
     }
 
     private func endOrphanedLiveActivities() async {
@@ -2559,14 +2567,15 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard isCurrentLifecycle(context) else { return }
         if UserDefaults.standard.bool(forKey: Self.backgroundExpirationPendingKey) {
             // The background-expiration cleanup never ran (dropped while
-            // queued). Replay the stop/flush path; a history read alone cannot
-            // drain samples still buffered by the monitoring controllers.
-            // The cleanup clears the marker only after its awaited work and
-            // lifecycle check complete, so an interrupted replay is retryable.
-            await expireForBackgroundRuntime(context: context)
+            // queued), or did not finish. Flush both retained monitoring
+            // owners without applying an old expiration to a newer session.
+            let historyFlushed = await flushMonitoringHistory()
             guard isCurrentLifecycle(context) else { return }
-            await refreshSnapshot()
+            await refreshHistory(force: true)
             guard isCurrentLifecycle(context) else { return }
+            if historyFlushed {
+                UserDefaults.standard.set(false, forKey: Self.backgroundExpirationPendingKey)
+            }
         }
         guard let session = presentedSession else { return }
         if session.duration != .continuous {
@@ -2581,7 +2590,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
             return
         }
         guard session.phase() == .ended,
-              session.endReason == .backgroundRuntimeExpired else {
+              session.endReason == .backgroundRuntimeExpired,
+              !UserDefaults.standard.bool(forKey: Self.monitoringStoppedByUserKey) else {
             return
         }
         await releaseLiveActivityIfDefunct()
@@ -2593,7 +2603,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
         if activityDecision == .end {
             await endLiveActivity()
         }
-        guard isCurrentLifecycle(context) else { return }
+        guard isCurrentLifecycle(context),
+              !UserDefaults.standard.bool(forKey: Self.monitoringStoppedByUserKey) else { return }
         invalidateLifecycleSession()
         await startMonitoring(duration: .continuous)
         guard isCurrentLifecycle(context) else { return }

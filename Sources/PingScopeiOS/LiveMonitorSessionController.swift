@@ -229,6 +229,13 @@ public actor LiveMonitorSessionController {
         await historyWriter?.flushNow()
     }
 
+    /// Drains buffered history without ending or resetting the live session.
+    /// A failed write or deadline leaves the buffer available for a later retry.
+    @discardableResult
+    public func flushHistory() async -> Bool {
+        await historyWriter?.flushNow() ?? true
+    }
+
     public func snapshot() -> LiveMonitorSessionSnapshot {
         LiveMonitorSessionSnapshot(host: host, session: session, health: health, series: series)
     }
@@ -436,7 +443,8 @@ private actor LiveHistoryWriteBuffer {
         }
     }
 
-    func flushNow() async {
+    @discardableResult
+    func flushNow() async -> Bool {
         // Overall deadline: race the drain against 2s so a failing store
         // (retry backoff up to 8s, or a stuck append) cannot wedge flush
         // callers. Retain the same drain across deadlines, including any
@@ -463,6 +471,7 @@ private actor LiveHistoryWriteBuffer {
         if !completed {
             NSLog("PingScope iOS history forced flush incomplete pending=\(pending.count)")
         }
+        return completed
     }
 
     private func startForcedDrain() -> AsyncFirstResult<Bool> {

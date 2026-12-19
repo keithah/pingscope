@@ -6,8 +6,10 @@ eval "$(sed -n '/^restore_smoke_state() {$/,/^}$/p' "$(dirname "${BASH_SOURCE[0]
 qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
 qa_import_failure=0
 qa_delete_failure=0
+qa_domain_delete_failure=0
 qa_snapshot=""
 qa_log=""
+qa_restore_log=""
 qa_stop_attempts=0
 qa_stop_success_on_attempt=1
 PINGSCOPE_SMOKE_LOG_BACKUP=""
@@ -17,6 +19,7 @@ defaults() {
   if [[ "$domain" == com.hadm.PingScope ]]; then domain="$qa_domain"; fi
   if [[ "$action" == import && "$qa_import_failure" == 1 ]]; then return 1; fi
   if [[ "$action" == delete && $# -gt 0 && "$qa_delete_failure" == 1 ]]; then return 1; fi
+  if [[ "$action" == delete && $# == 0 && "$qa_domain_delete_failure" == 1 ]]; then return 1; fi
   command defaults "$action" "$domain" "$@"
 }
 pkill() {
@@ -31,6 +34,7 @@ cleanup() {
   command defaults delete "$qa_domain" >/dev/null 2>&1 || true
   [[ -z "$qa_snapshot" ]] || rm -f "$qa_snapshot"
   [[ -z "$qa_log" ]] || rm -f "$qa_log"
+  [[ -z "$qa_restore_log" ]] || rm -f "$qa_restore_log"
   [[ -z "$PINGSCOPE_SMOKE_LOG_BACKUP" ]] || rm -f "$PINGSCOPE_SMOKE_LOG_BACKUP"
   [[ -z "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE:-}" ]] || rm -f "$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
 }
@@ -65,12 +69,37 @@ restore_pingscope_defaults
 [[ ! -e "$qa_snapshot" ]]
 
 command defaults delete "$qa_domain"
+qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
 snapshot_pingscope_defaults
 qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
+[[ "$PINGSCOPE_DEFAULTS_SNAPSHOT_OK" == 0 ]]
 defaults write com.hadm.PingScope qaOnly -bool true
+qa_restore_log="$(mktemp)"
+qa_domain_delete_failure=1
+restore_pingscope_defaults 2> "$qa_restore_log"
+[[ -f "$qa_snapshot" && "$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE" == "$qa_snapshot" ]] || {
+  echo 'FAIL: failed domain deletion discarded the defaults retry state' >&2
+  exit 1
+}
+[[ -s "$qa_restore_log" ]]
+[[ "$(defaults read com.hadm.PingScope qaOnly)" == 1 ]]
+qa_domain_delete_failure=0
 restore_pingscope_defaults
-! defaults read com.hadm.PingScope >/dev/null 2>&1
+if defaults read com.hadm.PingScope qaOnly >/dev/null 2>&1; then
+  echo 'FAIL: retry did not remove the QA defaults' >&2
+  exit 1
+fi
+[[ -z "$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE" ]]
 [[ ! -e "$qa_snapshot" ]]
+
+# Deleting an already absent domain is an idempotent success, without warnings.
+qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
+snapshot_pingscope_defaults
+qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
+[[ "$PINGSCOPE_DEFAULTS_SNAPSHOT_OK" == 0 ]]
+restore_pingscope_defaults 2> "$qa_restore_log"
+[[ ! -s "$qa_restore_log" ]]
+[[ -z "$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE" && ! -e "$qa_snapshot" ]]
 
 defaults write com.hadm.PingScope original -string kept
 snapshot_pingscope_defaults
@@ -100,4 +129,4 @@ restore_smoke_state
 }
 [[ "$(cat "$LOG_PATH")" == 'saved log' ]]
 [[ ! -e "$qa_snapshot" && ! -e "$PINGSCOPE_SMOKE_LOG_BACKUP" ]]
-printf '%s\n' 'PASS: restore removes new keys, preserves saved values and failure backups, handles absent domains, and retries after delayed shutdown.'
+printf '%s\n' 'PASS: restore preserves values and failure backups, retries failed domain deletion and delayed shutdown, and accepts already absent domains.'

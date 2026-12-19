@@ -5,6 +5,7 @@ import PingScopeHistoryKit
 public protocol PingScopeIOSMultiHostSessionControlling: Sendable {
     func start(duration: MonitorSessionDuration, at date: Date) async
     func stop(reason: MonitorSessionEndReason, at date: Date) async
+    func flushHistory() async -> Bool
     func restoreAfterSupersededReconciliation(from snapshot: LiveMonitorSessionSnapshot) async
     func snapshot() async -> LiveMonitorSessionSnapshot
     func setCadenceInputs(_ inputs: CadenceInputs) async
@@ -214,8 +215,9 @@ private actor PingScopeIOSMultiHostLifecycleTransactions {
 
 public actor PingScopeIOSMultiHostSessionCoordinator {
     private struct ControllerEntry: Sendable {
-        let host: HostConfig
+        var host: HostConfig
         let controller: any PingScopeIOSMultiHostSessionControlling
+        let generation = UUID()
     }
 
     private struct ConditionalReconciliation: Sendable {
@@ -273,6 +275,15 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     public func stop(reason: MonitorSessionEndReason = .userStopped) async {
         await lifecycleTransactions.perform { [weak self] in
             await self?.stopTransaction(reason: reason)
+        }
+    }
+
+    /// Flushes a committed controller set without changing its session state.
+    @discardableResult
+    public func flushHistory() async -> Bool {
+        await lifecycleTransactions.perform { [weak self] in
+            guard let self else { return true }
+            return await self.flushHistoryTransaction()
         }
     }
 
@@ -350,6 +361,20 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         await stopControllers(reason: reason)
     }
 
+    private func flushHistoryTransaction() async -> Bool {
+        let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
+        return await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+            for entry in orderedEntries {
+                group.addTask { await entry.controller.flushHistory() }
+            }
+            var completed = true
+            for await flushed in group {
+                if !flushed { completed = false }
+            }
+            return completed
+        }
+    }
+
     private func suspendForScopeChangeTransaction() async {
         let snapshots = await orderedSnapshotsLocked()
         seriesPreservedForScopeRoundTrip = Dictionary(
@@ -406,15 +431,14 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
             var resolved = snapshots.compactMap { $0 }
             for index in resolved.indices {
                 let hostID = resolved[index].host.id
-                guard let preserved = seriesPreservedForScopeRoundTrip[hostID] else { continue }
+                // A public read can outlive a remove/re-add of the same host.
+                // Only its original controller may merge and write back the
+                // preserved series belonging to the current entry.
+                guard controllers[hostID]?.generation == orderedEntries[index].generation,
+                      let preserved = seriesPreservedForScopeRoundTrip[hostID] else { continue }
                 let merged = mergePreservedSeries(preserved, with: resolved[index].series)
                 resolved[index].series = merged
-                // Write back only while the host still exists: a concurrent
-                // reconcile may have removed it, and resurrecting its entry
-                // would merge stale series if the host is later re-added.
-                if controllers[hostID] != nil {
-                    seriesPreservedForScopeRoundTrip[hostID] = merged
-                }
+                seriesPreservedForScopeRoundTrip[hostID] = merged
             }
             return resolved
         }
@@ -540,9 +564,10 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         }
 
         for host in enabledHosts {
-            if let entry = controllers[host.id] {
+            if var entry = controllers[host.id] {
                 if entry.host.hasSameProbeConfiguration(as: host) {
-                    controllers[host.id] = ControllerEntry(host: host, controller: entry.controller)
+                    entry.host = host
+                    controllers[host.id] = entry
                 } else {
                     guard await isStillCurrent() else { return await rollbackIfNeeded() }
                     await stopAndRemoveController(hostID: host.id, at: reconciledAt)

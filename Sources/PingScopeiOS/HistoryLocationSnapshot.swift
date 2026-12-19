@@ -34,6 +34,7 @@ public struct PingScopeIOSHistoryLocationSnapshot: Equatable, Sendable {
 public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable {
     private let lock = NSLock()
     private var value: PingScopeIOSHistoryLocationSnapshot
+    private var networkRevision: UInt64 = 0
 
     public init(snapshot: PingScopeIOSHistoryLocationSnapshot = .init()) {
         value = snapshot
@@ -43,8 +44,15 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
         lock.withLock { value }
     }
 
+    public var networkGeneration: UInt64 {
+        lock.withLock { networkRevision }
+    }
+
     public func update(_ snapshot: PingScopeIOSHistoryLocationSnapshot) {
-        lock.withLock { value = snapshot }
+        lock.withLock {
+            networkRevision &+= 1
+            value = snapshot
+        }
     }
 
     public func updateTagging(enabled: Bool, authorized: Bool) {
@@ -70,6 +78,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
 
     public func updateNetwork(interface: String?, name: String?, isVPN: Bool) {
         lock.withLock {
+            networkRevision &+= 1
             value.networkInterface = interface
             value.networkName = name
             value.isVPN = isVPN
@@ -95,14 +104,18 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     public func updateFetchedWiFiName(
         _ name: String,
         hasWiFiInfoEntitlement: Bool,
-        authorization: PingScopeIOSHistoryLocationAuthorization
+        authorization: PingScopeIOSHistoryLocationAuthorization,
+        networkGeneration: UInt64
     ) {
-        guard PingScopeIOSWiFiNameReadPolicy.isAllowed(
-            hasWiFiInfoEntitlement: hasWiFiInfoEntitlement,
-            authorization: authorization,
-            networkInterface: snapshot().networkInterface
-        ) else { return }
-        updateNetworkName(name, ifInterfaceMatches: "wifi")
+        lock.withLock {
+            guard networkGeneration == networkRevision,
+                  PingScopeIOSWiFiNameReadPolicy.isAllowed(
+                    hasWiFiInfoEntitlement: hasWiFiInfoEntitlement,
+                    authorization: authorization,
+                    networkInterface: value.networkInterface
+                  ) else { return }
+            value.networkName = name
+        }
     }
 
     public func makeHistorySampleEnricher() -> PingScopeIOSHistorySampleEnricher {

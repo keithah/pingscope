@@ -231,6 +231,37 @@ final class HistoryExportServiceTests: XCTestCase {
         XCTAssertNil(coordinator.sharePayload)
     }
 
+    func testDifferentSharePayloadDismissalKeepsUnsharedHistoryExport() async throws {
+        let coordinator = makeCoordinator()
+        await coordinator.requestExport(host: .defaultInternet, range: .h4, format: .text, now: .now)
+        let historyPayload = try XCTUnwrap(coordinator.sharePayload)
+        let diagnosticsPayloadID = UUID()
+
+        coordinator.activityDidFinish(completed: true, payloadID: diagnosticsPayloadID)
+        coordinator.activityDidFinish(completed: false, payloadID: diagnosticsPayloadID)
+
+        XCTAssertEqual(coordinator.sharePayload, historyPayload)
+        XCTAssertTrue(historyPayload.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        coordinator.activityDidFinish(completed: false, payloadID: historyPayload.id)
+        XCTAssertNil(coordinator.sharePayload)
+        XCTAssertTrue(historyPayload.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+    }
+
+    func testLateDismissalForPreviousPayloadKeepsNewHistoryExport() async throws {
+        let coordinator = makeCoordinator()
+        await coordinator.requestExport(host: .defaultInternet, range: .h4, format: .text, now: .now)
+        let previousPayload = try XCTUnwrap(coordinator.sharePayload)
+        coordinator.activityDidFinish(completed: true, payloadID: previousPayload.id)
+        await coordinator.requestExport(host: .defaultInternet, range: .h1, format: .json, now: .now)
+        let currentPayload = try XCTUnwrap(coordinator.sharePayload)
+
+        coordinator.activityDidFinish(completed: false, payloadID: previousPayload.id)
+
+        XCTAssertEqual(coordinator.sharePayload, currentPayload)
+        XCTAssertTrue(currentPayload.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        coordinator.activityDidFinish(completed: true, payloadID: currentPayload.id)
+    }
+
     func testExportErrorIsNonfatalStateAndDoesNotMutateHistorySelectionOrSamples() async {
         let store = HistoryExportRecordingStore(error: StubExportError.failed)
         let service = HistoryStructuredExportService(temporaryDirectory: temporaryDirectory())

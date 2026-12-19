@@ -632,6 +632,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         model.draftMethod = .tcp
         model.draftPort = 8443
         let detected = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+        model.draftTestResultText = "12ms"
 
         model.syncDefaultGatewayHost(detected)
 
@@ -639,6 +640,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(model.draftHostAddress, detected.address)
         XCTAssertEqual(model.draftMethod, .tcp)
         XCTAssertEqual(model.draftPort, 8443)
+        XCTAssertNil(model.draftTestResultText, "an endpoint change must invalidate the previous result")
 
         model.loadDraft(from: configured)
         model.draftHostAddress = "192.168.3.1"
@@ -672,10 +674,26 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         model.draftMethod = .tcp
         model.draftPort = 8443
         let edited = model.draftHost
+        model.draftTestResultText = "12ms"
 
         model.syncStarlinkHost(dish)
 
         XCTAssertEqual(model.draftHost, edited)
+        XCTAssertEqual(model.draftTestResultText, "12ms")
+    }
+
+    func testUnchangedStarlinkRedetectionPreservesDraftTestResult() {
+        let previous = UserDefaults.standard.allowsLocalNetworkProbes
+        defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
+        let model = PingScopeModel()
+        let dish = HostConfig.defaultStarlinkDish
+        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: dish, latencyMilliseconds: 10))
+        model.loadDraft(from: dish)
+        model.draftTestResultText = "12ms"
+
+        model.syncStarlinkHost(dish)
+
+        XCTAssertEqual(model.draftTestResultText, "12ms")
     }
 
     private func runtimeSnapshot(

@@ -37,7 +37,11 @@ restore_pingscope_defaults() {
     return 0
   fi
   if [[ "${PINGSCOPE_DEFAULTS_SNAPSHOT_OK:-0}" != "1" ]]; then
-    defaults delete com.hadm.PingScope 2>/dev/null || true
+    if ! defaults delete com.hadm.PingScope 2>/dev/null &&
+       defaults read com.hadm.PingScope >/dev/null 2>&1; then
+      echo "WARN: defaults domain deletion failed; snapshot kept at ${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}" >&2
+      return 0
+    fi
     rm -f "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}"
     PINGSCOPE_DEFAULTS_SNAPSHOT_FILE=""
     return 0

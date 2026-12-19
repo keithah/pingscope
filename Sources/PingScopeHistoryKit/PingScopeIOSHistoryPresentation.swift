@@ -93,7 +93,7 @@ public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {
     public let samples: [PingResult]
     public let chartReduction: HistoryChartReduction
     public let isCollecting: Bool
-    /// The loader hit `range.queryLimit`: the window is truncated to the
+    /// The loader found more than `range.queryLimit` samples: the window is truncated to the
     /// newest samples and will never "finish collecting" the full range.
     public let isTruncated: Bool
 
@@ -140,7 +140,7 @@ public actor PingScopeIOSHistoryLoader {
         let loadedSamples = await store.latestSamples(
             hostID: hostID,
             since: cutoff,
-            limit: range.queryLimit
+            limit: range.queryLimit + 1
         )
 
         guard requestGeneration == generation,
@@ -149,8 +149,8 @@ public actor PingScopeIOSHistoryLoader {
             return nil
         }
 
-        let samples = stableChronologicalSamples(loadedSamples)
-        let isTruncated = !samples.isEmpty && loadedSamples.count >= range.queryLimit
+        let samples = Array(stableChronologicalSamples(loadedSamples).suffix(range.queryLimit))
+        let isTruncated = loadedSamples.count > range.queryLimit
         let isCollecting: Bool
         if samples.isEmpty {
             isCollecting = false

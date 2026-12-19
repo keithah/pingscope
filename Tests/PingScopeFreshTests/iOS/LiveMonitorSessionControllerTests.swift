@@ -1139,6 +1139,87 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(samples[0].location)
     }
 
+    func testForegroundHistoryFlushPersistsBufferedSampleWithoutChangingFiniteSession() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pingscope-foreground-flush-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("History.sqlite")
+        let history = SQLiteHistoryStore(url: databaseURL)
+        let host = HostConfig(displayName: "Finite session", address: "finite.example")
+        let clock = ManualClock(baseDate: Date())
+        let probe = RecordingProbe(results: [
+            .success(hostID: host.id, latency: .milliseconds(18), timestamp: clock.baseDate)
+        ])
+        let controller = LiveMonitorSessionController(
+            host: host,
+            probeFactory: StaticProbeFactory(probe: probe),
+            historyStore: history,
+            clock: clock,
+            now: { clock.currentDate }
+        )
+        await controller.start(duration: .oneMinute, at: clock.baseDate)
+        try await clock.waitForSleepers(atLeast: 1)
+        let before = await controller.snapshot()
+        let beforeFlush = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(before.series.samples.count, 1)
+        XCTAssertTrue(beforeFlush.isEmpty)
+
+        let completed = await controller.flushHistory()
+        let repeated = await controller.flushHistory()
+
+        XCTAssertTrue(completed)
+        XCTAssertTrue(repeated)
+        let after = await controller.snapshot()
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after.session?.duration, .oneMinute)
+        XCTAssertNil(after.session?.endReason)
+        let readback = await SQLiteHistoryStore(url: databaseURL)
+            .latestSamples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(readback.map(\.id), before.series.samples.map(\.id))
+        await controller.stop()
+        let stopped = await controller.snapshot()
+        let stoppedFlush = await controller.flushHistory()
+        let afterStoppedFlush = await controller.snapshot()
+        XCTAssertTrue(stoppedFlush)
+        XCTAssertEqual(afterStoppedFlush, stopped)
+        XCTAssertEqual(afterStoppedFlush.session?.endReason, .userStopped)
+    }
+
+    func testForegroundHistoryFlushReportsDeadlineAndRetriesWithoutEndingSession() async throws {
+        let host = HostConfig(displayName: "Blocked history", address: "blocked.example")
+        let gate = IOSSuspendedHistoryCommitGate()
+        let history = IOSSuspendedLiveMonitorHistoryStore(gate: gate)
+        let clock = ManualClock(baseDate: Date())
+        let probe = RecordingProbe(results: [.success(hostID: host.id, latency: .milliseconds(18))])
+        let controller = LiveMonitorSessionController(
+            host: host, probeFactory: StaticProbeFactory(probe: probe),
+            historyStore: history, clock: clock, now: { clock.currentDate }
+        )
+        await controller.start(duration: .oneMinute, at: clock.baseDate)
+        try await clock.waitForSleepers(atLeast: 1)
+        let before = await controller.snapshot()
+        let firstFlush = Task { await controller.flushHistory() }
+        await gate.waitUntilCommitStarts()
+        let firstCompleted = await firstFlush.value
+
+        XCTAssertFalse(firstCompleted)
+        let beforeRelease = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertTrue(beforeRelease.isEmpty)
+        let afterDeadline = await controller.snapshot()
+        XCTAssertEqual(afterDeadline, before)
+
+        await gate.release()
+        let retried = await controller.flushHistory()
+
+        XCTAssertTrue(retried)
+        let afterRetry = await controller.snapshot()
+        XCTAssertEqual(afterRetry, before)
+        XCTAssertNil(afterRetry.session?.endReason)
+        let samples = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(samples.map(\.id), before.series.samples.map(\.id))
+        await controller.stop()
+    }
+
     func testStopWaitsForHistoryWriteLeftRunningByAnEarlierFlushDeadline() async throws {
         let host = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
         let gate = IOSSuspendedHistoryCommitGate()
@@ -1436,7 +1517,8 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         store.updateFetchedWiFiName(
             "Late Private SSID",
             hasWiFiInfoEntitlement: true,
-            authorization: .denied
+            authorization: .denied,
+            networkGeneration: store.networkGeneration
         )
 
         let enriched = store.makeHistorySampleEnricher()(
@@ -1453,7 +1535,8 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         store.updateFetchedWiFiName(
             "Authorized SSID",
             hasWiFiInfoEntitlement: true,
-            authorization: .whenInUse
+            authorization: .whenInUse,
+            networkGeneration: store.networkGeneration
         )
 
         let enriched = store.makeHistorySampleEnricher()(
@@ -1461,6 +1544,37 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         )
         XCTAssertEqual(enriched.networkInterface, "wifi")
         XCTAssertEqual(enriched.networkName, "Authorized SSID")
+    }
+
+    func testFetchedWiFiNameFromPreviousWiFiPathCannotLabelCurrentSamples() {
+        let store = PingScopeIOSHistoryLocationSnapshotStore()
+        store.updateNetwork(interface: "wifi", name: "First network", isVPN: false)
+        let firstGeneration = store.networkGeneration
+        store.updateNetwork(interface: "wifi", name: nil, isVPN: false)
+
+        store.updateFetchedWiFiName(
+            "Late first network",
+            hasWiFiInfoEntitlement: true,
+            authorization: .whenInUse,
+            networkGeneration: firstGeneration
+        )
+
+        let unknownNetworkSample = store.makeHistorySampleEnricher()(
+            .success(hostID: UUID(), latency: .milliseconds(12))
+        )
+        XCTAssertNil(store.snapshot().networkName)
+        XCTAssertEqual(unknownNetworkSample.networkName, "Wi-Fi")
+
+        store.updateFetchedWiFiName(
+            "Current network",
+            hasWiFiInfoEntitlement: true,
+            authorization: .whenInUse,
+            networkGeneration: store.networkGeneration
+        )
+        let currentNetworkSample = store.makeHistorySampleEnricher()(
+            .success(hostID: UUID(), latency: .milliseconds(12))
+        )
+        XCTAssertEqual(currentNetworkSample.networkName, "Current network")
     }
 
     func testLatestValidHistoryLocationFixUsesNewestValidCandidate() throws {
@@ -2189,6 +2303,55 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(state.hosts, [recovered])
         XCTAssertEqual(state.selectedHost.id, recovered.id)
         XCTAssertNil(shared.data(forKey: backupKey))
+    }
+
+    func testIOSHostStoreSeedsRecordedFallbackWhenLegacySourceDisappearsAndLaterRecovers() throws {
+        let legacySuite = "PingScopeRecoveryMissingLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeRecoveryMissingShared.\(UUID().uuidString)"
+        let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+        defer {
+            legacy.removePersistentDomain(forName: legacySuite)
+            shared.removePersistentDomain(forName: sharedSuite)
+        }
+        let unreadable = Data("future host format".utf8)
+        legacy.set(unreadable, forKey: SharedHostStoreKeys.current)
+        let originalDefaults = [HostConfig(displayName: "Original fallback", address: "1.1.1.1")]
+        let original = PingScopeIOSHostStore(
+            defaults: shared, defaultHosts: originalDefaults, migratesFromStandard: true, legacyDefaults: legacy
+        ).load()
+        legacy.removeObject(forKey: SharedHostStoreKeys.current)
+        let backupKey = "PingScope.iOS.hostStore.legacyBackup.current"
+
+        let seeded = PingScopeIOSHostStore(
+            defaults: shared,
+            defaultHosts: [HostConfig(displayName: "New fallback", address: "8.8.8.8")],
+            migratesFromStandard: true,
+            legacyDefaults: legacy
+        ).load()
+
+        XCTAssertEqual(seeded.hosts, original.hosts)
+        XCTAssertEqual(seeded.selectedHost.id, original.selectedHost.id)
+        XCTAssertEqual(shared.data(forKey: backupKey), unreadable)
+        let persistedSeed = UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS).load().state
+        XCTAssertEqual(persistedSeed?.hosts, original.hosts)
+        let recovered = HostConfig(displayName: "Recovered legacy host", address: "legacy.example.com")
+        shared.set(
+            try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: [recovered], selectedHostID: recovered.id)),
+            forKey: backupKey
+        )
+
+        let final = PingScopeIOSHostStore(
+            defaults: shared, migratesFromStandard: true, legacyDefaults: legacy
+        ).load()
+
+        XCTAssertEqual(final.hosts, [recovered])
+        XCTAssertEqual(final.selectedHost.id, recovered.id)
+        XCTAssertNil(shared.data(forKey: backupKey))
+        XCTAssertEqual(
+            UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS).load().state?.hosts,
+            [recovered]
+        )
     }
 
     func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
@@ -3924,6 +4087,99 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(snapshots.map(\.host.id), [hostB.id, hostA.id])
     }
 
+    func testAllHostsHistoryFlushPersistsEveryControllerWithoutChangingFiniteSessions() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pingscope-all-hosts-flush-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("History.sqlite")
+        let history = SQLiteHistoryStore(url: databaseURL)
+        let hosts = [
+            HostConfig(displayName: "First", address: "first.example"),
+            HostConfig(displayName: "Second", address: "second.example"),
+        ]
+        let clock = ManualClock(baseDate: Date())
+        let probes = Dictionary(uniqueKeysWithValues: hosts.map { host in
+            (host.id, IOSFirstResultThenSuspendedProbe(result:
+                .success(hostID: host.id, latency: .milliseconds(18), timestamp: clock.baseDate)
+            ))
+        })
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(
+            historyStore: history,
+            controllerFactory: IOSRealAllHostsControllerFactory(probesByHostID: probes, clock: clock),
+            now: { clock.currentDate }
+        )
+        await coordinator.reconcile(hosts: hosts)
+        await coordinator.start(duration: .oneMinute)
+        try await clock.waitForSleepers(atLeast: hosts.count)
+        let beforeSession = await coordinator.session()
+        let beforeSnapshots = await coordinator.orderedSnapshots()
+        for host in hosts {
+            let stored = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
+            XCTAssertTrue(stored.isEmpty)
+        }
+
+        let completed = await coordinator.flushHistory()
+
+        XCTAssertTrue(completed)
+        let afterSession = await coordinator.session()
+        let afterSnapshots = await coordinator.orderedSnapshots()
+        XCTAssertEqual(afterSession, beforeSession)
+        XCTAssertEqual(afterSnapshots, beforeSnapshots)
+        XCTAssertNil(afterSession?.endReason)
+        let readback = SQLiteHistoryStore(url: databaseURL)
+        for snapshot in beforeSnapshots {
+            let stored = await readback.latestSamples(hostID: snapshot.host.id, since: .distantPast, limit: 10)
+            XCTAssertEqual(stored.map(\.id), snapshot.series.samples.map(\.id))
+            XCTAssertEqual(stored.count, 1)
+        }
+        await coordinator.stop()
+    }
+
+    func testAllHostsHistoryFlushReportsFailureAndStillFlushesHealthyController() async throws {
+        let failingHost = HostConfig(displayName: "Failing", address: "failing.example")
+        let healthyHost = HostConfig(displayName: "Healthy", address: "healthy.example")
+        let hosts = [failingHost, healthyHost]
+        let history = RecordingLiveMonitorHistoryStore()
+        await history.setFailingHostIDs([failingHost.id])
+        let clock = ManualClock(baseDate: Date())
+        let probes = Dictionary(uniqueKeysWithValues: hosts.map { host in
+            (host.id, IOSFirstResultThenSuspendedProbe(result:
+                .success(hostID: host.id, latency: .milliseconds(18), timestamp: clock.baseDate)
+            ))
+        })
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(
+            historyStore: history,
+            controllerFactory: IOSRealAllHostsControllerFactory(probesByHostID: probes, clock: clock),
+            now: { clock.currentDate }
+        )
+        await coordinator.reconcile(hosts: hosts)
+        await coordinator.start(duration: .oneMinute)
+        try await clock.waitForSleepers(atLeast: hosts.count)
+        let beforeSession = await coordinator.session()
+        let beforeSnapshots = await coordinator.orderedSnapshots()
+
+        let completed = await coordinator.flushHistory()
+
+        XCTAssertFalse(completed)
+        let afterFailure = await coordinator.orderedSnapshots()
+        let afterSession = await coordinator.session()
+        XCTAssertEqual(afterFailure, beforeSnapshots)
+        XCTAssertEqual(afterSession, beforeSession)
+        let healthySamples = await history.latestSamples(hostID: healthyHost.id, since: .distantPast, limit: 10)
+        let failedSamples = await history.latestSamples(hostID: failingHost.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(healthySamples.count, 1)
+        XCTAssertTrue(failedSamples.isEmpty)
+
+        await history.setFailingHostIDs([])
+        let retried = await coordinator.flushHistory()
+        XCTAssertTrue(retried)
+        for snapshot in beforeSnapshots {
+            let stored = await history.latestSamples(hostID: snapshot.host.id, since: .distantPast, limit: 10)
+            XCTAssertEqual(stored.map(\.id), snapshot.series.samples.map(\.id))
+        }
+        await coordinator.stop()
+    }
+
     func testIOSAllHostsCoordinatorCoalescesDuplicateHostIDsBeforeLifecycleFanOut() async {
         let duplicateID = UUID()
         let first = HostConfig(id: duplicateID, displayName: "First", address: "1.1.1.1")
@@ -3954,6 +4210,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
 
         await coordinator.reconcile(hosts: [enabledA, enabledB, enabledC])
         await coordinator.start(duration: .continuous)
+        let originalSession = await coordinator.session()
         await coordinator.reconcile(hosts: [enabledA, HostConfig(
             id: enabledB.id,
             displayName: enabledB.displayName,
@@ -3963,8 +4220,13 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
 
         let stoppedHostIDs = await factory.stoppedAndFlushedHostIDs
         let snapshots = await coordinator.snapshots()
+        let survivingControllerIsRunning = await factory.isRunning(controllerToken: 1)
+        let currentSession = await coordinator.session()
         XCTAssertEqual(Set(stoppedHostIDs), Set([enabledB.id, enabledC.id]))
         XCTAssertEqual(Set(snapshots.keys), Set([enabledA.id]))
+        XCTAssertTrue(survivingControllerIsRunning)
+        XCTAssertEqual(currentSession, originalSession)
+        XCTAssertNil(currentSession?.endReason)
     }
 
     func testIOSAllHostsCoordinatorStopsEveryActiveControllerWithOneReason() async {
@@ -4313,6 +4575,36 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(capturedSnapshots.map(\.host.address), [hostA.address, originalHostB.address])
         XCTAssertEqual(currentSnapshots.map(\.host.address), [hostA.address, replacementHostB.address])
     }
+
+    func testIOSAllHostsOldSnapshotCannotContaminateReaddedHostsPreservedSeries() async {
+        let host = HostConfig(displayName: "Readded host", address: "readded.example")
+        let oldSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 100)
+        )
+        let newSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(20), timestamp: Date(timeIntervalSince1970: 101)
+        )
+        let gate = IOSAllHostsFirstSnapshotGate()
+        let factory = RecordingIOSAllHostsControllerFactory(snapshotGate: gate)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory)
+        await coordinator.reconcile(hosts: [host])
+        await factory.setSnapshotSamples([oldSample], for: host.id)
+        let oldRead = Task { await coordinator.orderedSnapshots() }
+        await gate.waitForFirstSnapshot()
+
+        await coordinator.reconcile(hosts: [])
+        await coordinator.reconcile(hosts: [host])
+        await factory.setSnapshotSamples([newSample], for: host.id)
+        await coordinator.suspendForScopeChange()
+        await gate.release()
+        let oldSnapshots = await oldRead.value
+        let currentSnapshots = await coordinator.orderedSnapshots()
+
+        XCTAssertTrue(oldSnapshots.first?.series.samples.contains { $0.id == oldSample.id } == true)
+        XCTAssertEqual(currentSnapshots.first?.series.samples.map(\.id), [newSample.id])
+        let controllerTokens = await factory.createdControllerTokens
+        XCTAssertEqual(controllerTokens, [1, 2])
+    }
 }
 
 @MainActor
@@ -4656,9 +4948,21 @@ private actor IOSSuspendedLiveMonitorHistoryStore: PingHistoryStore {
 
 private actor RecordingLiveMonitorHistoryStore: PingHistoryStore {
     private var stored: [PingResult] = []
+    private var failingHostIDs: Set<UUID> = []
+
+    func setFailingHostIDs(_ hostIDs: Set<UUID>) {
+        failingHostIDs = hostIDs
+    }
 
     func append(_ result: PingResult) async {
         stored.append(result)
+    }
+
+    func appendAndWait(_ results: [PingResult]) async throws {
+        if results.contains(where: { failingHostIDs.contains($0.hostID) }) {
+            throw NSError(domain: "RecordingLiveMonitorHistoryStore", code: 1)
+        }
+        stored.append(contentsOf: results)
     }
 
     func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] {
@@ -4905,6 +5209,7 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
     }
 
     func snapshot(for host: HostConfig) async -> LiveMonitorSessionSnapshot {
+        let samples = snapshotSamples[host.id, default: []]
         if await snapshotGate?.recordSnapshot() == true {
             await snapshotGate?.waitForRelease()
         }
@@ -4915,7 +5220,7 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
         health.status = statuses[host.id] ?? .noData
         await snapshotOrderGate?.recordCompletion(hostID: host.id)
         var series = SampleSeries(hostID: snapshotHost.id)
-        for sample in snapshotSamples[host.id, default: []] {
+        for sample in samples {
             series.append(sample)
         }
         return LiveMonitorSessionSnapshot(host: snapshotHost, session: nil, health: health, series: series)
@@ -4942,6 +5247,8 @@ private actor RecordingIOSAllHostsController: PingScopeIOSMultiHostSessionContro
     func stop(reason: MonitorSessionEndReason, at date: Date) async {
         await factory.recordStop(hostID: host.id, controllerToken: controllerToken, reason: reason, at: date)
     }
+
+    func flushHistory() async -> Bool { true }
 
     func restoreAfterSupersededReconciliation(from snapshot: LiveMonitorSessionSnapshot) async {
         restoredSnapshot = snapshot

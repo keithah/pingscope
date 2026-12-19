@@ -39,7 +39,7 @@ final class PingScopeIOSHistoryLoaderTests: XCTestCase {
             XCTAssertEqual(query.method, .latestSamples)
             XCTAssertEqual(query.hostID, hostID)
             XCTAssertEqual(query.since, range.cutoff(endingAt: now))
-            XCTAssertEqual(query.limit, range.queryLimit)
+            XCTAssertEqual(query.limit, range.queryLimit + 1)
         }
     }
 
@@ -84,7 +84,7 @@ final class PingScopeIOSHistoryLoaderTests: XCTestCase {
         XCTAssertEqual(fullWindow?.isCollecting, false)
     }
 
-    func testHistoryLoaderCollectingRequiresMeaningfulLeadingGapOrQueryLimit() async {
+    func testHistoryLoaderCollectingRequiresMeaningfulLeadingGapAndTruncationNeedsExtraSample() async {
         let hostID = UUID()
         let now = Date(timeIntervalSince1970: 1_000_000)
         let cutoff = HistoryRange.h1.cutoff(endingAt: now)
@@ -111,11 +111,35 @@ final class PingScopeIOSHistoryLoaderTests: XCTestCase {
             range: .h1,
             now: now
         )
-        // At the query limit the window is truncated (not "collecting"):
-        // it will never fill, so it is flagged separately.
+        // An exactly full query can contain the entire window.
         XCTAssertEqual(limited?.isCollecting, false)
-        XCTAssertEqual(limited?.isTruncated, true)
+        XCTAssertEqual(limited?.isTruncated, false)
         XCTAssertEqual(late?.isTruncated, false)
+    }
+
+    func testHistoryLoaderKeepsNewestSamplesOnlyWhenExtraSQLiteRowProvesTruncation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let hostID = UUID()
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let cutoff = HistoryRange.h1.cutoff(endingAt: now)
+        let samples = (0..<HistoryRange.h1.queryLimit).map { index in
+            sample(hostID: hostID, at: cutoff.addingTimeInterval(600 + Double(index)), latency: 10)
+        }
+        try await store.appendAndWait(samples)
+        let loader = PingScopeIOSHistoryLoader()
+        let exact = await loader.load(store: store, hostID: hostID, range: .h1, now: now)
+        XCTAssertEqual(exact?.isTruncated, false)
+        XCTAssertEqual(exact?.isCollecting, true)
+        XCTAssertEqual(exact?.samples.map(\.id), samples.map(\.id))
+
+        let newest = sample(hostID: hostID, at: now.addingTimeInterval(-1), latency: 11)
+        try await store.appendAndWait([newest])
+        let truncated = await loader.load(store: store, hostID: hostID, range: .h1, now: now)
+        XCTAssertEqual(truncated?.isTruncated, true)
+        XCTAssertEqual(truncated?.isCollecting, false)
+        XCTAssertEqual(truncated?.samples.map(\.id), Array(samples.dropFirst()).map(\.id) + [newest.id])
     }
 
     func testHistoryRefreshPolicyNeverTurnsOperationalRefreshIntoRangedQuery() {

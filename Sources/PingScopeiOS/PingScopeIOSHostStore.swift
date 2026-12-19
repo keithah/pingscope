@@ -246,17 +246,25 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
                     return (legacyHosts, migrated.primaryHostID, migrated.selectedHostID)
                 }
             }
+            var seed = SharedHostStoreState(hosts: defaultHosts, selectedHostID: defaultHosts.first?.id)
+            if let data = defaults.data(forKey: Self.legacyBackupSeedKey),
+               let recordedSeed = try? SharedHostStoreCodec.decode(data),
+               !HostConfig.sanitizedHosts(recordedSeed.hosts).isEmpty {
+                // The original legacy keys may disappear before the stashed
+                // backup becomes readable. Preserve its recorded fallback
+                // identity so a later recovery still recognizes this seed.
+                seed = Self.sanitizedSharedState(recordedSeed)
+            }
             do {
-                try sharedStore.save(
-                    SharedHostStoreState(hosts: defaultHosts, selectedHostID: defaultHosts.first?.id)
-                )
+                try sharedStore.save(seed)
             } catch {
                 hostStoreLogger.error(
                     "Host persistence failed operation=saveDefaults error=\(error.localizedDescription, privacy: .private)"
                 )
             }
+            return (seed.hosts, seed.primaryHostID, seed.selectedHostID)
         }
-        let hosts = loaded.source == .missing ? defaultHosts : fallbackHosts(persistIfMissing: true)
+        let hosts = fallbackHosts(persistIfMissing: true)
         return (hosts, nil, nil)
     }
 
