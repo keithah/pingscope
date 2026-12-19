@@ -1085,21 +1085,33 @@ final class RuntimeBehaviorTests: XCTestCase {
         await runtime.stop()
     }
 
-    func testOverlappingRuntimeResetsPreservePauseAndShareHistoryDeletion() async {
+    func testOverlappingRuntimeResetsPreservePauseAndShareHistoryDeletion() async throws {
         let historyStore = SuspendedResetHistoryStore()
         let probeFactory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
         let runtime = PingRuntime(
             scheduler: MeasurementScheduler(probeFactory: probeFactory),
             historyStore: historyStore
         )
-        let firstReset = Task { await runtime.reset() }
-        await historyStore.waitUntilDeletionStarts()
+        let firstFinished = expectation(description: "first reset finishes")
+        let secondFinished = expectation(description: "second reset finishes")
+        let firstReset = Task {
+            await runtime.reset()
+            firstFinished.fulfill()
+        }
+        defer { firstReset.cancel() }
+        addTeardownBlock {
+            await historyStore.releaseDeletions()
+            await runtime.stop()
+        }
+        try await historyStore.waitUntilDeletionStarts()
         await runtime.stopMeasurements()
         let secondCall = SchedulerCallState()
         let secondReset = Task {
             await runtime.reset()
             await secondCall.recordReturn()
+            secondFinished.fulfill()
         }
+        defer { secondReset.cancel() }
         for _ in 0..<100 { await Task.yield() }
 
         let returnedDuringDeletion = await secondCall.didReturn
@@ -1108,8 +1120,7 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(measurementsDuringDeletion, 0)
 
         await historyStore.releaseDeletions()
-        await firstReset.value
-        await secondReset.value
+        await fulfillment(of: [firstFinished, secondFinished], timeout: 1)
         for _ in 0..<100 { await Task.yield() }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
@@ -1118,25 +1129,38 @@ final class RuntimeBehaviorTests: XCTestCase {
         await runtime.stop()
     }
 
-    func testOverlappingRuntimeResetsApplyLatestExplicitStartAfterDeletion() async {
+    func testOverlappingRuntimeResetsApplyLatestExplicitStartAfterDeletion() async throws {
         let historyStore = SuspendedResetHistoryStore()
         let probeFactory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
         let runtime = PingRuntime(
             scheduler: MeasurementScheduler(probeFactory: probeFactory),
             historyStore: historyStore
         )
-        let firstReset = Task { await runtime.reset() }
-        await historyStore.waitUntilDeletionStarts()
+        let firstFinished = expectation(description: "first reset finishes")
+        let secondFinished = expectation(description: "second reset finishes")
+        let firstReset = Task {
+            await runtime.reset()
+            firstFinished.fulfill()
+        }
+        defer { firstReset.cancel() }
+        addTeardownBlock {
+            await historyStore.releaseDeletions()
+            await runtime.stop()
+        }
+        try await historyStore.waitUntilDeletionStarts()
         await runtime.stop()
-        let secondReset = Task { await runtime.reset() }
+        let secondReset = Task {
+            await runtime.reset()
+            secondFinished.fulfill()
+        }
+        defer { secondReset.cancel() }
         for _ in 0..<100 { await Task.yield() }
         await runtime.start()
         let measurementsDuringDeletion = await probeFactory.createdProbeCount
         XCTAssertEqual(measurementsDuringDeletion, 0, "a deferred start must wait for deletion")
 
         await historyStore.releaseDeletions()
-        await firstReset.value
-        await secondReset.value
+        await fulfillment(of: [firstFinished, secondFinished], timeout: 1)
         for _ in 0..<100 where await probeFactory.createdProbeCount == 0 { await Task.yield() }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
@@ -1145,29 +1169,70 @@ final class RuntimeBehaviorTests: XCTestCase {
         await runtime.stop()
     }
 
-    func testOverlappingRuntimeResetsRestartWithoutExplicitLifecycleRequest() async {
+    func testOverlappingRuntimeResetsRestartWithoutExplicitLifecycleRequest() async throws {
         let historyStore = SuspendedResetHistoryStore()
         let probeFactory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
         let runtime = PingRuntime(
             scheduler: MeasurementScheduler(probeFactory: probeFactory),
             historyStore: historyStore
         )
-        let firstReset = Task { await runtime.reset() }
-        await historyStore.waitUntilDeletionStarts()
-        let secondReset = Task { await runtime.reset() }
+        let firstFinished = expectation(description: "first reset finishes")
+        let secondFinished = expectation(description: "second reset finishes")
+        let firstReset = Task {
+            await runtime.reset()
+            firstFinished.fulfill()
+        }
+        defer { firstReset.cancel() }
+        addTeardownBlock {
+            await historyStore.releaseDeletions()
+            await runtime.stop()
+        }
+        try await historyStore.waitUntilDeletionStarts()
+        let secondReset = Task {
+            await runtime.reset()
+            secondFinished.fulfill()
+        }
+        defer { secondReset.cancel() }
         for _ in 0..<100 { await Task.yield() }
         let measurementsDuringDeletion = await probeFactory.createdProbeCount
         XCTAssertEqual(measurementsDuringDeletion, 0)
 
         await historyStore.releaseDeletions()
-        await firstReset.value
-        await secondReset.value
+        await fulfillment(of: [firstFinished, secondFinished], timeout: 1)
         for _ in 0..<100 where await probeFactory.createdProbeCount == 0 { await Task.yield() }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
         XCTAssertEqual(deletionCount, 1)
         XCTAssertGreaterThan(measurementsAfterReset, 0, "a reset without an explicit lifecycle request resumes monitoring")
         await runtime.stop()
+    }
+
+    func testResetHistoryObservationTimesOutWithoutDeletionAndCleanupReleasesLateDeletion() async throws {
+        let historyStore = SuspendedResetHistoryStore()
+        addTeardownBlock { await historyStore.releaseDeletions() }
+        let observationFinished = expectation(description: "missing deletion observation times out")
+        let observation = Task {
+            defer { observationFinished.fulfill() }
+            do {
+                try await historyStore.waitUntilDeletionStarts(timeout: .milliseconds(20))
+                XCTFail("a missing deletion must time out")
+            } catch is TestTimeout {
+                // Expected: no deletion was started.
+            } catch {
+                XCTFail("Unexpected observation error: \(error)")
+            }
+        }
+        defer { observation.cancel() }
+        await fulfillment(of: [observationFinished], timeout: 1)
+
+        await historyStore.releaseDeletions()
+        let deletionFinished = expectation(description: "released deletion finishes")
+        let deletion = Task {
+            await historyStore.deleteAll()
+            deletionFinished.fulfill()
+        }
+        defer { deletion.cancel() }
+        await fulfillment(of: [deletionFinished], timeout: 1)
     }
 
     func testRuntimeStopFlushesPendingHistoryFromCancelledTask() async throws {
@@ -2068,7 +2133,6 @@ private actor SuspendedResetHistoryStore: PingHistoryStore {
     private(set) var deletionCount = 0
     private var stored: [PingResult] = []
     private var isReleased = false
-    private var deletionWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
     func append(_ result: PingResult) async {
@@ -2092,17 +2156,19 @@ private actor SuspendedResetHistoryStore: PingHistoryStore {
 
     func deleteAll() async {
         deletionCount += 1
-        deletionWaiters.forEach { $0.resume() }
-        deletionWaiters.removeAll()
         if !isReleased {
             await withCheckedContinuation { releaseWaiters.append($0) }
         }
         stored.removeAll()
     }
 
-    func waitUntilDeletionStarts() async {
-        guard deletionCount == 0 else { return }
-        await withCheckedContinuation { deletionWaiters.append($0) }
+    func waitUntilDeletionStarts(timeout: Duration = .seconds(1)) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while deletionCount == 0 {
+            if clock.now >= deadline { throw TestTimeout() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     func releaseDeletions() {
