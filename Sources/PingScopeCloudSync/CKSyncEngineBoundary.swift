@@ -17,6 +17,7 @@ func cloudSyncErrorSummary(_ error: Error) -> String {
         case .inactive: return "inactive"
         case .missingContainerEntitlement(let containerID): return "missingContainerEntitlement(\(containerID))"
         case .accountStatusTimedOut: return "accountStatusTimedOut"
+        case .remoteApplyFailed: return "remoteApplyFailed"
         }
     }
     // True NSError instances only: Swift enums bridge to NSError on cast
@@ -35,6 +36,7 @@ enum CloudSyncBoundaryError: Error, Equatable {
     case inactive
     case missingContainerEntitlement(String)
     case accountStatusTimedOut
+    case remoteApplyFailed
 }
 
 struct CloudKitEngineHandle: Hashable, Sendable {
@@ -382,7 +384,7 @@ enum PingScopeCKSyncAccountChangePolicy {
 /// The live CloudKit edge. CloudKit resources are created lazily, only after
 /// the coordinator has passed the opt-in gate and checks account availability.
 public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
-    public typealias RemoteChangeHandler = @Sendable ([CKRecord], [CloudSyncRemoteDeletion]) async -> Void
+    public typealias RemoteChangeHandler = @Sendable ([CKRecord], [CloudSyncRemoteDeletion]) async throws -> Void
     typealias SyncEngineCancellation = @Sendable (CKSyncEngine) async -> Void
 
     private let stateKey: String
@@ -460,7 +462,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             // persisted serialization is syntactically decodable but the
             // engine rejects it: older format / account mismatch) earns a
             // discard-and-retry. Transient resource errors keep their state.
-            UserDefaults.standard.removeObject(forKey: stateKey)
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
             engineHandle = try engineHost.createEngine(
                 stateSerialization: nil,
                 delegate: delegate,
@@ -495,6 +497,12 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             }
             DebugLog.write("CloudKit engine startup fetching changes")
             try await engineHost.fetchChanges(on: engineHandle)
+            guard !(await delegate.hasRemoteApplyFailure()) else {
+                throw CloudSyncBoundaryError.remoteApplyFailed
+            }
+            guard self.engineHandle == engineHandle, await delegate.isActive() else {
+                throw CloudSyncBoundaryError.inactive
+            }
             DebugLog.write("CloudKit engine startup finished fetching changes")
         } catch {
             DebugLog.write("CloudKit engine startup failed: \(cloudSyncErrorSummary(error))")
@@ -620,7 +628,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         defer { isHandlingAccountChange = false }
         while hasPendingAccountChange {
             hasPendingAccountChange = false
-            UserDefaults.standard.removeObject(forKey: stateKey)
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
             await accountChangeHandler?()
         }
     }
@@ -628,6 +636,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
 
 actor PingScopeCKSyncEngineDelegateState {
     private var active = false
+    private var remoteApplyFailed = false
     private var acceptsDeferredCancellation = true
     private var deferredCancellation: Task<Void, Never>?
     private var stagedRecords: [CKRecord.ID: CKRecord] = [:]
@@ -640,8 +649,12 @@ actor PingScopeCKSyncEngineDelegateState {
         active = value
         if value {
             acceptsDeferredCancellation = true
+            remoteApplyFailed = false
         }
     }
+
+    func recordRemoteApplyFailure() { remoteApplyFailed = true }
+    func hasRemoteApplyFailure() -> Bool { remoteApplyFailed }
 
     func scheduleCancellation(operation: @escaping @Sendable () async -> Void) {
         active = false
@@ -823,8 +836,54 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     }
 
     func restoredStateSerialization() -> CKSyncEngine.State.Serialization? {
-        guard let data = UserDefaults.standard.data(forKey: stateKey) else { return nil }
+        guard let data = restoredStateData() else { return nil }
         return try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
+    }
+
+    func restoredStateData() -> Data? {
+        let key = UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay")
+            ? stateKey + ".FetchCheckpoint" : stateKey
+        return UserDefaults.standard.data(forKey: key)
+    }
+
+    static func clearPersistedState(for stateKey: String) {
+        for key in [stateKey, stateKey + ".RequiresReplay", stateKey + ".FetchCheckpoint"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    /// Preserve the last applied token before CloudKit can advance it. An
+    /// interrupted/failed apply replays from this checkpoint on activation,
+    /// including remote deletions that a fresh full fetch might omit.
+    func beginFetchCheckpoint() {
+        guard !UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay") else { return }
+        if let data = UserDefaults.standard.data(forKey: stateKey) {
+            UserDefaults.standard.set(data, forKey: stateKey + ".FetchCheckpoint")
+        } else {
+            UserDefaults.standard.removeObject(forKey: stateKey + ".FetchCheckpoint")
+        }
+        UserDefaults.standard.set(true, forKey: stateKey + ".RequiresReplay")
+    }
+
+    func finishFetchCheckpoint(succeeded: Bool) async {
+        guard succeeded, !(await state.hasRemoteApplyFailure()) else { return }
+        UserDefaults.standard.removeObject(forKey: stateKey + ".RequiresReplay")
+        UserDefaults.standard.removeObject(forKey: stateKey + ".FetchCheckpoint")
+    }
+
+    func hasRemoteApplyFailure() async -> Bool { await state.hasRemoteApplyFailure() }
+
+    @discardableResult
+    func applyRemoteChanges(records: [CKRecord], deletions: [CloudSyncRemoteDeletion]) async -> Bool {
+        beginFetchCheckpoint()
+        do {
+            try await onRemoteChanges(records, deletions)
+            return true
+        } catch {
+            await state.recordRemoteApplyFailure()
+            DebugLog.write("CloudKit remote apply failed; checkpoint retained for replay: \(cloudSyncErrorSummary(error))")
+            return false
+        }
     }
 
     func setActive(_ active: Bool) async { await state.setActive(active) }
@@ -874,7 +933,12 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         }
         guard await state.isActive() else { return }
         switch event {
+        case .willFetchChanges:
+            beginFetchCheckpoint()
+        case .didFetchChanges:
+            await finishFetchCheckpoint(succeeded: true)
         case let .stateUpdate(update):
+            guard !(await state.hasRemoteApplyFailure()) else { return }
             if let data = try? JSONEncoder().encode(update.stateSerialization) {
                 UserDefaults.standard.set(data, forKey: stateKey)
             }
@@ -883,7 +947,11 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
             let deletions = changes.deletions.map {
                 CloudSyncRemoteDeletion(recordID: $0.recordID, recordType: $0.recordType)
             }
-            await onRemoteChanges(records, deletions)
+            if !(await applyRemoteChanges(records: records, deletions: deletions)) {
+                await state.scheduleCancellation(operation: { [cancelSyncEngine] in
+                    await cancelSyncEngine(syncEngine)
+                })
+            }
         case let .sentRecordZoneChanges(changes):
             await state.recordSaveResults(
                 savedRecordIDs: changes.savedRecords.map(\.recordID),

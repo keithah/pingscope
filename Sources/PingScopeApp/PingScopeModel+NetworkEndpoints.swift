@@ -120,11 +120,9 @@ extension PingScopeModel {
         // Deliberately no loadDraft for an in-progress edit of this host:
         // reloading would silently discard the user's unsaved draft. The
         // detected endpoint fields (address, method, port) follow the
-        // detector so Save cannot write stale values over the detected dish.
-        if editingHostID == starlinkHost.id {
-            draftHostAddress = starlinkHost.address
-            draftMethod = starlinkHost.method
-            draftPort = Int(starlinkHost.port ?? starlinkHost.method.defaultPort ?? 0)
+        // detector only while untouched, preserving intentional edits too.
+        if let existing = snapshot.hosts.first(where: { $0.id == starlinkHost.id }) {
+            updateDetectedHostDraftEndpoint(from: starlinkHost, replacing: existing)
         }
         if let existing = snapshot.hosts.first(where: { $0.id == starlinkHost.id }), existing == starlinkHost {
             return
@@ -196,7 +194,7 @@ extension PingScopeModel {
         // endpoint fields (address, method, port, tier) follow the resolver
         // only while untouched, preserving intentional endpoint edits too.
         if let existing {
-            updateGatewayDraftEndpoint(from: updated, replacing: existing)
+            updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
         }
         performAutomaticHostMutation { runtime in
             // Decide inside the queued mutation: capturing isPrimary at
@@ -210,7 +208,7 @@ extension PingScopeModel {
         }
     }
 
-    func updateGatewayDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {
+    func updateDetectedHostDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {
         guard editingHostID == previous.id else { return }
         if draftHostAddress == previous.address {
             draftHostAddress = updated.address

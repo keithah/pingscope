@@ -247,26 +247,21 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         for id: UUID,
         wireModifiedAt: Date,
         receivedAt: Date
-    ) async -> Date? {
+    ) async throws -> Date? {
         let wire = wireModifiedAt.timeIntervalSince1970
         let received = receivedAt.timeIntervalSince1970
         if let metadataStore {
-            guard await preparePersistence(tombstoneStore: metadataStore) else { return .distantPast }
-            do {
-                let anchor = try await metadataStore.rejectedHostVersionReceipt(
-                    hostID: id,
-                    wireModifiedAt: wireModifiedAt,
-                    receivedAtIfNew: wire > received + Self.maximumClockSkew ? receivedAt : nil
-                )
-                guard let anchor else { return nil }
-                let cutoff = anchor.timeIntervalSince1970 + Self.maximumClockSkew
-                return wire > cutoff ? Date(timeIntervalSince1970: cutoff) : nil
-            } catch {
-                // Do not overwrite an existing host when its rejection
-                // history cannot be checked or durably extended.
-                DebugLog.write("CloudKit host rejection storage unavailable: \(cloudSyncErrorSummary(error))")
-                return .distantPast
+            guard await preparePersistence(tombstoneStore: metadataStore) else {
+                throw CloudSyncBoundaryError.remoteApplyFailed
             }
+            let anchor = try await metadataStore.rejectedHostVersionReceipt(
+                hostID: id,
+                wireModifiedAt: wireModifiedAt,
+                receivedAtIfNew: wire > received + Self.maximumClockSkew ? receivedAt : nil
+            )
+            guard let anchor else { return nil }
+            let cutoff = anchor.timeIntervalSince1970 + Self.maximumClockSkew
+            return wire > cutoff ? Date(timeIntervalSince1970: cutoff) : nil
         }
         if let anchor = farFutureAnchorsByID[id]?.first(where: { $0.wireModifiedAt == wire }) {
             let cutoff = anchor.receivedAt + Self.maximumClockSkew
@@ -442,13 +437,15 @@ private actor CloudSyncRemoteReceiver {
         acceptedHostStateHandler = handler
     }
 
-    func apply(records: [CKRecord], deletions: [CloudSyncRemoteDeletion]) async {
+    @discardableResult
+    func apply(records: [CKRecord], deletions: [CloudSyncRemoteDeletion]) async -> Bool {
         // Production startup prepares persistence before starting the engine.
         // Retain this guard for direct callers, which must not bypass import.
         guard await versions.preparePersistence(tombstoneStore: tombstoneStore) else {
             DebugLog.write("CloudKit remote apply refused before legacy metadata import completed")
-            return
+            return false
         }
+        var appliedSuccessfully = true
         // Defense in depth: only ever apply our own zone's changes, even if
         // a database subscription delivers another zone's records.
         let records = records.filter { $0.recordID.zoneID == PingScopeCloudKitModel.zoneID }
@@ -481,10 +478,10 @@ private actor CloudSyncRemoteReceiver {
                     try await historyStore.deleteSamples(ids: newlyTombstonedIDs)
                 }
             } catch {
-                // The fetched-changes event is acknowledged on return, so a
-                // local apply failure cannot be retried by the engine; log it
-                // rather than silently dropping remote history.
+                // Keep the engine's pre-fetch checkpoint for replay whenever
+                // any local write fails; partial applications are idempotent.
                 DebugLog.write("CloudKit remote sample apply failed: \(cloudSyncErrorSummary(error))")
+                appliedSuccessfully = false
             }
         }
 
@@ -498,11 +495,18 @@ private actor CloudSyncRemoteReceiver {
             guard let remote = MonitoredHostRecordMapper.monitoredHost(from: record) else { continue }
             guard !(await versions.isPendingDeletion(remote.config.id)) else { continue }
             let receivedAt = Date()
-            let farFutureCutoff = await versions.farFutureCutoff(
-                for: remote.config.id,
-                wireModifiedAt: remote.modifiedAt,
-                receivedAt: receivedAt
-            )
+            let farFutureCutoff: Date?
+            do {
+                farFutureCutoff = try await versions.farFutureCutoff(
+                    for: remote.config.id,
+                    wireModifiedAt: remote.modifiedAt,
+                    receivedAt: receivedAt
+                )
+            } catch {
+                DebugLog.write("CloudKit remote host deferred by metadata failure: \(cloudSyncErrorSummary(error))")
+                appliedSuccessfully = false
+                continue
+            }
             let latestAcceptable = farFutureCutoff
                 ?? receivedAt.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew)
             let remoteEffectiveModifiedAt = CloudSyncHostVersionRegistry.effectiveTimestamp(
@@ -559,6 +563,7 @@ private actor CloudSyncRemoteReceiver {
             }
         } catch {
             DebugLog.write("CloudKit remote sample delete failed; tombstones kept: \(cloudSyncErrorSummary(error))")
+            appliedSuccessfully = false
         }
 
         let confirmedDeletionIDs = Set(deletions.compactMap { deletion -> UUID? in
@@ -587,13 +592,15 @@ private actor CloudSyncRemoteReceiver {
             do {
                 try hostStore.save(hostState)
             } catch {
-                return
+                DebugLog.write("CloudKit remote host save failed: \(cloudSyncErrorSummary(error))")
+                return false
             }
         }
         await versions.applyBatch(acceptedVersions, confirmingDeletions: confirmedDeletionIDs)
         if didChangeHostState {
             await acceptedHostStateHandler?(hostState)
         }
+        return appliedSuccessfully
     }
 
     private func pendingTombstones(for records: [CKRecord]) async throws -> Set<UUID> {
@@ -651,7 +658,9 @@ public actor PingScopeCloudSyncService {
             tombstoneStore: tombstoneStore
         )
         let boundary = CKSyncEngineBoundary { records, deletions in
-            await receiver.apply(records: records, deletions: deletions)
+            guard await receiver.apply(records: records, deletions: deletions) else {
+                throw CloudSyncBoundaryError.remoteApplyFailed
+            }
         }
         self.historyStore = historyStore
         self.hostStore = hostStore
@@ -703,7 +712,8 @@ public actor PingScopeCloudSyncService {
         self.afterDisableAuthorizationTeardown = afterDisableAuthorizationTeardown
     }
 
-    func applyRemoteChanges(records: [CKRecord], deletions: [CloudSyncRemoteDeletion] = []) async {
+    @discardableResult
+    func applyRemoteChanges(records: [CKRecord], deletions: [CloudSyncRemoteDeletion] = []) async -> Bool {
         await receiver.apply(records: records, deletions: deletions)
     }
 
@@ -1543,6 +1553,10 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
     }
 
     public func prune(olderThan cutoff: Date) async {
+        guard await service.shouldMirrorSampleDeletions() else {
+            await destination.prune(olderThan: cutoff)
+            return
+        }
         // Mirror the prune to CloudKit chunk by chunk so cloud copies do
         // not grow without bound or resurrect pruned history on peers.
         // Progress-guarded: if the local delete keeps failing (or a store

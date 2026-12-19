@@ -142,6 +142,11 @@ public enum HistoryExporter {
         // columns; a text label like "-00123" still needs neutralization.
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if numeric, Double(trimmed) != nil { return value }
+        // Retain the original control-character escaping even when the rest
+        // of the cell is ordinary text or empty.
+        if let first = value.unicodeScalars.first, first == "\t" || first == "\r" {
+            return "'\(value)"
+        }
         // Some spreadsheet engines trim leading whitespace before evaluating,
         // so inspect the first non-whitespace scalar (incl. BOM).
         let significant = value.unicodeScalars.drop { scalar in

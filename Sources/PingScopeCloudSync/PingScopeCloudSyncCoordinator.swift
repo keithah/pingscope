@@ -30,11 +30,6 @@ public struct CloudSyncHostVersion: Equatable, Sendable {
         self.queuedAt = queuedAt
     }
 
-    public static func == (lhs: CloudSyncHostVersion, rhs: CloudSyncHostVersion) -> Bool {
-        lhs.config == rhs.config
-            && lhs.modifiedAt == rhs.modifiedAt
-            && lhs.queuedAt == rhs.queuedAt
-    }
 }
 
 public struct CloudSyncUploadConfirmation: @unchecked Sendable {

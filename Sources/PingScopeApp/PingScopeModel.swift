@@ -375,7 +375,11 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                     hostStore: UserDefaultsSharedHostStore(legacyPlatform: .macOS)
                 )
                 sqliteHistoryStore.setRetentionPruneHandler(
-                    shouldMirrorDeletions: { PingScopeCloudSyncPreference.isEnabled() }
+                    shouldMirrorDeletions: {
+                        let defaults = cloudSyncDefaultsSuiteName.flatMap(UserDefaults.init(suiteName:))
+                            ?? UITestingEnvironment.defaults
+                        return PingScopeCloudSyncPreference.isEnabled(in: defaults)
+                    }
                 ) { [weak service] _ in
                     await service?.drainPendingSampleDeletions()
                 }
@@ -1055,7 +1059,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         if (self.editingHostID == nil && !self.isCreatingHost)
             || self.editingHostID == gatewayHost.id {
             if let existingHost, editingHostID == existingHost.id {
-                updateGatewayDraftEndpoint(from: gatewayHost, replacing: existingHost)
+                updateDetectedHostDraftEndpoint(from: gatewayHost, replacing: existingHost)
                 pendingDraftEnablesLocalNetworkProbes = true
             } else {
                 self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)

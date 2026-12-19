@@ -9,6 +9,72 @@ import PingScopeObjCExceptionBoundary
 // live send/fetch, and subscription deletion require an on-device/Xcode smoke.
 
 final class CloudSyncCoordinatorTests: XCTestCase {
+    func testMetadataFailureDefersRemoteHostUntilStorageRecovers() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let blocker = directory.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let history = SQLiteHistoryStore(url: blocker.appendingPathComponent("History.sqlite"))
+        let suite = "CloudSyncHostApplyFailure.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let local = HostConfig(displayName: "Local", address: "local.example")
+        var remote = local
+        remote.displayName = "Remote edit"
+        let hosts = LockedSharedHostStore(state: SharedHostStoreState(hosts: [local]))
+        let service = PingScopeCloudSyncService(
+            historyStore: history, hostStore: hosts,
+            boundary: RecordingCloudSyncBoundary(failingUploadAttempts: []),
+            recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        let record = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: Date())
+
+        let failed = await service.applyRemoteChanges(records: [record])
+        XCTAssertFalse(failed)
+        XCTAssertEqual(hosts.load().state?.hosts, [local])
+        try FileManager.default.removeItem(at: blocker)
+        let recovered = await service.applyRemoteChanges(records: [record])
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(hosts.load().state?.hosts, [remote])
+    }
+
+    func testRemoteApplyFailureRetainsCheckpointAcrossReactivationAndThenClearsIt() async throws {
+        let stateKey = "CloudSyncReplay.\(UUID().uuidString)"
+        defer { PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey) }
+        let checkpoint = Data("last applied token".utf8)
+        let advanced = Data("token advanced during fetch".utf8)
+        UserDefaults.standard.set(checkpoint, forKey: stateKey)
+        let attempts = LockedCounter()
+        let fixture = makeRealBoundaryFixture(stateKey: stateKey, onRemoteChanges: { _, _ in
+            attempts.increment()
+            if attempts.value() == 1 { throw CloudSyncBoundaryError.remoteApplyFailed }
+        })
+        fixture.host.setFetchHook { delegate in
+            delegate.beginFetchCheckpoint()
+            UserDefaults.standard.set(advanced, forKey: stateKey)
+            await delegate.applyRemoteChanges(records: [], deletions: [])
+            await delegate.finishFetchCheckpoint(succeeded: true)
+        }
+        do {
+            try await fixture.boundary.start()
+            XCTFail("startup must report a local apply failure")
+        } catch {
+            XCTAssertEqual(error as? CloudSyncBoundaryError, .remoteApplyFailed)
+        }
+        let reloaded = PingScopeCKSyncEngineDelegate(
+            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: {}
+        )
+        XCTAssertEqual(reloaded.restoredStateData(), checkpoint, "relaunch must replay the pre-fetch token")
+
+        try await fixture.boundary.start()
+
+        XCTAssertEqual(attempts.value(), 2)
+        XCTAssertEqual(reloaded.restoredStateData(), advanced)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        await fixture.boundary.stop()
+    }
+
     func testRemoteSamplesFilterPendingTombstonesAndReconcileDeletionsDuringApply() async throws {
         let history = TombstoneReceiverHistoryStore()
         let suite = "CloudSyncTombstoneApply.\(UUID().uuidString)"
@@ -68,6 +134,23 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertTrue(pending.isEmpty)
         XCTAssertEqual(fallbackCount, 0)
         await service.setEnabled(false, hosts: [])
+    }
+
+    func testDisabledSyncPrunesLocallyWithoutEnumeratingOrDeletingIndividualSamples() async throws {
+        let history = TombstoneReceiverHistoryStore()
+        let suite = "CloudSyncDisabledPrune.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let service = tombstoneService(history: history, suite: suite)
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1), timestamp: .distantPast)
+        await history.append(sample)
+        await history.configure(deleteFails: true)
+
+        await CloudSyncingHistoryStore(destination: history, service: service).prune(olderThan: Date())
+
+        let prunes = await history.pruneCount()
+        XCTAssertEqual(prunes, 1)
+        let pending = try await history.pendingSampleDeletions()
+        XCTAssertTrue(pending.isEmpty)
     }
 
     private func tombstoneService(history: TombstoneReceiverHistoryStore, suite: String) -> PingScopeCloudSyncService {
@@ -3096,6 +3179,7 @@ private func makeRealBoundaryFixture(
     deleteError: CKError? = nil,
     failedRecordSaveIDs: Set<CKRecord.ID> = [],
     stateKey: String = "CloudSyncBoundaryTests-\(UUID().uuidString)",
+    onRemoteChanges: @escaping CKSyncEngineBoundary.RemoteChangeHandler = { _, _ in },
     cancelSyncEngine: @escaping @Sendable (CKSyncEngine) async -> Void = {
         await $0.cancelOperations()
     }
@@ -3112,6 +3196,7 @@ private func makeRealBoundaryFixture(
         engineHost: host,
         stateKey: stateKey,
         subscriptionID: subscriptionID,
+        onRemoteChanges: onRemoteChanges,
         cancelSyncEngine: cancelSyncEngine
     )
     return RealBoundaryFixture(
@@ -3159,6 +3244,7 @@ private final class RecordingCloudKitEngineHost: CloudKitEngineHosting, @uncheck
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
     private var availability: CloudSyncAccountAvailability = .privateAccount
     private var recordedStatePresenceAtEngineCreation: [Bool] = []
+    private var fetchHook: (@Sendable (PingScopeCKSyncEngineDelegate) async -> Void)?
 
     init(
         deleteError: CKError?,
@@ -3254,10 +3340,16 @@ private final class RecordingCloudKitEngineHost: CloudKitEngineHosting, @uncheck
     }
 
     func fetchChanges(on handle: CloudKitEngineHandle) async throws {
-        lock.withLock {
-            guard activeHandles.contains(handle) else { return }
+        let work = lock.withLock { () -> (PingScopeCKSyncEngineDelegate?, (@Sendable (PingScopeCKSyncEngineDelegate) async -> Void)?) in
+            guard activeHandles.contains(handle) else { return (nil, nil) }
             recordedEvents.append(.fetchChanges)
+            return (delegates[handle], fetchHook)
         }
+        if let delegate = work.0, let hook = work.1 { await hook(delegate) }
+    }
+
+    func setFetchHook(_ hook: @escaping @Sendable (PingScopeCKSyncEngineDelegate) async -> Void) {
+        lock.withLock { fetchHook = hook }
     }
 
     func cancelOperations(on handle: CloudKitEngineHandle) async {

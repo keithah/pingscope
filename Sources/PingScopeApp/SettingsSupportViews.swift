@@ -300,7 +300,9 @@ struct UnitNumberField: View {
     let unit: String
     let width: CGFloat
     @State private var text: String
+    @State private var showsValidationError = false
     @FocusState private var isFocused: Bool
+    private let validationMessage = "Enter a finite number between -1,000,000,000 and 1,000,000,000. The previous value was kept."
 
     init(value: Binding<Double>, unit: String, width: CGFloat) {
         self._value = value
@@ -322,10 +324,16 @@ struct UnitNumberField: View {
                 .monospacedDigit()
                 .focused($isFocused)
                 .onSubmit {
-                    text = Self.text(for: value)
+                    finishEditing()
                 }
             Text(unit)
                 .foregroundStyle(.secondary)
+            if showsValidationError {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                    .help(validationMessage)
+                    .accessibilityLabel(validationMessage)
+            }
         }
         .onChange(of: value) { _, newValue in
             let formatted = Self.text(for: newValue)
@@ -335,13 +343,19 @@ struct UnitNumberField: View {
         }
         .onChange(of: isFocused) { _, focused in
             if !focused {
-                text = Self.text(for: value)
+                finishEditing()
             }
         }
     }
 
+    private func finishEditing() {
+        if Self.number(from: text) == nil { showsValidationError = true }
+        text = Self.text(for: value)
+    }
+
     private func commit(_ text: String) {
         guard let number = Self.number(from: text) else { return }
+        showsValidationError = false
         // Never write an unvalidated Double into a binding: callers turn
         // these into Duration values, which trap on non-finite/huge input.
         // No range clamping here: clamping on every keystroke rewrites the

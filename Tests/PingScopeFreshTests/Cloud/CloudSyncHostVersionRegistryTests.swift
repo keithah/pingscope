@@ -6,6 +6,23 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testUnavailableMetadataThrowsInsteadOfClassifyingASaneTimestampAsPoisoned() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let blocker = directory.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let suite = "CloudSyncMetadataFailure.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let registry = CloudSyncHostVersionRegistry(
+            suiteName: suite, metadataStore: SQLiteHistoryStore(url: blocker.appendingPathComponent("History.sqlite"))
+        )
+        do {
+            _ = try await registry.farFutureCutoff(for: UUID(), wireModifiedAt: Date(), receivedAt: Date())
+            XCTFail("metadata failure must remain retryable, not become a poisoned-timestamp cutoff")
+        } catch {}
+    }
+
     func testFallbackConfirmationRemovesOnlyAcknowledgedLegacyTombstones() async throws {
         let suite = "CloudSyncLegacyFallback.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -51,23 +68,23 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         let id = UUID()
         let received = Date()
         let wire = received.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew + 1)
-        let firstCutoff = await registry.farFutureCutoff(for: id, wireModifiedAt: wire, receivedAt: received)
+        let firstCutoff = try await registry.farFutureCutoff(for: id, wireModifiedAt: wire, receivedAt: received)
         XCTAssertNotNil(firstCutoff)
 
-        let sane = await registry.farFutureCutoff(
+        let sane = try await registry.farFutureCutoff(
             for: id, wireModifiedAt: received.addingTimeInterval(0.5), receivedAt: received
         )
         XCTAssertNil(sane)
-        _ = await registry.farFutureCutoff(
+        _ = try await registry.farFutureCutoff(
             for: id, wireModifiedAt: wire.addingTimeInterval(10), receivedAt: received
         )
 
         let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName, metadataStore: SQLiteHistoryStore(url: url))
-        let repeated = await reloaded.farFutureCutoff(
+        let repeated = try await reloaded.farFutureCutoff(
             for: id, wireModifiedAt: wire, receivedAt: received.addingTimeInterval(2)
         )
         XCTAssertEqual(repeated, firstCutoff, "another version must not erase a rejected wire timestamp")
-        let laterSane = await reloaded.farFutureCutoff(
+        let laterSane = try await reloaded.farFutureCutoff(
             for: id, wireModifiedAt: wire.addingTimeInterval(100), receivedAt: wire.addingTimeInterval(100)
         )
         XCTAssertNil(laterSane, "new sane versions must remain eligible")
@@ -86,7 +103,7 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         let wire = received + CloudSyncHostVersionRegistry.maximumClockSkew + 1
         defaults.set([id.uuidString: ["wire": wire, "received": received]], forKey: "PingScope.CloudSync.FarFutureHostAnchors")
         let registry = CloudSyncHostVersionRegistry(suiteName: suite, metadataStore: store)
-        let cutoff = await registry.farFutureCutoff(
+        let cutoff = try await registry.farFutureCutoff(
             for: id, wireModifiedAt: Date(timeIntervalSince1970: wire),
             receivedAt: Date(timeIntervalSince1970: wire + 100)
         )

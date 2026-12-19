@@ -796,7 +796,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 Task { await race.finish(false) }
             }
         }
-        hasConfiguredWidget = (try? await race.value()) ?? false
+        if let configured = try? await race.value() {
+            hasConfiguredWidget = configured
+        }
         deadline.cancel()
         await deadline.value
     }

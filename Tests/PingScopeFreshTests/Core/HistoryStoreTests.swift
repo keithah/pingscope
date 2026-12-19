@@ -1298,6 +1298,16 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(csv.contains(",'@cmd,"))
     }
 
+    func testHistoryExporterPreservesEscapingForLeadingTabAndCarriageReturn() {
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        for note in ["\tordinary text", "\rordinary text", "\r\nordinary text", "\t", "\r"] {
+            let sample = PingResult.success(
+                hostID: host.id, latency: .milliseconds(1), metadata: ProbeMetadata(note: note)
+            ).withHostMetadata(from: host)
+            XCTAssertTrue(HistoryExporter.csv(samples: [sample], host: host).contains("'\(note)"))
+        }
+    }
+
     func testHistoryExporterWriteMatchesInMemoryFormats() throws {
         let host = HostConfig(displayName: "Export Host", address: "example.com")
         let samples = [

@@ -661,6 +661,23 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertTrue(model.allowsLocalNetworkProbes)
     }
 
+    func testStarlinkRedetectionPreservesEditedEndpointFields() {
+        let previous = UserDefaults.standard.allowsLocalNetworkProbes
+        defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
+        let model = PingScopeModel()
+        let dish = HostConfig.defaultStarlinkDish
+        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: dish, latencyMilliseconds: 10))
+        model.loadDraft(from: dish)
+        model.draftHostAddress = "192.168.100.2"
+        model.draftMethod = .tcp
+        model.draftPort = 8443
+        let edited = model.draftHost
+
+        model.syncStarlinkHost(dish)
+
+        XCTAssertEqual(model.draftHost, edited)
+    }
+
     private func runtimeSnapshot(
         host: HostConfig,
         latencyMilliseconds: Double,
