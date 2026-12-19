@@ -352,6 +352,25 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(samples.map { Int($0.latency?.milliseconds ?? 0) }, [20])
     }
 
+    func testInvalidRetentionUsesSevenDayDefaultWithoutMirroringRecentHistoryDeletion() async throws {
+        for retention: Duration in [.zero, .seconds(-1)] {
+            let store = SQLiteHistoryStore(url: temporaryHistoryURL(), retention: retention)
+            store.setRetentionPruneHandler { _ in }
+            let hostID = UUID()
+            let now = Date()
+            let expired = PingResult.success(hostID: hostID, latency: .milliseconds(1), timestamp: now.addingTimeInterval(-8 * 86_400))
+            let recent = PingResult.success(hostID: hostID, latency: .milliseconds(2), timestamp: now.addingTimeInterval(-3_600))
+            let latest = PingResult.success(hostID: hostID, latency: .milliseconds(3), timestamp: now)
+            try await store.appendAndWait([expired, recent])
+            try await store.appendAndWait([latest])
+
+            let rows = await store.samples(hostID: hostID, since: .distantPast, limit: 10)
+            let pending = try await store.pendingSampleDeletions()
+            XCTAssertEqual(Set(rows.map(\.id)), [recent.id, latest.id])
+            XCTAssertEqual(pending, [expired.id])
+        }
+    }
+
     func testSQLiteHistoryStoreSampleIDsOlderThanReturnsOldestFirstWithLimit() async throws {
         let url = temporaryHistoryURL()
         let hostID = UUID()

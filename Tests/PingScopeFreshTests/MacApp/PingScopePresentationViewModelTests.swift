@@ -565,33 +565,87 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertFalse(model.allowsLocalNetworkProbes)
     }
 
-    func testDetectedGatewayReusesConfiguredHostAndReplacesOnlyItsOwnDraft() {
+    func testDetectedGatewayPreservesConfiguredSettingsAndUnsavedEdits() {
         let previous = UserDefaults.standard.allowsLocalNetworkProbes
         defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
         let model = PingScopeModel()
         model.allowsLocalNetworkProbes = false
         var configured = DefaultGatewayDetector.gatewayHost(address: "192.168.1.1")
+        configured.displayName = "Configured router"
         configured.interval = .seconds(23)
+        configured.timeout = .seconds(4)
+        configured.thresholds = LatencyThresholds(degradedMilliseconds: 350, downAfterFailures: 7)
+        configured.notifications = .muted
+        configured.displayColor = HostDisplayColor(red: 0.2, green: 0.4, blue: 0.6)
+        configured.isEnabled = false
         model.liveDisplay.updateSnapshot(runtimeSnapshot(host: configured, latencyMilliseconds: 10))
         let detected = DefaultGatewayDetector.gatewayHost(address: configured.address)
         XCTAssertNotEqual(detected.id, configured.id)
 
         model.presentDetectedGatewayDraft(detected)
         XCTAssertEqual(model.draftHost.id, configured.id)
-        XCTAssertEqual(model.draftHost.interval, detected.interval)
+        XCTAssertEqual(model.draftHost, configured)
         XCTAssertEqual(model.snapshot.hosts, [configured], "detection must not save the preset before review")
         XCTAssertFalse(model.allowsLocalNetworkProbes)
 
         model.loadDraft(from: configured)
+        model.draftHostName = "My router"
+        model.draftIntervalMilliseconds = 31_000
+        model.draftDegradedThresholdMilliseconds = 450
+        model.draftNotificationPolicy = .enabled
+        model.draftDisplayColor = HostDisplayColor(red: 0.3, green: 0.5, blue: 0.7)
+        model.draftMethod = .tcp
+        model.draftPort = 8443
+        let edited = model.draftHost
         model.presentDetectedGatewayDraft(detected)
         XCTAssertEqual(model.editingHostID, configured.id)
         XCTAssertEqual(model.draftHost.id, configured.id)
         XCTAssertEqual(model.draftHost.address, detected.address)
-        XCTAssertEqual(model.draftHost.interval, detected.interval)
+        XCTAssertEqual(model.draftHost, edited)
         XCTAssertTrue(model.gatewayDetectionText?.contains("review and tap Save Host") == true)
         model.addDraftHost()
         XCTAssertEqual(model.snapshot.hosts.map(\.id), [configured.id], "Save must replace the existing host, not add a duplicate")
         XCTAssertTrue(model.allowsLocalNetworkProbes)
+    }
+
+    func testDetectedGatewayDoesNotReplaceAnotherServiceAtTheSameAddress() {
+        let model = PingScopeModel()
+        let admin = HostConfig(displayName: "Router admin", address: "192.168.1.1", method: .https, port: 443)
+        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: admin, latencyMilliseconds: 10))
+        let detected = DefaultGatewayDetector.gatewayHost(address: admin.address)
+
+        model.presentDetectedGatewayDraft(detected)
+
+        XCTAssertEqual(model.draftHost.id, detected.id)
+        XCTAssertNotEqual(model.draftHost.id, admin.id)
+        XCTAssertEqual(model.snapshot.hosts, [admin])
+    }
+
+    func testGatewayRefreshUpdatesUntouchedEndpointFieldsAndPreservesUserEdits() {
+        let previous = UserDefaults.standard.allowsLocalNetworkProbes
+        defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
+        let model = PingScopeModel()
+        let configured = DefaultGatewayDetector.gatewayHost(address: "192.168.1.1")
+        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: configured, latencyMilliseconds: 10))
+        model.loadDraft(from: configured)
+        model.draftHostName = "My router"
+        model.draftMethod = .tcp
+        model.draftPort = 8443
+        let detected = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+
+        model.syncDefaultGatewayHost(detected)
+
+        XCTAssertEqual(model.draftHostName, "My router")
+        XCTAssertEqual(model.draftHostAddress, detected.address)
+        XCTAssertEqual(model.draftMethod, .tcp)
+        XCTAssertEqual(model.draftPort, 8443)
+
+        model.loadDraft(from: configured)
+        model.draftHostAddress = "192.168.3.1"
+        model.draftNetworkTier = nil
+        model.syncDefaultGatewayHost(detected)
+        XCTAssertEqual(model.draftHostAddress, "192.168.3.1")
+        XCTAssertNil(model.draftNetworkTier)
     }
 
     func testStarlinkDetectionEnablesLocalNetworkForDetectedDish() {

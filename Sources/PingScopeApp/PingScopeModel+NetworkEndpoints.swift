@@ -195,12 +195,9 @@ extension PingScopeModel {
         // Deliberately no loadDraft for an in-progress edit of this host:
         // reloading would discard the user's unsaved draft. The detected
         // endpoint fields (address, method, port, tier) follow the resolver
-        // so Save cannot write stale values back.
-        if editingHostID == updated.id {
-            draftHostAddress = updated.address
-            draftMethod = updated.method
-            draftPort = Int(updated.port ?? updated.method.defaultPort ?? 0)
-            draftNetworkTier = updated.tier
+        // only while untouched, preserving intentional endpoint edits too.
+        if let existing {
+            updateGatewayDraftEndpoint(from: updated, replacing: existing)
         }
         performAutomaticHostMutation { runtime in
             // Decide inside the queued mutation: capturing isPrimary at
@@ -212,6 +209,23 @@ extension PingScopeModel {
                 await runtime.selectPrimaryHost(updated.id)
             }
         }
+    }
+
+    func updateGatewayDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {
+        guard editingHostID == previous.id else { return }
+        if draftHostAddress == previous.address {
+            draftHostAddress = updated.address
+        }
+        // Method and port form one endpoint; changing either preserves both.
+        if draftMethod == previous.method,
+           draftPort == Int(previous.port ?? previous.method.defaultPort ?? 0) {
+            draftMethod = updated.method
+            draftPort = Int(updated.port ?? updated.method.defaultPort ?? 0)
+        }
+        if draftNetworkTier == previous.tier {
+            draftNetworkTier = updated.tier
+        }
+        invalidateDraftTest()
     }
 
     func ensureLocalNetworkProbesForSelectedLocalHost(_ snapshot: RuntimeSnapshot) {

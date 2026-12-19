@@ -1033,12 +1033,15 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             self.gatewayDetectionText = "No default gateway found"
             return
         }
-        var gatewayHost = host
-        if let existingHost = self.snapshot.hosts.first(where: {
-            $0.address == host.address || $0.displayName == host.displayName
-        }) {
-            gatewayHost.id = existingHost.id
-        }
+        let existingHost = snapshot.hosts.first { $0.displayName == host.displayName }
+            ?? snapshot.hosts.first {
+                $0.address == host.address && $0.method == host.method && $0.port == host.port
+            }
+        var gatewayHost = existingHost ?? host
+        gatewayHost.address = host.address
+        gatewayHost.method = host.method
+        gatewayHost.port = host.port
+        gatewayHost.tier = host.tier
         // Draft-only: the editor's Save adds the host, Cancel truly
         // cancels (previously the host was upserted immediately and
         // Cancel could not undo it). Don't clobber an unrelated
@@ -1051,7 +1054,12 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // action succeeded.
         if (self.editingHostID == nil && !self.isCreatingHost)
             || self.editingHostID == gatewayHost.id {
-            self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)
+            if let existingHost, editingHostID == existingHost.id {
+                updateGatewayDraftEndpoint(from: gatewayHost, replacing: existingHost)
+                pendingDraftEnablesLocalNetworkProbes = true
+            } else {
+                self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)
+            }
             self.gatewayDetectionText = "\(gatewayHost.address) detected — review and tap Save Host"
         } else {
             self.gatewayDetectionText = "\(gatewayHost.address) detected — save or cancel the open editor first"

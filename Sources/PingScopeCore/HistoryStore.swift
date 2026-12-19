@@ -483,8 +483,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     ) {
         self.queue = DispatchQueue(label: "PingScope.SQLiteHistoryStore.\(UUID().uuidString)", qos: .utility)
         self.url = url
-        // Clamp: zero/negative retention would wipe history on first prune.
-        self.retention = max(retention, .seconds(1))
+        // Invalid retention uses the normal default instead of wiping history
+        // on first prune. Explicit positive durations remain supported.
+        self.retention = retention > .zero ? retention : .days(7)
         self.logger = logger
         self.sqliteVariableNumberLimitOverride = sqliteVariableNumberLimitOverride
         self.transactionObserver = transactionObserver

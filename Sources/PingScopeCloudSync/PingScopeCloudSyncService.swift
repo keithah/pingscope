@@ -175,7 +175,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                 defaults.removeObject(forKey: Self.farFutureAnchorDefaultsKey)
                 farFutureAnchorsByID.removeAll()
             } catch {
-                DebugLog.write("CloudKit legacy host rejection import failed: \(error)")
+                DebugLog.write("CloudKit legacy host rejection import failed: \(cloudSyncErrorSummary(error))")
                 return false
             }
         }
@@ -264,7 +264,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             } catch {
                 // Do not overwrite an existing host when its rejection
                 // history cannot be checked or durably extended.
-                DebugLog.write("CloudKit host rejection storage unavailable: \(error)")
+                DebugLog.write("CloudKit host rejection storage unavailable: \(cloudSyncErrorSummary(error))")
                 return .distantPast
             }
         }
