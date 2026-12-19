@@ -75,6 +75,99 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await fixture.boundary.stop()
     }
 
+    func testRuntimeApplyFailureAutomaticallyReplaysThroughCoordinatorRecovery() async throws {
+        let stateKey = "CloudSyncRuntimeReplay.\(UUID().uuidString)"
+        defer { PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey) }
+        let attempts = LockedCounter()
+        let fixture = makeRealBoundaryFixture(stateKey: stateKey, onRemoteChanges: { _, _ in
+            attempts.increment()
+            if attempts.value() == 1 { throw CloudSyncBoundaryError.remoteApplyFailed }
+        })
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
+        let recovered = AsyncFirstResult<Bool>()
+        await coordinator.setRecoveryHandler { await recovered.finish(true) }
+        await coordinator.setEnabled(true)
+        let currentDelegate = await fixture.host.latestDelegate()
+        let original = try XCTUnwrap(currentDelegate)
+        let checkpoint = Data("last applied runtime token".utf8)
+        UserDefaults.standard.set(checkpoint, forKey: stateKey)
+        fixture.host.setFetchHook { delegate in
+            XCTAssertEqual(delegate.restoredStateData(), checkpoint)
+            delegate.beginFetchCheckpoint()
+            await delegate.applyRemoteChanges(records: [], deletions: [])
+            await delegate.finishFetchCheckpoint(succeeded: true)
+        }
+
+        let applied = await original.applyRemoteChanges(records: [], deletions: [])
+        XCTAssertFalse(applied)
+        await original.setActive(false)
+        let outcome = await TimeoutRace.run(.seconds(3)) { try await recovered.value() }
+
+        guard case .success(true) = outcome else {
+            await coordinator.setEnabled(false)
+            return XCTFail("runtime failure must request coordinator recovery without a user toggle")
+        }
+        let status = await coordinator.status
+        XCTAssertEqual(status, .idle)
+        XCTAssertEqual(attempts.value(), 2)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        await coordinator.setEnabled(false)
+    }
+
+    func testRuntimeApplyRecoveryDoesNotRestartAfterOptOut() async throws {
+        let stateKey = "CloudSyncReplayOptOut.\(UUID().uuidString)"
+        defer { PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey) }
+        let fixture = makeRealBoundaryFixture(stateKey: stateKey, onRemoteChanges: { _, _ in
+            throw CloudSyncBoundaryError.remoteApplyFailed
+        })
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
+        await coordinator.setEnabled(true)
+        let currentDelegate = await fixture.host.latestDelegate()
+        let original = try XCTUnwrap(currentDelegate)
+        await original.applyRemoteChanges(records: [], deletions: [])
+
+        await coordinator.setEnabled(false)
+        try await Task.sleep(for: .milliseconds(1_100))
+
+        let status = await coordinator.status
+        XCTAssertEqual(status, .off)
+        let events = await fixture.host.events()
+        XCTAssertEqual(events.filter { if case .createEngine = $0 { return true }; return false }.count, 1)
+    }
+
+    func testPersistentRuntimeApplyFailurePausesAfterOneRecoveryAttempt() async throws {
+        let stateKey = "CloudSyncPersistentReplayFailure.\(UUID().uuidString)"
+        defer { PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey) }
+        let attempts = LockedCounter()
+        let retried = AsyncFirstResult<Bool>()
+        let fixture = makeRealBoundaryFixture(stateKey: stateKey, onRemoteChanges: { _, _ in
+            attempts.increment()
+            if attempts.value() == 2 { await retried.finish(true) }
+            throw CloudSyncBoundaryError.remoteApplyFailed
+        })
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
+        await coordinator.setEnabled(true)
+        let currentDelegate = await fixture.host.latestDelegate()
+        let original = try XCTUnwrap(currentDelegate)
+        fixture.host.setFetchHook { delegate in
+            await delegate.applyRemoteChanges(records: [], deletions: [])
+            await delegate.finishFetchCheckpoint(succeeded: true)
+        }
+
+        await original.applyRemoteChanges(records: [], deletions: [])
+        let outcome = await TimeoutRace.run(.seconds(3)) { try await retried.value() }
+        guard case .success(true) = outcome else {
+            await coordinator.setEnabled(false)
+            return XCTFail("runtime failure should receive one automatic retry")
+        }
+        try await Task.sleep(for: .milliseconds(1_100))
+        let status = await coordinator.status
+        XCTAssertEqual(status, .failed("remoteApplyFailed"))
+        XCTAssertEqual(attempts.value(), 2, "persistent storage failure must not spin engine restarts")
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        await coordinator.setEnabled(false)
+    }
+
     func testRemoteSamplesFilterPendingTombstonesAndReconcileDeletionsDuringApply() async throws {
         let history = TombstoneReceiverHistoryStore()
         let suite = "CloudSyncTombstoneApply.\(UUID().uuidString)"

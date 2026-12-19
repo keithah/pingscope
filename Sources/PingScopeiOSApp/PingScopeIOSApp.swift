@@ -779,28 +779,23 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     func refreshWidgetConfiguration() async {
         // Bounded: this runs at the front of a foreground lifecycle op; a
-        // hung WidgetCenter callback must not wedge the FIFO lane. The
-        // deadline finishes unconditionally (so race.value() can never hang)
-        // and is cancelled/joined once the race is decided, so a fast
-        // callback doesn't leave the sleeper parked for the full window.
-        let race = AsyncFirstResult<Bool>()
-        let deadline = Task {
-            try? await Task.sleep(for: .seconds(2))
-            await race.finish(false)
-        }
-        WidgetCenter.shared.getCurrentConfigurations { result in
-            switch result {
-            case let .success(configurations):
-                Task { await race.finish(!configurations.isEmpty) }
-            case .failure:
-                Task { await race.finish(false) }
+        // hung WidgetCenter callback must not wedge the FIFO lane. A timeout,
+        // cancellation, or API failure leaves the last known answer intact.
+        let outcome = await TimeoutRace.run(.seconds(2)) {
+            let result = AsyncFirstResult<Bool?>()
+            WidgetCenter.shared.getCurrentConfigurations { configurations in
+                switch configurations {
+                case let .success(configurations):
+                    Task { await result.finish(!configurations.isEmpty) }
+                case .failure:
+                    Task { await result.finish(nil) }
+                }
             }
+            return try await result.value()
         }
-        if let configured = try? await race.value() {
+        if case let .success(configured?) = outcome {
             hasConfiguredWidget = configured
         }
-        deadline.cancel()
-        await deadline.value
     }
 
     func dismissHistoryExportError() {

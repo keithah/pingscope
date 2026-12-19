@@ -401,6 +401,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
     private var isHandlingAccountChange = false
     private var hasPendingAccountChange = false
+    private var hasCompletedStartup = false
+    private var remoteApplyRecoveryTask: Task<Void, Never>?
 
     public init(
         containerIdentifier: String = PingScopeCloudKitModel.containerIdentifier,
@@ -446,6 +448,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
 
     public func start() async throws {
         guard engineHandle == nil else { return }
+        hasCompletedStartup = false
         try engineHost.prepareResources()
         resourcesInitialized = true
         let delegate = ensureDelegate()
@@ -503,6 +506,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             guard self.engineHandle == engineHandle, await delegate.isActive() else {
                 throw CloudSyncBoundaryError.inactive
             }
+            hasCompletedStartup = true
             DebugLog.write("CloudKit engine startup finished fetching changes")
         } catch {
             DebugLog.write("CloudKit engine startup failed: \(cloudSyncErrorSummary(error))")
@@ -519,6 +523,9 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     }
 
     public func stop() async {
+        hasCompletedStartup = false
+        remoteApplyRecoveryTask?.cancel()
+        remoteApplyRecoveryTask = nil
         guard resourcesInitialized || subscriptionTeardownPending else { return }
         let completedDeferredCancellation: Bool
         if let delegate {
@@ -615,10 +622,35 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             onAccountChange: { [weak self] in
                 Task.detached { await self?.accountDidChange() }
             },
+            onRemoteApplyFailure: { [weak self] source in
+                Task.detached { await self?.scheduleRemoteApplyRecovery(from: source) }
+            },
             cancelSyncEngine: cancelSyncEngine
         )
         self.delegate = delegate
         return delegate
+    }
+
+    private func scheduleRemoteApplyRecovery(from source: PingScopeCKSyncEngineDelegate) {
+        guard delegate === source, hasCompletedStartup,
+              accountChangeHandler != nil, remoteApplyRecoveryTask == nil else { return }
+        // Startup failures already surface through start(). A runtime failure
+        // gets one deferred recovery; if its new startup also fails, the
+        // coordinator reports that failure instead of creating a retry loop.
+        hasCompletedStartup = false
+        remoteApplyRecoveryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            await self?.recoverAfterRemoteApplyFailure(from: source)
+        }
+    }
+
+    private func recoverAfterRemoteApplyFailure(from source: PingScopeCKSyncEngineDelegate) async {
+        guard delegate === source, !Task.isCancelled else { return }
+        remoteApplyRecoveryTask = nil
+        // Reuse the coordinator's authorized stop/revalidate/start sequence,
+        // but do not call accountDidChange(): this is the same account and its
+        // pre-fetch checkpoint must survive for replay.
+        await accountChangeHandler?()
     }
 
     private func accountDidChange() async {
@@ -819,12 +851,14 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     private let stateKey: String
     private let onRemoteChanges: CKSyncEngineBoundary.RemoteChangeHandler
     private let onAccountChange: @Sendable () -> Void
+    private let onRemoteApplyFailure: @Sendable (PingScopeCKSyncEngineDelegate) -> Void
     private let cancelSyncEngine: CKSyncEngineBoundary.SyncEngineCancellation
 
     init(
         stateKey: String,
         onRemoteChanges: @escaping CKSyncEngineBoundary.RemoteChangeHandler,
         onAccountChange: @escaping @Sendable () -> Void,
+        onRemoteApplyFailure: @escaping @Sendable (PingScopeCKSyncEngineDelegate) -> Void = { _ in },
         cancelSyncEngine: @escaping CKSyncEngineBoundary.SyncEngineCancellation = {
             await $0.cancelOperations()
         }
@@ -832,6 +866,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         self.stateKey = stateKey
         self.onRemoteChanges = onRemoteChanges
         self.onAccountChange = onAccountChange
+        self.onRemoteApplyFailure = onRemoteApplyFailure
         self.cancelSyncEngine = cancelSyncEngine
     }
 
@@ -882,6 +917,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         } catch {
             await state.recordRemoteApplyFailure()
             DebugLog.write("CloudKit remote apply failed; checkpoint retained for replay: \(cloudSyncErrorSummary(error))")
+            onRemoteApplyFailure(self)
             return false
         }
     }
