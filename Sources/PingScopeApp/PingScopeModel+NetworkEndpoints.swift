@@ -182,7 +182,6 @@ extension PingScopeModel {
         updated.tier = resolvedHost.tier
         updated.method = resolvedHost.method
         updated.port = resolvedHost.port
-        allowsLocalNetworkProbes = true
         if let existing, existing == updated {
             return
         }

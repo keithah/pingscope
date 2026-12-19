@@ -350,7 +350,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             farFutureAnchorsByID[id] = nil
         }
         persist()
-        for id in deletionIDs { try? await metadataStore?.removeRejectedHostVersions(hostID: id) }
+        for id in deletionIDs { await removeRejectedHostVersions(for: id) }
     }
 
     func confirmDeletion(_ id: UUID) async {
@@ -360,7 +360,15 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         remoteAcceptedAtByID[id] = Date()
         farFutureAnchorsByID[id] = nil
         persist()
-        try? await metadataStore?.removeRejectedHostVersions(hostID: id)
+        await removeRejectedHostVersions(for: id)
+    }
+
+    private func removeRejectedHostVersions(for id: UUID) async {
+        do {
+            try await metadataStore?.removeRejectedHostVersions(hostID: id)
+        } catch {
+            DebugLog.write("CloudKit host rejection cleanup failed: \(cloudSyncErrorSummary(error))")
+        }
     }
 
     func pendingSampleDeletions() -> Set<UUID> { pendingSampleDeletionIDs }

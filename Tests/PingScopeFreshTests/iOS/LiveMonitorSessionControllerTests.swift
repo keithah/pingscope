@@ -1979,6 +1979,67 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(legacyDefaults.data(forKey: SharedHostStoreKeys.current), undecodable)
     }
 
+    func testIOSHostStoreKeepsFallbackIDsAcrossLaunchesWithoutOverwritingUnreadableData() throws {
+        for legacyIsUnreadable in [true, false] {
+            let sharedSuite = "PingScopeFallbackShared.\(UUID().uuidString)"
+            let legacySuite = "PingScopeFallbackLegacy.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+            let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+            defer {
+                defaults.removePersistentDomain(forName: sharedSuite)
+                legacy.removePersistentDomain(forName: legacySuite)
+            }
+            let unreadable = Data("future host envelope".utf8)
+            (legacyIsUnreadable ? legacy : defaults).set(unreadable, forKey: SharedHostStoreKeys.current)
+            let firstDefault = HostConfig(displayName: "Default", address: "1.1.1.1")
+            var nextDefault = firstDefault
+            nextDefault.id = UUID()
+            let first = PingScopeIOSHostStore(
+                defaults: defaults, defaultHosts: [firstDefault], migratesFromStandard: true, legacyDefaults: legacy
+            ).load()
+            let nextStore = PingScopeIOSHostStore(
+                defaults: defaults, defaultHosts: [nextDefault], migratesFromStandard: true, legacyDefaults: legacy
+            )
+            XCTAssertEqual(nextStore.loadHostsReadOnly(), first.hosts)
+            XCTAssertEqual(nextStore.load().hosts, first.hosts)
+            XCTAssertEqual(
+                (legacyIsUnreadable ? legacy : defaults).data(forKey: SharedHostStoreKeys.current), unreadable
+            )
+            if legacyIsUnreadable { XCTAssertNil(defaults.data(forKey: SharedHostStoreKeys.current)) }
+        }
+    }
+
+    func testIOSHostStoreRetainsBothBackupFormatsUntilRecoveredHostsReadBack() throws {
+        for envelope in [true, false] {
+            let suite = "PingScopeRecoveryWriteFailure.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(DroppingHostWritesDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let seed = HostConfig.defaultInternet
+            try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS).save(
+                SharedHostStoreState(hosts: [seed], selectedHostID: seed.id)
+            )
+            let recovered = HostConfig(displayName: "Recovered", address: "recovered.example.com")
+            let backupKey = envelope
+                ? "PingScope.iOS.hostStore.legacyBackup.current"
+                : "PingScope.iOS.hostStore.legacyBackup.hosts"
+            let data = envelope
+                ? try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: [recovered], selectedHostID: recovered.id))
+                : try JSONEncoder().encode([recovered])
+            defaults.set(data, forKey: backupKey)
+            defaults.set(recovered.id.uuidString, forKey: "PingScope.iOS.hostStore.legacyBackup.selectedHostID")
+            defaults.dropsHostWrites = true
+            let store = PingScopeIOSHostStore(defaults: defaults, defaultHosts: [seed])
+
+            XCTAssertEqual(store.load().hosts, [seed])
+            XCTAssertEqual(defaults.data(forKey: backupKey), data)
+
+            defaults.dropsHostWrites = false
+            XCTAssertEqual(store.load().hosts, [recovered])
+            XCTAssertNil(defaults.data(forKey: backupKey))
+            XCTAssertEqual(store.loadHostsReadOnly(), [recovered])
+        }
+    }
+
     func testIOSHostStoreRecoversLegacyBackupWithFreshDefaultHostIDsOnLaterLaunch() throws {
         let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
         let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"
@@ -5015,5 +5076,17 @@ private actor IOSAllHostsCompletion {
 
     func markComplete() {
         isComplete = true
+    }
+}
+
+private final class DroppingHostWritesDefaults: UserDefaults, @unchecked Sendable {
+    var dropsHostWrites = false
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        if dropsHostWrites,
+           [SharedHostStoreKeys.current, SharedHostStoreKeys.iOSHosts, SharedHostStoreKeys.iOSSelectedHostID].contains(defaultName) {
+            return
+        }
+        super.set(value, forKey: defaultName)
     }
 }
