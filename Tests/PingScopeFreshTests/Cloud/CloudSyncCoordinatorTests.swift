@@ -27,7 +27,30 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(counts.failedDeletions, 0)
     }
 
-    func testBoundaryRequiresConfirmationForEveryRequestedDeletion() async throws {
+    func testDeleteConfirmationRetainsPositiveIDsWhenPeerFails() async {
+        let state = PingScopeCKSyncEngineDelegateState()
+        let ids = (0..<3).map { _ in
+            CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        }
+        await state.setActive(true)
+        await state.prepare(records: [], deletions: ids)
+        await state.recordDeleteSuccess([ids[0]])
+        await state.recordDeleteFailures([
+            ids[1]: CKError(.unknownItem),
+            ids[2]: CKError(.permissionFailure)
+        ])
+
+        let confirmation = await state.consumeDeleteConfirmation(for: ids)
+
+        XCTAssertEqual(confirmation.confirmedIDs, Set(ids.prefix(2)))
+        XCTAssertEqual(confirmation.failure?.code, .permissionFailure)
+        XCTAssertFalse(confirmation.allConfirmed)
+        let consumedAgain = await state.consumeDeleteConfirmation(for: ids)
+        XCTAssertTrue(consumedAgain.confirmedIDs.isEmpty, "a later attempt cannot reuse old acknowledgements")
+        XCTAssertNil(consumedAgain.failure)
+    }
+
+    func testBoundaryReturnsOnlyIndividuallyConfirmedDeletions() async throws {
         let fixture = makeRealBoundaryFixture()
         defer { PingScopeCKSyncEngineDelegate.clearPersistedState(for: fixture.stateKey) }
         try await fixture.boundary.start()
@@ -37,17 +60,39 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         fixture.host.setSendHook { delegate in
             await delegate.recordDeleteSuccess([ids[0]])
         }
-        do {
-            _ = try await fixture.boundary.upload(records: [], deletions: ids)
-            XCTFail("one confirmed deletion cannot acknowledge a different unconfirmed tombstone")
-        } catch {
-            // Retaining the batch is safe; the next drain can retry both IDs.
-            XCTAssertEqual(error as? CloudSyncBoundaryError, .unconfirmedDeletions)
-        }
+        let partial = try await fixture.boundary.upload(records: [], deletions: ids)
+        XCTAssertEqual(partial.requestedRecordIDs, Set(ids))
+        XCTAssertEqual(partial.confirmedRecordIDs, [ids[0]])
+        XCTAssertFalse(partial.allRecordsConfirmed, "one confirmed deletion cannot acknowledge another tombstone")
         fixture.host.setSendHook { delegate in
             await delegate.recordDeleteSuccess(ids)
         }
-        _ = try await fixture.boundary.upload(records: [], deletions: ids)
+        let complete = try await fixture.boundary.upload(records: [], deletions: ids)
+        XCTAssertEqual(complete.confirmedRecordIDs, Set(ids))
+        XCTAssertTrue(complete.allRecordsConfirmed)
+        await fixture.boundary.stop()
+    }
+
+    func testPartialDeletionConfirmationPreservesSampleSaveResults() async throws {
+        let samples = (0..<2).map { _ in PingResult.success(hostID: UUID(), latency: .milliseconds(1)) }
+        let records = samples.map { PingSampleRecordMapper.record(from: $0) }
+        let fixture = makeRealBoundaryFixture(failedRecordSaveIDs: [records[1].recordID])
+        defer { PingScopeCKSyncEngineDelegate.clearPersistedState(for: fixture.stateKey) }
+        try await fixture.boundary.start()
+        let deletions = (0..<2).map { _ in
+            CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        }
+        fixture.host.setSendHook { delegate in
+            await delegate.recordDeleteSuccess([deletions[0]])
+        }
+
+        let confirmation = try await fixture.boundary.upload(records: records, deletions: deletions)
+
+        XCTAssertEqual(confirmation.requestedRecordIDs, Set(records.map(\.recordID) + deletions))
+        XCTAssertEqual(confirmation.confirmedRecordIDs, [records[0].recordID, deletions[0]])
+        XCTAssertEqual(Set(confirmation.failedRecordSaveErrors.keys), [records[1].recordID])
+        XCTAssertEqual(confirmation.failedRecordSaveErrors[records[1].recordID]?.code, .networkFailure)
+        XCTAssertFalse(confirmation.allRecordsConfirmed)
         await fixture.boundary.stop()
     }
 
@@ -2411,6 +2456,130 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await restoredService.setEnabled(false, hosts: [])
     }
 
+    func testStartupFetchPreservesNewerLocalEditReservedBehindInFlightUpload() async throws {
+        let suite = "CloudSyncQueuedLocalEditRestart.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let original = HostConfig(displayName: "Accepted", address: "original.example")
+        let earlierEdit = HostConfig(id: original.id, displayName: "Earlier upload", address: original.address)
+        let peerEdit = HostConfig(id: original.id, displayName: "Peer edit", address: original.address)
+        let latestEdit = HostConfig(id: original.id, displayName: "Latest durable local edit", address: original.address)
+        let firstHostStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        try firstHostStore.save(SharedHostStoreState(hosts: [original]))
+        let firstBoundary = RecordingCloudSyncBoundary(failingUploadAttempts: [2])
+        let firstService = PingScopeCloudSyncService(
+            historyStore: InMemoryHistoryStore(), hostStore: firstHostStore,
+            boundary: firstBoundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        addTeardownBlock {
+            let stopped = await TimeoutRace.run(.seconds(3)) {
+                await firstService.setEnabled(false, hosts: [])
+                return true
+            }
+            guard case .success(true) = stopped else {
+                return XCTFail("first service cleanup must finish")
+            }
+        }
+        await firstService.setEnabled(true, hosts: [original])
+
+        let earlierModifiedAt = Date().addingTimeInterval(3_600)
+        let peerModifiedAt = earlierModifiedAt.addingTimeInterval(1)
+        let latestModifiedAt = peerModifiedAt.addingTimeInterval(1)
+        let uploadGate = DeferredCancellationGate()
+        addTeardownBlock { await uploadGate.release() }
+        await firstBoundary.setUploadHandler { await uploadGate.run() }
+        try firstHostStore.save(SharedHostStoreState(hosts: [earlierEdit]))
+        let earlierUpload = Task {
+            await firstService.uploadHosts([earlierEdit], modifiedAt: earlierModifiedAt)
+        }
+        defer { earlierUpload.cancel() }
+        try await waitUntil { await uploadGate.hasStarted() }
+        guard await uploadGate.hasStarted() else { return }
+
+        // The app persists C and reserves it before waiting for the earlier
+        // upload. The peer's B is newer than that held upload, but older than C.
+        try firstHostStore.save(SharedHostStoreState(hosts: [latestEdit]))
+        let reserved = await TimeoutRace.run(.seconds(3)) {
+            await firstService.reserveHostEdits([latestEdit], modifiedAt: latestModifiedAt)
+            return true
+        }
+        guard case .success(true) = reserved else {
+            return XCTFail("reservation must finish while the earlier upload is held")
+        }
+        let latestUpload = Task {
+            let earlier = await TimeoutRace.run(.seconds(3)) { await earlierUpload.value }
+            guard case .success = earlier, !Task.isCancelled else { return false }
+            return await firstService.uploadHosts([latestEdit], modifiedAt: latestModifiedAt)
+        }
+        defer { latestUpload.cancel() }
+        let uploadAttempts = await firstBoundary.uploadAttemptCount()
+        XCTAssertEqual(uploadAttempts, 2, "reservation must not start a network upload")
+        let persistedRegistry = CloudSyncHostVersionRegistry(suiteName: suite)
+        let acknowledgedConfig = await persistedRegistry.config(for: original.id)
+        XCTAssertEqual(acknowledgedConfig, original, "reservation must not acknowledge the queued local edit")
+
+        // Model quitting while C is still behind the earlier upload. Neither
+        // pending edit gets an acknowledgement, and C never reaches uploadHosts.
+        latestUpload.cancel()
+        let stopped = await TimeoutRace.run(.seconds(3)) {
+            await firstService.setEnabled(false, hosts: [])
+            return true
+        }
+        guard case .success(true) = stopped else {
+            return XCTFail("stopping must not wait for the held upload")
+        }
+        await uploadGate.release()
+        let earlierOutcome = await TimeoutRace.run(.seconds(3)) { await earlierUpload.value }
+        let latestOutcome = await TimeoutRace.run(.seconds(3)) { await latestUpload.value }
+        guard case .success(false) = earlierOutcome else {
+            return XCTFail("the earlier upload must finish without an acknowledgement")
+        }
+        guard case .success(false) = latestOutcome else {
+            return XCTFail("the cancelled queued upload must finish without sending")
+        }
+
+        // Recreate both persistence consumers before the startup fetch of B.
+        let restoredHosts = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit])
+        let restoredBoundary = RecordingCloudSyncBoundary(failingUploadAttempts: [])
+        let restoredService = PingScopeCloudSyncService(
+            historyStore: InMemoryHistoryStore(), hostStore: restoredHosts,
+            boundary: restoredBoundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        addTeardownBlock {
+            let stopped = await TimeoutRace.run(.seconds(3)) {
+                await restoredService.setEnabled(false, hosts: [])
+                return true
+            }
+            guard case .success(true) = stopped else {
+                return XCTFail("restored service cleanup must finish")
+            }
+        }
+        let olderServerRecord = try MonitoredHostRecordMapper.record(from: peerEdit, modifiedAt: peerModifiedAt)
+        await restoredBoundary.setStartHandler { [weak restoredService] in
+            _ = await restoredService?.applyRemoteChanges(records: [olderServerRecord])
+        }
+
+        await restoredService.setEnabled(true, hosts: [latestEdit])
+
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit], "startup fetch must not erase a newer durable local edit")
+        let uploadedVersions = await restoredBoundary.uploadedHostVersions()
+        let uploaded = try XCTUnwrap(uploadedVersions.last)
+        XCTAssertEqual(uploaded.config, latestEdit)
+        XCTAssertGreaterThan(uploaded.modifiedAt, latestModifiedAt)
+
+        var newerPeerEdit = original
+        newerPeerEdit.displayName = "Newer peer edit"
+        let newerRecord = try MonitoredHostRecordMapper.record(
+            from: newerPeerEdit, modifiedAt: uploaded.modifiedAt.addingTimeInterval(1)
+        )
+        let appliedNewer = await restoredService.applyRemoteChanges(records: [newerRecord])
+        XCTAssertTrue(appliedNewer)
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [newerPeerEdit], "a genuinely newer peer version must still win")
+    }
+
     func testPoisonedFutureRemoteCannotBlockLaterSaneEditOrOverwriteIt() async throws {
         let id = UUID()
         let poisoned = HostConfig(id: id, displayName: "Poison", address: "poison.example")
@@ -2450,10 +2619,12 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let host = HostConfig(displayName: "Local", address: "local.example")
         let poisoned = HostConfig(id: host.id, displayName: "Poisoned", address: "poisoned.example")
         let sane = HostConfig(id: host.id, displayName: "Sane", address: "sane.example")
-        let fixture = makeServiceFixture(hosts: [host])
+        let clock = LockedCloudReceiverClock()
+        let fixture = makeServiceFixture(hosts: [host], receiverNow: { clock.now() })
         defer { fixture.cleanup() }
         await fixture.service.setEnabled(true, hosts: [host])
         let received = Date()
+        clock.set(received)
         let record = try MonitoredHostRecordMapper.record(
             from: poisoned,
             modifiedAt: received.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew + 1)
@@ -2465,7 +2636,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         ])
         XCTAssertEqual(fixture.hostStore.load().state?.hosts, [sane])
 
-        try await Task.sleep(for: .milliseconds(1_200))
+        clock.set(received.addingTimeInterval(2))
         await fixture.service.applyRemoteChanges(records: [record])
         XCTAssertEqual(fixture.hostStore.load().state?.hosts, [sane])
         await fixture.service.setEnabled(false, hosts: [])
@@ -2871,7 +3042,7 @@ private actor ThrowingAvailabilityCloudSyncBoundary: CloudSyncEngineBoundary {
         records: [CKRecord],
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
-        CloudSyncUploadConfirmation(confirming: records)
+        CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func startCallCount() -> Int { starts }
@@ -2895,7 +3066,8 @@ private func makeServiceFixture(
     failingUploadAttempts: Set<Int> = [],
     unknownItemUploadAttempts: Set<Int> = [],
     hostStore suppliedHostStore: LockedSharedHostStore? = nil,
-    suiteName suppliedSuiteName: String? = nil
+    suiteName suppliedSuiteName: String? = nil,
+    receiverNow: @escaping @Sendable () -> Date = { Date() }
 ) -> CloudSyncServiceFixture {
     let suiteName = suppliedSuiteName ?? "CloudSyncServiceTests-\(UUID().uuidString)"
     let hostStore = suppliedHostStore ?? LockedSharedHostStore(state: SharedHostStoreState(hosts: hosts))
@@ -2908,7 +3080,8 @@ private func makeServiceFixture(
         hostStore: hostStore,
         boundary: boundary,
         recordBuilder: DefaultCloudSyncRecordBuilder(),
-        registrySuiteName: suiteName
+        registrySuiteName: suiteName,
+        receiverNow: receiverNow
     )
     return CloudSyncServiceFixture(
         service: service,
@@ -2916,6 +3089,14 @@ private func makeServiceFixture(
         hostStore: hostStore,
         suiteName: suiteName
     )
+}
+
+private final class LockedCloudReceiverClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date = Date()
+
+    func now() -> Date { lock.withLock { date } }
+    func set(_ date: Date) { lock.withLock { self.date = date } }
 }
 
 private final class LockedSharedHostStore: SharedHostStoring, @unchecked Sendable {
@@ -3120,7 +3301,7 @@ private actor GatedCloudSyncBoundary: CloudSyncEngineBoundary {
         let sampleIDs = records
             .filter { $0.recordType == PingScopeCloudKitModel.RecordType.pingSample }
             .compactMap { UUID(uuidString: $0.recordID.recordName) }
-        guard !sampleIDs.isEmpty else { return CloudSyncUploadConfirmation(confirming: records) }
+        guard !sampleIDs.isEmpty else { return CloudSyncUploadConfirmation(confirming: records, deletions: deletions) }
         sampleAttempts += 1
         activeSampleUploads += 1
         maximumActiveSampleUploads = max(maximumActiveSampleUploads, activeSampleUploads)
@@ -3136,7 +3317,7 @@ private actor GatedCloudSyncBoundary: CloudSyncEngineBoundary {
                   failedSampleSaveIDs.contains(id) else { return nil }
             return record.recordID
         })
-        let requestedRecordIDs = Set(records.map(\.recordID))
+        let requestedRecordIDs = Set(records.map(\.recordID) + deletions)
         return CloudSyncUploadConfirmation(
             requestedRecordIDs: requestedRecordIDs,
             confirmedRecordIDs: requestedRecordIDs.subtracting(failedRecordIDs),
@@ -3205,6 +3386,7 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
     private var successfulDeletions: [[CKRecord.ID]] = []
     private var attemptedDeletions: [[CKRecord.ID]] = []
     private var startHandler: (@Sendable () async -> Void)?
+    private var uploadHandler: (@Sendable () async -> Void)?
 
     init(
         failingUploadAttempts: Set<Int>,
@@ -3222,12 +3404,17 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
         startHandler = handler
     }
 
+    func setUploadHandler(_ handler: @escaping @Sendable () async -> Void) {
+        uploadHandler = handler
+    }
+
     func upload(
         records: [CKRecord],
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
         attemptCount += 1
         attemptedDeletions.append(deletions)
+        await uploadHandler?()
         if failingUploadAttempts.contains(attemptCount) {
             throw RecordingCloudSyncBoundaryError.transient
         }
@@ -3236,7 +3423,7 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
         }
         successfulUploads.append(records)
         successfulDeletions.append(deletions)
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func resetUploads() {
@@ -3246,6 +3433,7 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
     }
 
     func uploadCallCount() -> Int { successfulUploads.count }
+    func uploadAttemptCount() -> Int { attemptCount }
 
     func uploadedHostVersions() -> [CloudSyncHostVersion] {
         successfulUploads.flatMap { records in
@@ -3460,7 +3648,7 @@ private actor AccountChangingCloudSyncBoundary: CloudSyncEngineBoundary {
     ) async throws -> CloudSyncUploadConfirmation {
         guard isActive else { throw AccountChangingCloudSyncBoundaryError.inactive }
         uploadedRecordCount += records.count
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func stats() -> (startCount: Int, stopCount: Int, uploadedRecordCount: Int) {
@@ -3773,7 +3961,7 @@ private actor FakeCloudSyncBoundary: CloudSyncEngineBoundary {
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
         uploadedRecordCount += records.count
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func stats() -> (
@@ -3815,7 +4003,7 @@ private actor SuspendingCloudSyncBoundary: CloudSyncEngineBoundary {
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
         uploads += 1
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
     func stopCount() -> Int { stops }
     func uploadCount() -> Int { uploads }
@@ -3843,7 +4031,7 @@ private actor GatedInFlightUploadBoundary: CloudSyncEngineBoundary {
         uploadStartWaiters.removeAll()
         waiters.forEach { $0.resume() }
         await withCheckedContinuation { uploadContinuation = $0 }
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func waitForUploadStart() async {
@@ -3882,7 +4070,7 @@ private actor LifecycleRecordingBoundary: CloudSyncEngineBoundary {
     ) async throws -> CloudSyncUploadConfirmation {
         _ = deletions
         uploads += 1
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func emitAccountChange(availability: CloudSyncAccountAvailability) async {
@@ -3976,7 +4164,7 @@ private actor GatedLifecycleBoundary: CloudSyncEngineBoundary {
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
         _ = deletions
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func suspendHandlerClear() { shouldSuspendHandlerClear = true }
@@ -4089,7 +4277,7 @@ private actor GatedStartupBoundary: CloudSyncEngineBoundary {
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
         _ = deletions
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func emitAccountChange() async {

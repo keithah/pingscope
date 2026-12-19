@@ -99,6 +99,7 @@ public actor PingScopeIOSNotificationEngine {
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
+    private var hostLifetimeByID: [UUID: UUID]
     /// Decisions with a schedule currently in flight. Commit happens after
     /// scheduling, so an overlapping ingest could otherwise generate and
     /// schedule the same transition twice before the first commits.
@@ -115,6 +116,7 @@ public actor PingScopeIOSNotificationEngine {
         self.decisionEngine = AlertDecisionEngine(rules: rules)
         self.hosts = sanitizedHosts
         self.hostByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
+        self.hostLifetimeByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, UUID()) })
         self.includesAllHosts = includesAllHosts
     }
 
@@ -141,6 +143,10 @@ public actor PingScopeIOSNotificationEngine {
     public func update(hosts: [HostConfig], includesAllHosts: Bool) {
         let sanitizedHosts = HostConfig.sanitizedHosts(hosts)
         let activeHostIDs = Set(sanitizedHosts.map(\.id))
+        let previousLifetimes = hostLifetimeByID
+        hostLifetimeByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map {
+            ($0.id, previousLifetimes[$0.id] ?? UUID())
+        })
         self.hosts = sanitizedHosts
         self.hostByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
         self.includesAllHosts = includesAllHosts
@@ -176,13 +182,17 @@ public actor PingScopeIOSNotificationEngine {
         }
 
         if let transitionCandidate {
-            let pendingKey = String(describing: transitionCandidate.decision)
+            guard let hostLifetime = hostLifetimeByID[result.hostID] else { return }
+            let pendingKey = "\(hostLifetime):\(String(describing: transitionCandidate.decision))"
             guard !pendingScheduleKeys.contains(pendingKey) else { return }
             pendingScheduleKeys.insert(pendingKey)
             defer { pendingScheduleKeys.remove(pendingKey) }
             // Commit only after successful scheduling: committing first
             // would burn the cooldown for a notification that never landed.
-            if await schedule(transitionCandidate.decision) {
+            // Removal may prune this host while scheduling suspends. Its old
+            // delivery must not recreate the cooldown after a same-ID re-add.
+            // Unrelated host or scope changes preserve this host's lifetime.
+            if await schedule(transitionCandidate.decision), hostLifetimeByID[result.hostID] == hostLifetime {
                 decisionEngine.commit(transitionCandidate)
             }
         }

@@ -212,16 +212,14 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         let poisoned = Date().addingTimeInterval(60 * 60 * 24 * 365).timeIntervalSince1970
         defaults.set([host.id.uuidString: poisoned], forKey: "PingScope.CloudSync.HostModifiedAt")
 
+        let beforeLoad = Date()
         let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let afterLoad = Date()
         let storedValue = await registry.modifiedAt(for: host.id)
         let stored = try XCTUnwrap(storedValue)
 
-        XCTAssertLessThanOrEqual(
-            stored.timeIntervalSinceNow,
-            1,
-            "a stored timestamp a year ahead must be repaired to the load time"
-        )
-        XCTAssertGreaterThanOrEqual(stored.timeIntervalSinceNow, -1)
+        XCTAssertGreaterThanOrEqual(stored, beforeLoad)
+        XCTAssertLessThanOrEqual(stored, afterLoad, "a stored timestamp a year ahead must be repaired to the load time")
         // And the local edit uploads: nothing was accepted this launch, so
         // no accept-time guard can hold it back.
         let versions = await registry.changedVersions(for: [host], modifiedAt: Date())
@@ -233,14 +231,15 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
         let remote = HostConfig(id: UUID(), displayName: "Remote DNS", address: "1.1.1.1")
+        let peerTimestamp = Date().addingTimeInterval(3_600)
         await registry.applyBatch(
-            [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(3_600))],
+            [CloudSyncHostVersion(config: remote, modifiedAt: peerTimestamp)],
             confirmingDeletions: []
         )
         let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName)
         let reloadedOptional = await reloaded.modifiedAt(for: remote.id)
         let reloadedValue = try XCTUnwrap(reloadedOptional)
-        XCTAssertEqual(reloadedValue.timeIntervalSinceNow, 3_600, accuracy: 5)
+        XCTAssertEqual(reloadedValue.timeIntervalSince1970, peerTimestamp.timeIntervalSince1970, accuracy: 0.000_001)
     }
 
     func testFarFutureRemoteTimestampIsRepairedAtAcceptance() async throws {
@@ -284,8 +283,9 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             XCTAssertEqual(stale.count, 1)
             XCTAssertGreaterThan(stale[0].modifiedAt, Date().addingTimeInterval(900))
 
+            let remoteModifiedAt = Date().addingTimeInterval(120)
             await registry.applyBatch(
-                [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(120))],
+                [CloudSyncHostVersion(config: remote, modifiedAt: remoteModifiedAt)],
                 confirmingDeletions: []
             )
             let current = await registry.filterStillCurrent(stale)
@@ -293,6 +293,11 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
                 current.isEmpty,
                 "the upload keeps its original queue time after the remote accept"
             )
+            await registry.recordIfNotSuperseded(stale)
+            let acknowledgedConfig = await registry.config(for: id)
+            let acknowledgedTimestamp = await registry.modifiedAt(for: id)
+            XCTAssertEqual(acknowledgedConfig, remote, "a late acknowledgement must retain the accepted remote edit")
+            XCTAssertEqual(acknowledgedTimestamp, remoteModifiedAt)
         }
     }
 

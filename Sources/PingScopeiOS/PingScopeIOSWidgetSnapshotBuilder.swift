@@ -17,14 +17,42 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         networkStatus: NetworkConnectivityStatus = .connected
     ) -> WidgetSnapshot {
         let hosts = HostConfig.sanitizedHosts(savedHosts).filter(\.isEnabled)
-        let liveByHostID = liveSnapshots.reduce(into: [UUID: LiveMonitorSessionSnapshot]()) {
-            if $0[$1.host.id] == nil { $0[$1.host.id] = $1 }
+        let hostsByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
+        var liveByHostID: [UUID: LiveMonitorSessionSnapshot] = [:]
+        var staleLiveHostIDs: Set<UUID> = []
+        for live in liveSnapshots {
+            guard let savedHost = hostsByID[live.host.id] else { continue }
+            guard live.host.hasSameProbeConfiguration(as: savedHost) else {
+                staleLiveHostIDs.insert(live.host.id)
+                continue
+            }
+            if liveByHostID[live.host.id] == nil { liveByHostID[live.host.id] = live }
         }
-        let cachedRowsByHostID = cachedRows.reduce(into: [UUID: PingScopeIOSHostRowSnapshot]()) {
-            if $0[$1.hostID] == nil { $0[$1.hostID] = $1 }
+        // History can span multiple endpoints for one saved UUID. Keep only
+        // samples whose recorded endpoint still matches, including for peers
+        // without a live snapshot. Mixed rows cannot prove their health came
+        // from that endpoint, but their matching samples remain usable.
+        var cachedRowsByHostID: [UUID: PingScopeIOSHostRowSnapshot] = [:]
+        var cachedRowSamplesByHostID: [UUID: [PingResult]] = [:]
+        for row in cachedRows {
+            guard let host = hostsByID[row.hostID] else { continue }
+            let matchingSamples = row.samples.filter { matchesEndpoint($0, host: host) }
+            if cachedRowSamplesByHostID[row.hostID] == nil, !matchingSamples.isEmpty {
+                cachedRowSamplesByHostID[row.hostID] = matchingSamples
+            }
+            guard !staleLiveHostIDs.contains(row.hostID),
+                  !matchingSamples.isEmpty,
+                  matchingSamples.count == row.samples.count,
+                  row.endpointCaption == "\(host.method.displayName) \(host.address)" else { continue }
+            if cachedRowsByHostID[row.hostID] == nil { cachedRowsByHostID[row.hostID] = row }
         }
-        let cachedSeriesByHostID = cachedSeries.reduce(into: [UUID: [PingResult]]()) {
-            if $0[$1.hostID] == nil { $0[$1.hostID] = $1.samples }
+        var cachedSeriesByHostID: [UUID: [PingResult]] = [:]
+        for series in cachedSeries {
+            guard let host = hostsByID[series.hostID] else { continue }
+            let matchingSamples = series.samples.filter { matchesEndpoint($0, host: host) }
+            if cachedSeriesByHostID[series.hostID] == nil, !matchingSamples.isEmpty {
+                cachedSeriesByHostID[series.hostID] = matchingSamples
+            }
         }
         let primaryHostID = rememberedPrimaryHostID.flatMap { candidate in
             hosts.contains { $0.id == candidate } ? candidate : nil
@@ -77,7 +105,7 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         }
         let samplesByHostID = hosts.reduce(into: [UUID: [PingResult]]()) { result, host in
             var samplesByID: [UUID: PingResult] = [:]
-            let cachedSamples = cachedSeriesByHostID[host.id] ?? cachedRowsByHostID[host.id]?.samples ?? []
+            let cachedSamples = cachedSeriesByHostID[host.id] ?? cachedRowSamplesByHostID[host.id] ?? []
             for sample in cachedSamples where sample.hostID == host.id {
                 samplesByID[sample.id] = sample
             }
@@ -131,5 +159,12 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
     private static func sampleOrdering(_ lhs: PingResult, _ rhs: PingResult) -> Bool {
         if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
         return lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    private static func matchesEndpoint(_ sample: PingResult, host: HostConfig) -> Bool {
+        sample.hostID == host.id
+            && sample.address == host.address
+            && sample.method == host.method
+            && sample.port == host.port
     }
 }

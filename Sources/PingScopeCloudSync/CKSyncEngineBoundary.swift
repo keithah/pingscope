@@ -648,11 +648,13 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         }
         let saves = await delegate.consumeSaveConfirmation(for: records.map(\.recordID))
         let deletes = await delegate.consumeDeleteConfirmation(for: deletions)
-        if let failure = deletes.failure {
-            throw failure
-        }
-        guard deletes.allConfirmed else { throw CloudSyncBoundaryError.unconfirmedDeletions }
-        return saves
+        // A failed or missing peer acknowledgement must not discard positive
+        // per-ID results. The caller retains and retries only unconfirmed IDs.
+        return CloudSyncUploadConfirmation(
+            requestedRecordIDs: saves.requestedRecordIDs.union(deletions),
+            confirmedRecordIDs: saves.confirmedRecordIDs.union(deletes.confirmedIDs),
+            failedRecordSaveErrors: saves.failedRecordSaveErrors
+        )
     }
 
     private func ensureDelegate() -> PingScopeCKSyncEngineDelegate {
@@ -879,9 +881,12 @@ actor PingScopeCKSyncEngineDelegateState {
         ids.lazy.compactMap { self.failedDeletions[$0] }.first
     }
 
-    func consumeDeleteConfirmation(for ids: [CKRecord.ID]) -> (allConfirmed: Bool, failure: CKError?) {
+    func consumeDeleteConfirmation(for ids: [CKRecord.ID]) -> (
+        allConfirmed: Bool, failure: CKError?, confirmedIDs: Set<CKRecord.ID>
+    ) {
         let requestedIDs = Set(ids)
-        let result = (requestedIDs.isSubset(of: confirmedDeletionIDs), deleteFailure(for: ids))
+        let confirmedIDs = confirmedDeletionIDs.intersection(requestedIDs)
+        let result = (requestedIDs.isSubset(of: confirmedIDs), deleteFailure(for: ids), confirmedIDs)
         awaitingDeletionIDs.subtract(requestedIDs)
         confirmedDeletionIDs.subtract(requestedIDs)
         for id in requestedIDs { failedDeletions[id] = nil }
@@ -1018,7 +1023,9 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         await state.remove(savedRecordIDs)
     }
     func deleteFailure(for ids: [CKRecord.ID]) async -> CKError? { await state.deleteFailure(for: ids) }
-    func consumeDeleteConfirmation(for ids: [CKRecord.ID]) async -> (allConfirmed: Bool, failure: CKError?) {
+    func consumeDeleteConfirmation(for ids: [CKRecord.ID]) async -> (
+        allConfirmed: Bool, failure: CKError?, confirmedIDs: Set<CKRecord.ID>
+    ) {
         await state.consumeDeleteConfirmation(for: ids)
     }
     func isStaged(_ id: CKRecord.ID) async -> Bool { await state.isStaged(id) }

@@ -6,6 +6,8 @@ public actor AsyncFirstResult<Value: Sendable> {
 
     public init() {}
 
+    var pendingWaiterCount: Int { continuationsByID.count }
+
     public func finish(_ value: Value) {
         guard result == nil else { return }
         result = value

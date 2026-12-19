@@ -47,8 +47,8 @@ public struct CloudSyncUploadConfirmation: @unchecked Sendable {
         self.failedRecordSaveErrors = failedRecordSaveErrors
     }
 
-    public init(confirming records: [CKRecord]) {
-        let recordIDs = Set(records.map(\.recordID))
+    public init(confirming records: [CKRecord], deletions: [CKRecord.ID] = []) {
+        let recordIDs = Set(records.map(\.recordID) + deletions)
         self.init(requestedRecordIDs: recordIDs, confirmedRecordIDs: recordIDs)
     }
 

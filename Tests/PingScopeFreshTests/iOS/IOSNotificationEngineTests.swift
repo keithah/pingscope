@@ -395,8 +395,9 @@ final class IOSNotificationEngineTests: XCTestCase {
         )
     }
 
-    func testOverlappingDuplicateScheduleOnlySchedulesOnce() async {
+    func testOverlappingDuplicateScheduleOnlySchedulesOnce() async throws {
         let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        addTeardownBlock { await center.releaseSchedule() }
         let host = makeHost()
         let engine = PingScopeIOSNotificationEngine(
             center: center,
@@ -408,14 +409,17 @@ final class IOSNotificationEngineTests: XCTestCase {
         let firstResult = failure(host: host, at: start)
         let engineForTask = engine
 
+        let finished = expectation(description: "First notification schedule finishes")
         let first = Task {
             await engineForTask.ingest(
                 firstResult,
                 previousStatus: .healthy,
                 currentStatus: .down
             )
+            finished.fulfill()
         }
-        await center.waitForScheduleStart()
+        defer { first.cancel() }
+        try await center.waitForScheduleStart()
         // A duplicate transition arrives while the first schedule is in flight.
         await engine.ingest(
             failure(host: host, at: start.addingTimeInterval(1)),
@@ -423,12 +427,97 @@ final class IOSNotificationEngineTests: XCTestCase {
             currentStatus: .down
         )
         await center.releaseSchedule()
-        await first.value
+        await fulfillment(of: [finished], timeout: 1)
 
         let attempts = await center.scheduleAttemptCount()
         XCTAssertEqual(attempts, 1, "the in-flight key must dedupe overlapping schedules")
         let recorded = await center.recordedRequests()
         XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+    }
+
+    func testRemovedAndReaddedHostDoesNotInheritInflightScheduleCooldown() async throws {
+        let scenarios: [(name: String, removesHost: Bool, startsWithPeer: Bool, endsWithPeer: Bool, includesAllHosts: Bool)] = [
+            ("removed and readded host", true, false, false, false),
+            ("unchanged membership", false, false, false, false),
+            ("unrelated host added", false, false, true, false),
+            ("unrelated host removed", false, true, false, false),
+            ("all-hosts scope enabled", false, false, false, true)
+        ]
+        for scenario in scenarios {
+            let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+            addTeardownBlock { await center.releaseSchedule() }
+            let host = makeHost()
+            let peer = makeHost(name: "Unrelated Host")
+            let engine = PingScopeIOSNotificationEngine(
+                center: center,
+                rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.hostDown]),
+                hosts: [host] + (scenario.startsWithPeer ? [peer] : [])
+            )
+            let start = Date(timeIntervalSince1970: 4_200)
+            let firstResult = failure(host: host, at: start)
+            let finished = expectation(description: "Original scope notification finishes")
+            let first = Task {
+                await engine.ingest(firstResult, previousStatus: .healthy, currentStatus: .down)
+                finished.fulfill()
+            }
+            defer { first.cancel() }
+            try await center.waitForScheduleStart()
+
+            if scenario.removesHost { await engine.update(hosts: [], includesAllHosts: false) }
+            await engine.update(
+                hosts: [host] + (scenario.endsWithPeer ? [peer] : []),
+                includesAllHosts: scenario.includesAllHosts
+            )
+            await center.releaseSchedule()
+            await fulfillment(of: [finished], timeout: 1)
+            await engine.ingest(
+                failure(host: host, at: start.addingTimeInterval(30)),
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+            let expected = scenario.removesHost ? 2 : 1
+            let afterFreshTransition = await center.scheduleAttemptCount()
+            XCTAssertEqual(afterFreshTransition, expected, "only removal invalidates the in-flight cooldown: \(scenario.name)")
+            await engine.ingest(
+                failure(host: host, at: start.addingTimeInterval(60)),
+                previousStatus: .healthy,
+                currentStatus: .down
+            )
+            let afterCommittedCooldown = await center.scheduleAttemptCount()
+            XCTAssertEqual(afterCommittedCooldown, expected, "a delivery in the current host lifetime still commits cooldown: \(scenario.name)")
+        }
+    }
+
+    func testMissingScheduleObservationTimesOutAndCleanupReleasesLateSchedule() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        addTeardownBlock { await center.releaseSchedule() }
+        let observed = expectation(description: "Missing schedule observation times out")
+        let observation = Task {
+            defer { observed.fulfill() }
+            do {
+                try await center.waitForScheduleStart(timeout: .milliseconds(20))
+                XCTFail("A missing schedule must time out")
+            } catch ControlledNotificationError.scheduleStartTimedOut {
+                // No notification has reached scheduling.
+            } catch {
+                XCTFail("Unexpected schedule observation error: \(error)")
+            }
+        }
+        defer { observation.cancel() }
+        await fulfillment(of: [observed], timeout: 1)
+
+        await center.releaseSchedule()
+        let finished = expectation(description: "Late schedule finishes after cleanup")
+        let schedule = Task {
+            defer { finished.fulfill() }
+            do {
+                try await center.schedule(.init(title: "Late", body: "Cleanup already released the gate"))
+            } catch {
+                XCTFail("Unexpected schedule error: \(error)")
+            }
+        }
+        defer { schedule.cancel() }
+        await fulfillment(of: [finished], timeout: 1)
     }
 
     private func makeHost(id: UUID = UUID(), name: String = "Test Host") -> HostConfig {
@@ -496,6 +585,7 @@ private actor RecordingIOSNotificationCenter: PingScopeIOSNotificationScheduling
 
 private enum ControlledNotificationError: Error {
     case scheduleFailed
+    case scheduleStartTimedOut
 }
 
 private actor ControlledIOSNotificationCenter: PingScopeIOSNotificationScheduling {
@@ -556,13 +646,17 @@ private actor ControlledIOSNotificationCenter: PingScopeIOSNotificationSchedulin
         failSchedules = value
     }
 
-    func waitForScheduleStart() async {
+    func waitForScheduleStart(timeout: Duration = .seconds(1)) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
         while scheduleAttempts == 0 {
-            try? await Task.sleep(for: .milliseconds(1))
+            guard clock.now < deadline else { throw ControlledNotificationError.scheduleStartTimedOut }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 
     func releaseSchedule() {
+        blockNextSchedule = false
         scheduleGate?.resume()
         scheduleGate = nil
     }

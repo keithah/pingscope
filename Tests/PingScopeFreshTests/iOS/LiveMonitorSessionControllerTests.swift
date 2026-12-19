@@ -1188,6 +1188,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
     func testForegroundHistoryFlushReportsDeadlineAndRetriesWithoutEndingSession() async throws {
         let host = HostConfig(displayName: "Blocked history", address: "blocked.example")
         let gate = IOSSuspendedHistoryCommitGate()
+        addTeardownBlock { await gate.release() }
         let history = IOSSuspendedLiveMonitorHistoryStore(gate: gate)
         let clock = ManualClock(baseDate: Date())
         let probe = RecordingProbe(results: [.success(hostID: host.id, latency: .milliseconds(18))])
@@ -1199,7 +1200,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         try await clock.waitForSleepers(atLeast: 1)
         let before = await controller.snapshot()
         let firstFlush = Task { await controller.flushHistory() }
-        await gate.waitUntilCommitStarts()
+        try await gate.waitUntilCommitStarts()
         let firstCompleted = await firstFlush.value
 
         XCTAssertFalse(firstCompleted)
@@ -1230,23 +1231,45 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
             host: host, probeFactory: StaticProbeFactory(probe: probe),
             historyStore: history, clock: clock, now: { clock.currentDate }
         )
+        addTeardownBlock {
+            await gate.release()
+            await controller.stop()
+        }
         await controller.start(duration: .continuous, at: clock.baseDate)
         try await clock.waitForSleepers(atLeast: 1)
-        let firstStop = Task { await controller.stop() }
-        await gate.waitUntilCommitStarts()
-        await firstStop.value
+        let beforeFlush = await controller.snapshot()
+        let flushed = expectation(description: "Foreground history flush reaches its deadline")
+        let firstFlush = Task {
+            let completed = await controller.flushHistory()
+            XCTAssertFalse(completed, "the foreground flush must leave the blocked commit outstanding")
+            flushed.fulfill()
+        }
+        defer { firstFlush.cancel() }
+        try await gate.waitUntilCommitStarts()
+        guard await XCTWaiter.fulfillment(of: [flushed], timeout: 3) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
+        let afterFlush = await controller.snapshot()
+        XCTAssertEqual(afterFlush.session, beforeFlush.session)
+        XCTAssertNil(afterFlush.session?.endReason, "foreground flushing must keep the session active")
+        XCTAssertEqual(afterFlush.session?.phase(at: clock.currentDate), .live)
 
-        let stopped = expectation(description: "second stop waits for outstanding commit")
+        let stopped = expectation(description: "active-session stop waits for outstanding commit")
         stopped.isInverted = true
-        let secondStop = Task {
+        let stopFinished = expectation(description: "Active-session stop finishes after commit release")
+        let stop = Task {
             await controller.stop()
             stopped.fulfill()
+            stopFinished.fulfill()
         }
+        defer { stop.cancel() }
         await fulfillment(of: [stopped], timeout: 0.1)
         await gate.release()
-        await secondStop.value
+        await fulfillment(of: [stopFinished], timeout: 1)
         let samples = await history.samples(hostID: host.id, since: .distantPast, limit: 10)
-        XCTAssertEqual(samples.count, 1)
+        XCTAssertEqual(samples.map(\.id), beforeFlush.series.samples.map(\.id))
+        let afterStop = await controller.snapshot()
+        XCTAssertEqual(afterStop.session?.endReason, .userStopped)
     }
 
     func testLiveHistoryWriteBufferSkipsDuplicateAndContinuesWithFreshRow() async throws {
@@ -3175,6 +3198,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         try sharedStore.save(capturedRemoteState)
 
         let historyCommitGate = IOSSuspendedHistoryCommitGate()
+        addTeardownBlock { await historyCommitGate.release() }
         let historyStore = IOSSuspendedLiveMonitorHistoryStore(gate: historyCommitGate)
         let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 91_000))
         let hostProbe = IOSFirstResultThenSuspendedProbe(
@@ -3229,7 +3253,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
                 return
             }
         }
-        await historyCommitGate.waitUntilCommitStarts()
+        try await historyCommitGate.waitUntilCommitStarts()
 
         var locallyEditedPeer = peer
         locallyEditedPeer.notifications = .muted
@@ -3295,6 +3319,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         try sharedStore.save(capturedRemoteState)
 
         let historyCommitGate = IOSSuspendedHistoryCommitGate()
+        addTeardownBlock { await historyCommitGate.release() }
         let historyStore = IOSSuspendedLiveMonitorHistoryStore(gate: historyCommitGate)
         let probe = IOSFirstResultThenSuspendedProbe(
             result: .success(hostID: peer.id, latency: .milliseconds(17))
@@ -3352,7 +3377,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
                 return
             }
         }
-        await historyCommitGate.waitUntilCommitStarts()
+        try await historyCommitGate.waitUntilCommitStarts()
 
         var locallyEditedPeer = peer
         locallyEditedPeer.notifications = .muted
@@ -5043,24 +5068,28 @@ private actor IOSRealAllHostsControllerFactory: PingScopeIOSMultiHostSessionCont
     }
 }
 
+private enum IOSHistoryCommitWaitError: Error {
+    case timedOut
+}
+
 private actor IOSSuspendedHistoryCommitGate {
     private var commitStarted = false
     private var isReleased = false
-    private var commitWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
     func blockCommit() async {
         commitStarted = true
-        commitWaiters.forEach { $0.resume() }
-        commitWaiters.removeAll()
         while !isReleased {
             await withCheckedContinuation { releaseWaiters.append($0) }
         }
     }
 
-    func waitUntilCommitStarts() async {
+    func waitUntilCommitStarts() async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(1))
         while !commitStarted {
-            await withCheckedContinuation { commitWaiters.append($0) }
+            guard clock.now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 

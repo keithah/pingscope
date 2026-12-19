@@ -260,6 +260,8 @@ final class HistoryExportServiceTests: XCTestCase {
         XCTAssertEqual(coordinator.sharePayload, currentPayload)
         XCTAssertTrue(currentPayload.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
         coordinator.activityDidFinish(completed: true, payloadID: currentPayload.id)
+        XCTAssertNil(coordinator.sharePayload)
+        XCTAssertTrue(currentPayload.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
     func testExportErrorIsNonfatalStateAndDoesNotMutateHistorySelectionOrSamples() async {

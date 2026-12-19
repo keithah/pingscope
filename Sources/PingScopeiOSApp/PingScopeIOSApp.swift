@@ -286,6 +286,7 @@ struct PingScopeIOSApp: App {
         // Hold the presented identity until onDismiss. A history export may
         // finish behind diagnostics, but belongs to its own later sheet.
         guard presentedSharePayloadID == nil, let payload = model.activeSharePayload else { return }
+        model.shareSheetWillPresent(payloadID: payload.id)
         presentedSharePayloadID = payload.id
         shareSheetPayload = payload
     }
@@ -345,6 +346,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     @Published private(set) var hasConfiguredWidget = false
     @Published private(set) var diagnosticsLogText = ""
     @Published private var diagnosticsSharePayload: HistorySharePayload?
+    private var presentedDiagnosticsSharePayload: HistorySharePayload?
     @Published var isCloudSyncEnabled = PingScopeCloudSyncPreference.isEnabled()
     @Published private(set) var cloudSyncStatusText = "Off"
 
@@ -717,7 +719,20 @@ private final class PingScopeIOSAppModel: ObservableObject {
         }
     }
 
+    func shareSheetWillPresent(payloadID: UUID) {
+        guard let payload = diagnosticsSharePayload, payload.id == payloadID else { return }
+        presentedDiagnosticsSharePayload = payload
+    }
+
     func shareSheetDismissed(payloadID: UUID) {
+        if let presented = presentedDiagnosticsSharePayload, presented.id == payloadID {
+            presented.files.forEach { try? FileManager.default.removeItem(at: $0) }
+            presentedDiagnosticsSharePayload = nil
+            if diagnosticsSharePayload?.id == payloadID {
+                diagnosticsSharePayload = nil
+            }
+            return
+        }
         if let payload = diagnosticsSharePayload, payload.id == payloadID {
             payload.files.forEach { try? FileManager.default.removeItem(at: $0) }
             diagnosticsSharePayload = nil
@@ -749,9 +764,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 .appendingPathComponent("PingScope-Diagnostics-\(UUID().uuidString).txt")
             do {
                 try Data(text.utf8).write(to: url, options: .atomic)
-                // Replace (and clean up) any previous diagnostics payload so
-                // repeated exports cannot orphan temp files.
-                if let previous = diagnosticsSharePayload {
+                // A sheet owns its presented file through dismissal, even
+                // when a later export replaces the pending diagnostics item.
+                if let previous = diagnosticsSharePayload,
+                   previous.id != presentedDiagnosticsSharePayload?.id {
                     previous.files.forEach { try? FileManager.default.removeItem(at: $0) }
                 }
                 diagnosticsSharePayload = HistorySharePayload(files: [url])
@@ -850,13 +866,17 @@ private final class PingScopeIOSAppModel: ObservableObject {
             // Captured at queue time: a queued upload must not mint a fresh
             // timestamp that beats a remote edit accepted while it waited.
             let uploadModifiedAt = Date()
-            // Queued, not awaited: the local state above is already persisted,
-            // and the registry records a version only after a successful
-            // upload — so a quit before this runs leaves no phantom version
-            // and the next launch re-derives and uploads the same diff.
-            // Awaiting CloudKit here would block the settings UI on the
-            // network for a change that is already durable locally.
-            enqueueCloudUpload { await cloudSyncService.uploadHosts(hosts, modifiedAt: uploadModifiedAt) }
+            // Reserve the durable edit before waiting for earlier network
+            // work; startup fetches must see its floor after a quit. This
+            // reservation is separate from upload acknowledgement. Keep
+            // sends serialized and off the local settings save path.
+            let reservation = Task {
+                await cloudSyncService.reserveHostEdits(hosts, modifiedAt: uploadModifiedAt)
+            }
+            enqueueCloudUpload {
+                await reservation.value
+                await cloudSyncService.uploadHosts(hosts, modifiedAt: uploadModifiedAt)
+            }
         }
         guard hostScope == .allHosts else {
             if !savedHost.isEnabled {

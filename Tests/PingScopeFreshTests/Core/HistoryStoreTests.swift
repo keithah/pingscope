@@ -76,6 +76,41 @@ final class HistoryStoreTests: XCTestCase {
         } catch {}
     }
 
+    func testPendingDeletionPaginationAdvancesAfterAcknowledgedCursorUsingIndex() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let ids = try (1...5).map {
+            try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", $0)))
+        }
+        await store.markPendingSampleDeletions([ids[3], ids[1], ids[4], ids[0], ids[2]])
+
+        let first = try await store.pendingSampleDeletionBatch(limit: 2, after: nil)
+        XCTAssertEqual(first, Array(ids.prefix(2)))
+        let cursor = try XCTUnwrap(first.last)
+        try await store.confirmSampleDeletions([cursor])
+        let second = try await store.pendingSampleDeletionBatch(limit: 2, after: cursor)
+        XCTAssertEqual(second, Array(ids[2...3]))
+        let final = try await store.pendingSampleDeletionBatch(limit: 2, after: second.last)
+        XCTAssertEqual(final, [ids[4]])
+        let retained = try await store.pendingSampleDeletions()
+        XCTAssertEqual(retained, Set(ids).subtracting([cursor]))
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let plan = try queryPlanDetails(db: db, sql: """
+            EXPLAIN QUERY PLAN SELECT id FROM pending_sample_deletions
+            WHERE id > 'cursor' ORDER BY id ASC LIMIT 2;
+            """)
+        XCTAssertTrue(plan.contains { $0.contains("SEARCH pending_sample_deletions USING COVERING INDEX") }, plan.joined(separator: "\n"))
+        XCTAssertFalse(plan.contains { $0.contains("USE TEMP B-TREE") }, plan.joined(separator: "\n"))
+        try executeHistorySQL("DROP TABLE pending_sample_deletions;", url: url)
+        do {
+            _ = try await store.pendingSampleDeletionBatch(limit: 2, after: cursor)
+            XCTFail("a paged read failure must not look like the end of the outbox")
+        } catch {}
+    }
+
     func testRemoteInsertChecksTombstonesInItsWriteTransaction() async throws {
         let store = SQLiteHistoryStore(url: temporaryHistoryURL())
         let hostID = UUID()

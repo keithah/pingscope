@@ -163,7 +163,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertTrue(extensionSource.contains("identityColor(for: row.identityColor)"))
     }
 
-    func testEverySatisfiedIOSPathUpdateUsesGatewayHostUpdateDecision() throws {
+    func testIOSPathHandlerWiresGatewayDecisionBeforeWidgetPublication() throws {
         let source = try String(
             contentsOf: try repositoryRoot().appendingPathComponent("Sources/PingScopeiOSApp/PingScopeIOSApp.swift"),
             encoding: .utf8
@@ -990,10 +990,25 @@ final class BuildGraphOptimizationTests: XCTestCase {
         )
 
         let release = try currentReleaseVersion()
-        XCTAssertTrue(
-            site.contains("releases/download/v\(release.marketing)/PingScope-v\(release.marketing).dmg"),
-            "site release fallback DMG must match the project MARKETING_VERSION (\(release.marketing))"
+        let renderedHTML = site.replacingOccurrences(
+            of: "(?s)<!--.*?-->", with: "", options: [.regularExpression], range: nil
         )
+        let anchors = try NSRegularExpression(pattern: #"(?s)<a\b[^>]*>"#)
+        let href = try NSRegularExpression(pattern: #"\bhref\s*=\s*"([^"]*)""#)
+        let expectedURL = "https://github.com/keithah/pingscope/releases/download/v\(release.marketing)/PingScope-v\(release.marketing).dmg"
+        for controlID in ["download-button", "download-button-secondary"] {
+            let matches = anchors.matches(in: renderedHTML, range: NSRange(renderedHTML.startIndex..., in: renderedHTML))
+                .compactMap { match -> String? in
+                    guard let range = Range(match.range, in: renderedHTML) else { return nil }
+                    let anchor = String(renderedHTML[range])
+                    return anchor.contains("id=\"\(controlID)\"") ? anchor : nil
+                }
+            XCTAssertEqual(matches.count, 1, "The fallback control \(controlID) must exist exactly once")
+            let anchor = try XCTUnwrap(matches.first)
+            let match = try XCTUnwrap(href.firstMatch(in: anchor, range: NSRange(anchor.startIndex..., in: anchor)))
+            let range = try XCTUnwrap(Range(match.range(at: 1), in: anchor))
+            XCTAssertEqual(String(anchor[range]), expectedURL, "The download control must use the current release fallback")
+        }
         XCTAssertTrue(publisher.contains("stamp_site_release_fallbacks"))
         XCTAssertTrue(publisher.contains("stamp_site_release_fallbacks \"${pages_dir}\" \"${version}\""))
     }

@@ -588,6 +588,10 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(model.snapshot.hosts, [configured], "detection must not save the preset before review")
         XCTAssertFalse(model.allowsLocalNetworkProbes)
 
+        // A changed gateway address matches the saved preset by name. The
+        // open editor must keep its unsaved fields while refreshing the endpoint.
+        configured.displayName = detected.displayName
+        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: configured, latencyMilliseconds: 10))
         model.loadDraft(from: configured)
         model.draftHostName = "My router"
         model.draftIntervalMilliseconds = 31_000
@@ -596,11 +600,13 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         model.draftDisplayColor = HostDisplayColor(red: 0.3, green: 0.5, blue: 0.7)
         model.draftMethod = .tcp
         model.draftPort = 8443
-        let edited = model.draftHost
-        model.presentDetectedGatewayDraft(detected)
+        var edited = model.draftHost
+        let movedGateway = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+        edited.address = movedGateway.address
+        model.presentDetectedGatewayDraft(movedGateway)
         XCTAssertEqual(model.editingHostID, configured.id)
         XCTAssertEqual(model.draftHost.id, configured.id)
-        XCTAssertEqual(model.draftHost.address, detected.address)
+        XCTAssertEqual(model.draftHost.address, movedGateway.address)
         XCTAssertEqual(model.draftHost, edited)
         XCTAssertTrue(model.gatewayDetectionText?.contains("review and tap Save Host") == true)
         model.addDraftHost()

@@ -1266,6 +1266,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // accepted while it waited (the registry also guards on this).
         let uploadModifiedAt = Date()
         cloudHostUploadTask = Task { @MainActor in
+            // Reserve the durable edit before waiting for earlier network
+            // work; startup fetches must see its floor after a quit.
+            await cloudSyncService.reserveHostEdits(persistedHosts, modifiedAt: uploadModifiedAt)
             // Record tombstones BEFORE waiting on the upload queue: a quit
             // during the wait must not lose the deletion (the cloud record
             // would resurrect the host on the next fetch). deleteHost below

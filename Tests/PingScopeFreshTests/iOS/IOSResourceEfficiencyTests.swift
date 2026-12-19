@@ -60,8 +60,9 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         hosts[1].isEnabled = false
         let selected = hosts[2]
         let selectedSamples = [sample(hostID: selected.id, seconds: 50), sample(hostID: selected.id, seconds: 55)]
-        let cachedFirstSamples = [sample(hostID: hosts[0].id, seconds: 20)]
+        let cachedFirstSamples = [sample(hostID: hosts[0].id, seconds: 20).withHostMetadata(from: hosts[0])]
         let cachedFourthSamples = [sample(hostID: hosts[3].id, seconds: 25), sample(hostID: hosts[3].id, seconds: 30)]
+            .map { $0.withHostMetadata(from: hosts[3]) }
         let cachedRows = [
             PingScopeIOSHostRowSnapshot(host: hosts[0], health: nil, samples: cachedFirstSamples, isCached: true, sampleLimit: 60),
             PingScopeIOSHostRowSnapshot(host: hosts[3], health: nil, samples: cachedFourthSamples, isCached: true, sampleLimit: 60),
@@ -132,6 +133,131 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         XCTAssertTrue(widgetSnapshot.recentSamples.allSatisfy { sample in
             samplesByHost.flatMap { $0 }.contains { $0.id == sample.id && $0.hostID == sample.hostID }
         })
+    }
+
+    func testIOSWidgetBuilderRejectsLiveHealthAndSamplesFromAnEarlierEndpoint() {
+        let oldHost = HostConfig(id: UUID(), displayName: "Edited", address: "old.example", method: .tcp, port: 443)
+        let oldSample = sample(hostID: oldHost.id, seconds: 50).withHostMetadata(from: oldHost)
+        let oldLive = monitorSnapshot(host: oldHost, samples: [oldSample])
+        var changedAddress = oldHost
+        changedAddress.address = "new.example"
+        var changedMethod = oldHost
+        changedMethod.method = .https
+        var changedPort = oldHost
+        changedPort.port = 8443
+        let policy = WidgetSnapshotPublishPolicy()
+
+        for scope in [WidgetMonitoringScope.focused, .allHosts] {
+            let cachedRows = scope == .focused ? [PingScopeIOSHostRowSnapshot(
+                host: oldHost, health: oldLive.health, samples: [oldSample]
+            )] : []
+            let cachedSeries = scope == .focused ? [PingScopeIOSHostGraphSeries(host: oldHost, samples: [oldSample])] : []
+            let previous = PingScopeIOSWidgetSnapshotBuilder.make(
+                savedHosts: [oldHost], liveSnapshots: [oldLive], rememberedPrimaryHostID: oldHost.id,
+                scope: scope, generatedAt: Date(timeIntervalSince1970: 100), isMonitoringActive: true
+            )
+            for edited in [changedAddress, changedMethod, changedPort] {
+                let candidate = PingScopeIOSWidgetSnapshotBuilder.make(
+                    savedHosts: [edited], liveSnapshots: [oldLive],
+                    cachedRows: cachedRows, cachedSeries: cachedSeries,
+                    rememberedPrimaryHostID: edited.id,
+                    scope: scope, generatedAt: Date(timeIntervalSince1970: 101), isMonitoringActive: true
+                )
+                XCTAssertFalse(PingScopeIOSWidgetCheapPublishGate.canSkipSampleConstruction(
+                    candidateWithoutSamples: candidate,
+                    previousSnapshot: previous,
+                    lastTimelineReloadAt: previous.generatedAt,
+                    policy: policy
+                ), "endpoint edits need a fresh widget publication")
+                XCTAssertTrue(policy.decision(
+                    for: candidate, previousSnapshot: previous, lastTimelineReloadAt: previous.generatedAt
+                ).shouldSave)
+                XCTAssertEqual(candidate.health.first?.status, .noData)
+                XCTAssertNil(candidate.health.first?.latencyMilliseconds)
+                XCTAssertNil(candidate.health.first?.latestResultAt)
+                XCTAssertTrue(candidate.recentSamples.isEmpty, "old endpoint samples must not accompany new endpoint health")
+
+                let currentSample = sample(hostID: edited.id, seconds: 75).withHostMetadata(from: edited)
+                let current = PingScopeIOSWidgetSnapshotBuilder.make(
+                    savedHosts: [edited],
+                    liveSnapshots: [oldLive, monitorSnapshot(host: edited, samples: [currentSample])],
+                    cachedRows: cachedRows, cachedSeries: cachedSeries,
+                    rememberedPrimaryHostID: edited.id,
+                    scope: scope, generatedAt: Date(timeIntervalSince1970: 102), isMonitoringActive: true
+                )
+                XCTAssertEqual(current.health.first?.latencyMilliseconds, 75)
+                XCTAssertEqual(current.recentSamples.map(\.id), [currentSample.id])
+            }
+        }
+
+        var renamed = oldHost
+        renamed.displayName = "Renamed without endpoint changes"
+        let sameEndpoint = PingScopeIOSWidgetSnapshotBuilder.make(
+            savedHosts: [renamed], liveSnapshots: [oldLive], rememberedPrimaryHostID: renamed.id,
+            scope: .allHosts, generatedAt: Date(timeIntervalSince1970: 103), isMonitoringActive: true
+        )
+        XCTAssertEqual(sameEndpoint.health.first?.status, .healthy)
+        XCTAssertEqual(sameEndpoint.recentSamples.map(\.id), [oldSample.id])
+    }
+
+    func testIOSWidgetBuilderFiltersCachedEndpointsWithCurrentLiveAndForUnmonitoredPeers() {
+        let focused = HostConfig(id: UUID(), displayName: "Focused", address: "focused.example")
+        let focusedSample = sample(hostID: focused.id, seconds: 10).withHostMetadata(from: focused)
+        let oldHost = HostConfig(id: UUID(), displayName: "Edited", address: "old.example", method: .tcp, port: 443)
+        let oldSample = sample(hostID: oldHost.id, seconds: 90).withHostMetadata(from: oldHost)
+        let oldHealth = monitorSnapshot(host: oldHost, samples: [oldSample]).health
+        let unprovenSample = sample(hostID: oldHost.id, seconds: 100)
+        var changedAddress = oldHost
+        changedAddress.address = "new.example"
+        var changedMethod = oldHost
+        changedMethod.method = .https
+        var changedPort = oldHost
+        changedPort.port = 8443
+        let peer = HostConfig(id: UUID(), displayName: "Cached Peer", address: "peer.example")
+        let peerSample = sample(hostID: peer.id, seconds: 25).withHostMetadata(from: peer)
+        var renamedPeer = peer
+        renamedPeer.displayName = "Renamed Cached Peer"
+
+        for edited in [changedAddress, changedMethod, changedPort] {
+            let matchingCached = sample(hostID: edited.id, seconds: 30).withHostMetadata(from: edited)
+            let currentSample = sample(hostID: edited.id, seconds: 40).withHostMetadata(from: edited)
+            let mixedSamples = [matchingCached, oldSample, unprovenSample]
+            for hasMatchingLive in [true, false] {
+                for hasSeries in [true, false] {
+                    let live = [monitorSnapshot(host: focused, samples: [focusedSample])]
+                        + (hasMatchingLive ? [monitorSnapshot(host: edited, samples: [currentSample])] : [])
+                    let snapshot = PingScopeIOSWidgetSnapshotBuilder.make(
+                        savedHosts: [focused, edited, renamedPeer],
+                        liveSnapshots: live,
+                        cachedRows: [
+                            PingScopeIOSHostRowSnapshot(host: edited, health: oldHealth, samples: mixedSamples),
+                            PingScopeIOSHostRowSnapshot(host: peer, health: nil, samples: [peerSample], isCached: true)
+                        ],
+                        cachedSeries: hasSeries ? [
+                            PingScopeIOSHostGraphSeries(host: edited, samples: mixedSamples),
+                            PingScopeIOSHostGraphSeries(host: peer, samples: [peerSample])
+                        ] : [],
+                        rememberedPrimaryHostID: focused.id,
+                        scope: .focused,
+                        generatedAt: Date(timeIntervalSince1970: 110),
+                        isMonitoringActive: true
+                    )
+                    let health = snapshot.health.first { $0.hostID == edited.id }
+                    XCTAssertEqual(health?.status, hasMatchingLive ? .healthy : .noData)
+                    XCTAssertEqual(health?.latencyMilliseconds, hasMatchingLive ? 40 : nil,
+                                   "mixed cached rows cannot lend old endpoint health to the current endpoint")
+                    XCTAssertEqual(health?.latestResultAt, hasMatchingLive ? currentSample.timestamp : nil)
+                    XCTAssertEqual(
+                        snapshot.recentSamples.filter { $0.hostID == edited.id }.map(\.id),
+                        [matchingCached.id] + (hasMatchingLive ? [currentSample.id] : []),
+                        "a newer old-endpoint timestamp or empty address must not override current endpoint data"
+                    )
+                    XCTAssertEqual(snapshot.health.first { $0.hostID == peer.id }?.latencyMilliseconds, 25)
+                    XCTAssertTrue(snapshot.recentSamples.contains { $0.id == peerSample.id },
+                                  "matching peer history survives cosmetic edits")
+                }
+            }
+        }
     }
 
     func testIOSWidgetBuilderFiltersDisabledRememberedSelectionForTwoThroughSixHosts() {
@@ -498,9 +624,16 @@ final class IOSResourceEfficiencyTests: XCTestCase {
             now: { clock.currentDate }
         )
         var observedStatuses: [(date: Date, status: HealthStatus)] = []
+        let sleepRequests = ResourceRefreshSleepRecorder()
         let driver = PingScopeIOSRefreshLoopDriver(sleeper: { duration in
+            await sleepRequests.record(duration)
             try await clock.sleep(for: duration)
         })
+        defer { driver.cancel() }
+        addTeardownBlock {
+            await probe.releaseRecovery()
+            await controller.stop()
+        }
 
         await controller.start(duration: .continuous, at: clock.baseDate)
         try await clock.waitForSleepers(atLeast: 1)
@@ -517,8 +650,10 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         try await clock.waitForSleepers(atLeast: 2)
 
         clock.advance(by: .seconds(30))
-        await probe.waitForRecoveryProbe()
+        try await probe.waitForRecoveryProbe()
         try await clock.waitForSleepers(atLeast: 1)
+        let blockedRecoverySleep = await sleepRequests.durations().last
+        XCTAssertEqual(blockedRecoverySleep, .seconds(1), "the driver must actually sleep for the in-flight poll interval")
         await probe.releaseRecovery()
         try await clock.waitForSleepers(atLeast: 2)
 
@@ -824,7 +959,6 @@ private actor ResourceGatedRecoveryProbe: PingProbe {
     private var measurementCount = 0
     private var recoveryStarted = false
     private var recoveryReleased = false
-    private var recoveryStartWaiters: [CheckedContinuation<Void, Never>] = []
     private var recoveryReleaseWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(hostID: UUID) {
@@ -837,8 +971,6 @@ private actor ResourceGatedRecoveryProbe: PingProbe {
             return .failure(hostID: hostID, reason: .timeout)
         }
         recoveryStarted = true
-        recoveryStartWaiters.forEach { $0.resume() }
-        recoveryStartWaiters.removeAll()
         while !recoveryReleased {
             await withCheckedContinuation { continuation in
                 recoveryReleaseWaiters.append(continuation)
@@ -847,11 +979,12 @@ private actor ResourceGatedRecoveryProbe: PingProbe {
         return .success(hostID: hostID, latency: .milliseconds(10))
     }
 
-    func waitForRecoveryProbe() async {
+    func waitForRecoveryProbe() async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(1))
         while !recoveryStarted {
-            await withCheckedContinuation { continuation in
-                recoveryStartWaiters.append(continuation)
-            }
+            guard clock.now < deadline else { throw ResourceRecoveryWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 
@@ -860,6 +993,16 @@ private actor ResourceGatedRecoveryProbe: PingProbe {
         recoveryReleaseWaiters.forEach { $0.resume() }
         recoveryReleaseWaiters.removeAll()
     }
+}
+
+private enum ResourceRecoveryWaitError: Error {
+    case timedOut
+}
+
+private actor ResourceRefreshSleepRecorder {
+    private var values: [Duration] = []
+    func record(_ duration: Duration) { values.append(duration) }
+    func durations() -> [Duration] { values }
 }
 
 private struct ResourceGatedRecoveryProbeFactory: ProbeFactory {

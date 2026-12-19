@@ -12,19 +12,48 @@ final class TimeoutRaceTests: XCTestCase {
     }
 
     func testDeadlineExpiresAsTimeoutEvenWhenOperationIgnoresCancellation() async {
-        let start = Date()
-        let outcome = await TimeoutRace.run(.seconds(0.05)) { () -> String in
-            // Swallows cancellation: the bounded join must still return
-            // instead of pinning the caller for the full sleep.
-            try? await Task.sleep(for: .seconds(30))
-            return "late"
+        let gate = TimeoutRaceUncancellableGate()
+        defer { gate.close() }
+        let operationStarted = expectation(description: "Uncancellable operation starts")
+        let operationFinished = expectation(description: "Released operation finishes")
+        let raceFinished = expectation(description: "Timeout returns before operation is released")
+        let clock = ContinuousClock()
+        let race = Task {
+            let start = clock.now
+            let outcome = await TimeoutRace.run(.milliseconds(50)) { () -> String in
+                operationStarted.fulfill()
+                // A callback bridge may stay parked after its task is
+                // cancelled. Only explicit cleanup can resume this gate.
+                await gate.wait()
+                XCTAssertTrue(Task.isCancelled, "the timed-out operation must be cancelled")
+                operationFinished.fulfill()
+                return "late"
+            }
+            let elapsed = start.duration(to: clock.now)
+            raceFinished.fulfill()
+            return (outcome, elapsed)
         }
+        defer { race.cancel() }
 
-        guard case .timeout = outcome else {
-            return XCTFail("expected timeout, got \(outcome)")
+        // This observation stays bounded even if the production join loses
+        // its deadline and would otherwise wait forever on the gate.
+        await fulfillment(of: [operationStarted, raceFinished], timeout: 3)
+        XCTAssertTrue(gate.isWaiting, "the race must return while the operation is still suspended")
+
+        gate.close()
+        race.cancel()
+        let cleanupFinished = expectation(description: "Race task finishes after gate cleanup")
+        let cleanup = Task {
+            defer { cleanupFinished.fulfill() }
+            let (outcome, elapsed) = await race.value
+            guard case .timeout = outcome else {
+                return XCTFail("expected timeout, got \(outcome)")
+            }
+            XCTAssertGreaterThanOrEqual(elapsed, .seconds(2), "the parked operation must exercise the join bound")
+            XCTAssertLessThan(elapsed, .seconds(3), "the two-second join needs to bound the timeout result")
         }
-        // Success + the two-second join bound, with margin.
-        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        defer { cleanup.cancel() }
+        await fulfillment(of: [operationFinished, cleanupFinished], timeout: 1)
     }
 
     func testOperationErrorSurfacesAsFailure() async {
@@ -91,6 +120,37 @@ final class TimeoutRaceTests: XCTestCase {
         guard case .cancelled = outcome else {
             return XCTFail("cancellation must retain the first result, got \(outcome)")
         }
+    }
+}
+
+private final class TimeoutRaceUncancellableGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isClosed = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let shouldResume = lock.withLock {
+                guard !isClosed else { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if shouldResume { continuation.resume() }
+        }
+    }
+
+    var isWaiting: Bool {
+        lock.withLock { !waiters.isEmpty }
+    }
+
+    func close() {
+        let pending = lock.withLock {
+            isClosed = true
+            let pending = waiters
+            waiters.removeAll()
+            return pending
+        }
+        pending.forEach { $0.resume() }
     }
 }
 

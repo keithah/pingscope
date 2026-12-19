@@ -464,18 +464,21 @@ private actor CloudSyncRemoteReceiver {
     private let hostStore: any SharedHostStoring
     private let versions: CloudSyncHostVersionRegistry
     private let tombstoneStore: any PendingSampleDeletionStoring
+    private let now: @Sendable () -> Date
     private var acceptedHostStateHandler: PingScopeCloudSyncAcceptedHostStateHandler?
 
     init(
         historyStore: any PingHistoryStore,
         hostStore: any SharedHostStoring,
         versions: CloudSyncHostVersionRegistry,
-        tombstoneStore: any PendingSampleDeletionStoring
+        tombstoneStore: any PendingSampleDeletionStoring,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.historyStore = historyStore
         self.hostStore = hostStore
         self.versions = versions
         self.tombstoneStore = tombstoneStore
+        self.now = now
     }
 
     func setAcceptedHostStateHandler(_ handler: PingScopeCloudSyncAcceptedHostStateHandler?) {
@@ -539,7 +542,7 @@ private actor CloudSyncRemoteReceiver {
         for record in records where record.recordType == PingScopeCloudKitModel.RecordType.monitoredHost {
             guard let remote = MonitoredHostRecordMapper.monitoredHost(from: record) else { continue }
             guard !(await versions.isPendingDeletion(remote.config.id)) else { continue }
-            let receivedAt = Date()
+            let receivedAt = now()
             let farFutureCutoff: Date?
             do {
                 farFutureCutoff = try await versions.farFutureCutoff(
@@ -692,7 +695,7 @@ public actor PingScopeCloudSyncService {
     /// position across bounded passes, then wrap to retry them on recovery.
     private var sampleDrainCursor: PingHistoryOutboxCursor?
     private var sampleDeletionDrainTask: Task<Void, Never>?
-    private var sampleDeletionDrainRequested = false
+    private(set) var sampleDeletionDrainRequested = false
     private var sampleDeletionRetryTask: Task<Void, Never>?
     private var sampleDeletionRetryGeneration: UInt = 0
     private var sampleDeletionConsecutiveRetryCount = 0
@@ -734,6 +737,7 @@ public actor PingScopeCloudSyncService {
         registryPersistenceObserver: @escaping @Sendable () -> Void = {},
         beforeDisableCoordinatorTeardown: @escaping @Sendable () async -> Void = {},
         afterDisableAuthorizationTeardown: @escaping @Sendable () async -> Void = {},
+        receiverNow: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
         }
@@ -748,7 +752,8 @@ public actor PingScopeCloudSyncService {
             historyStore: historyStore,
             hostStore: hostStore,
             versions: versions,
-            tombstoneStore: tombstoneStore
+            tombstoneStore: tombstoneStore,
+            now: receiverNow
         )
         self.historyStore = historyStore
         self.hostStore = hostStore
@@ -927,6 +932,13 @@ public actor PingScopeCloudSyncService {
         }
     }
 
+    /// Persist local edit timestamp floors before waiting for an earlier upload.
+    /// Uploading rechecks the current versions; reservation neither sends nor
+    /// acknowledges records.
+    public func reserveHostEdits(_ hosts: [HostConfig], modifiedAt: Date) async {
+        _ = await versions.changedVersions(for: hosts, modifiedAt: modifiedAt)
+    }
+
     @discardableResult
     public func uploadHosts(_ hosts: [HostConfig], modifiedAt: Date = Date()) async -> Bool {
         let changedVersions = await versions.changedVersions(for: hosts, modifiedAt: modifiedAt)
@@ -992,7 +1004,9 @@ public actor PingScopeCloudSyncService {
         }
         drainRequested = true
         guard drainTask == nil else { return }
-        startSampleDrain()
+        // An explicit flush can take over a deferred continuation. Preserve
+        // its fresh-prefix signal until that cursor reaches the scan's end.
+        startSampleDrain(continuingDeferredScan: sampleDrainCursor != nil)
     }
 
     private func startSampleDrain(continuingDeferredScan: Bool = false) {
@@ -1448,29 +1462,30 @@ public actor PingScopeCloudSyncService {
         for startIndex in stride(from: 0, to: pendingIDs.count, by: batchSize) {
             let endIndex = min(pendingIDs.count, startIndex + batchSize)
             let batch = Array(pendingIDs[startIndex..<endIndex])
-            guard await uploadHostDeletions(batch) else { continue }
-            for id in batch {
+            guard let confirmedIDs = await uploadDeletions(batch) else { continue }
+            for id in confirmedIDs {
                 await versions.confirmDeletion(id)
             }
         }
     }
 
-    private func uploadHostDeletions(_ ids: [UUID]) async -> Bool {
-        guard !ids.isEmpty else { return true }
+    private func uploadDeletions(_ ids: [UUID]) async -> Set<UUID>? {
+        guard !ids.isEmpty else { return [] }
         let recordIDs = ids.map {
             CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
         }
         do {
-            return try await coordinator.upload(samples: [], hosts: [], deletions: recordIDs)
+            guard let confirmation = try await coordinator.uploadWithConfirmation(
+                samples: [], hosts: [], deletions: recordIDs
+            ) else { return nil }
+            return Set(zip(ids, recordIDs).compactMap { id, recordID in
+                confirmation.confirmedRecordIDs.contains(recordID) ? id : nil
+            })
         } catch {
             // CloudKit deletions are idempotent, but only the boundary's
             // per-record acknowledgement proves a particular ID is absent.
-            return false
+            return nil
         }
-    }
-
-    private func uploadHostDeletion(_ id: UUID) async -> Bool {
-        await uploadHostDeletions([id])
     }
 
     /// Durably records a host tombstone without attempting the CloudKit
@@ -1483,7 +1498,7 @@ public actor PingScopeCloudSyncService {
 
     public func deleteHost(id: UUID) async {
         await versions.markPendingDeletion(id)
-        guard await uploadHostDeletion(id) else { return }
+        guard await uploadDeletions([id])?.contains(id) == true else { return }
         await versions.confirmDeletion(id)
     }
 
@@ -1559,30 +1574,38 @@ public actor PingScopeCloudSyncService {
             return
         }
         do {
+            var cursor: UUID?
             while drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled, !Task.isCancelled {
-                sampleDeletionDrainRequested = false
                 let batch: [UUID]
                 if let metadataStore = historyStore as? any CloudSyncHistoryMetadataStoring {
-                    batch = try await metadataStore.pendingSampleDeletionBatch(limit: 200)
+                    batch = try await metadataStore.pendingSampleDeletionBatch(limit: 200, after: cursor)
                 } else {
                     batch = Array(try await tombstoneStore.pendingSampleDeletions()
+                        .filter { id in cursor.map { id.uuidString > $0.uuidString } ?? true }
                         .sorted { $0.uuidString < $1.uuidString }.prefix(200))
                 }
                 guard drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled else { return }
                 if batch.isEmpty {
-                    sampleDeletionConsecutiveRetryCount = 0
-                    if sampleDeletionDrainRequested { continue }
+                    if !needsRetry {
+                        sampleDeletionConsecutiveRetryCount = 0
+                        if sampleDeletionDrainRequested {
+                            sampleDeletionDrainRequested = false
+                            cursor = nil
+                            continue
+                        }
+                    }
                     return
                 }
-                // Stop on the first failure and retry with capped backoff,
-                // independently of another deletion request arriving.
-                guard await uploadSampleDeletions(batch) else {
+                // A whole-send failure stops this pass. Per-ID failures keep
+                // their tombstones but cannot hide later pages in the queue.
+                guard let confirmedIDs = await uploadDeletions(batch) else {
                     needsRetry = true
                     return
                 }
                 guard drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled else { return }
-                try await tombstoneStore.confirmSampleDeletions(batch)
-                sampleDeletionConsecutiveRetryCount = 0
+                try await tombstoneStore.confirmSampleDeletions(batch.filter(confirmedIDs.contains))
+                if confirmedIDs.count < batch.count { needsRetry = true }
+                cursor = batch.last
             }
         } catch {
             needsRetry = true
@@ -1619,18 +1642,6 @@ public actor PingScopeCloudSyncService {
         sampleDeletionRetryTask?.cancel()
         sampleDeletionRetryTask = nil
         sampleDeletionConsecutiveRetryCount = 0
-    }
-
-    private func uploadSampleDeletions(_ ids: [UUID]) async -> Bool {
-        guard !ids.isEmpty else { return true }
-        let recordIDs = ids.map {
-            CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
-        }
-        do {
-            return try await coordinator.upload(samples: [], hosts: [], deletions: recordIDs)
-        } catch {
-            return false
-        }
     }
 
     public func status() async -> PingScopeCloudSyncStatus {

@@ -208,6 +208,79 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testExplicitFlushPreservesFreshPrefixAcrossAnotherFullDeferredPage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        let base = Date()
+        let deferred = (0..<600).map {
+            PingResult.success(hostID: UUID(), latency: .milliseconds(1), timestamp: base.addingTimeInterval(-Double($0)))
+        }
+        try await history.appendAndWait(deferred)
+        await boundary.setFailures(Dictionary(uniqueKeysWithValues: deferred.map {
+            ($0.id, Array(repeating: CKError(.permissionFailure), count: 4))
+        }))
+        await service.setEnabled(true, hosts: [])
+        try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+        let fresh = PingResult.success(hostID: UUID(), latency: .milliseconds(2), timestamp: base.addingTimeInterval(1))
+        try await CloudSyncingHistoryStore(destination: history, service: service).appendAndWait([fresh])
+
+        _ = await service.uploadSamples([])
+
+        let batchesBeforeContinuation = await boundary.sampleBatches()
+        XCTAssertEqual(batchesBeforeContinuation.map(\.count), [300, 300])
+        try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+        XCTAssertTrue(sleeper.releaseNext())
+        do {
+            try await waitForDrain { (try? await history.unsyncedSampleIDs(matching: [fresh.id]).isEmpty) == true }
+        } catch {
+            XCTFail("fresh sample was not acknowledged after the explicit flush and its continuation")
+            throw error
+        }
+        let pending = try await history.unsyncedSamples(limit: 700)
+        XCTAssertEqual(Set(pending.map(\.id)), Set(deferred.map(\.id)))
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testUnconfirmedDeletionPrefixDoesNotStarveLaterTombstones() async throws {
+        for rejectedCount in [1, 200] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let history = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+            let boundary = DrainHardeningBoundary()
+            let sleeper = GatedBackoffRecordingSleeper()
+            defer { sleeper.cancelAll() }
+            let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+            await service.setEnabled(true, hosts: [])
+            await service.drainPendingSampleDeletions()
+            let ids = try (1...201).map {
+                try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", $0)))
+            }
+            let rejected = Set(ids.prefix(rejectedCount))
+            await boundary.setUnconfirmedDeletionIDs(rejected)
+            await service.markSampleDeletions(ids)
+
+            await service.drainPendingSampleDeletions()
+
+            let pending = try await history.pendingSampleDeletions()
+            let batches = await boundary.deletionBatches()
+            XCTAssertEqual(pending, rejected, "positively confirmed peers must leave the durable queue")
+            XCTAssertEqual(batches, [Array(ids.prefix(200)), [ids[200]]], "every original ID gets one attempt per scan")
+            try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
+            XCTAssertEqual(sleeper.backoffDelays(), [.seconds(1)])
+            XCTAssertTrue(sleeper.releaseNext())
+            try await sleeper.waitForBackoffCount(2)
+            let retryBatches = await boundary.deletionBatches()
+            XCTAssertEqual(retryBatches.dropFirst(2).map(Set.init), [rejected])
+            XCTAssertEqual(sleeper.backoffDelays(), [.seconds(1), .seconds(2)])
+            await service.setEnabled(false, hosts: [])
+        }
+    }
+
     func testDeletionFailureRetriesWithCappedBackoffWithoutAnotherRequest() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -349,8 +422,8 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             secondFinished.fulfill()
         }
         defer { secondDrain.cancel() }
-        // Keep the failing send suspended while the second caller joins it.
-        try await Task.sleep(for: .milliseconds(20))
+        // Keep the failing send suspended until the second caller has joined.
+        try await waitForDrain { await service.sampleDeletionDrainRequested }
         XCTAssertTrue(uploadGate.releaseNext())
         try await waitForCloudCompletion([firstFinished, secondFinished])
 
@@ -1286,10 +1359,13 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         // Sync off: local deletion is local and must not create a CloudKit
         // tombstone or rewrite the defaults queue.
         await service.deleteSamples(ids: [deletedID])
+        let tombstonesBeforeEnable = try await history.pendingSampleDeletions()
         let batchesBeforeEnable = await boundary.deletionBatches()
+        XCTAssertTrue(tombstonesBeforeEnable.isEmpty)
         XCTAssertEqual(batchesBeforeEnable, [])
 
         await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
         let batchesAfterEnable = await boundary.deletionBatches()
         XCTAssertEqual(batchesAfterEnable, [])
         await service.setEnabled(false, hosts: [])
@@ -1490,6 +1566,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     private var remainingWholeUploadFailures = 0
     private var wholeUploadError: Error = DrainHardeningBoundaryError.forced
     private var unknownSampleIDs: Set<UUID> = []
+    private var unconfirmedDeletionIDs: Set<UUID> = []
     private var availability: CloudSyncAccountAvailability = .privateAccount
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
 
@@ -1529,7 +1606,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
             }
         }
 
-        let requested = Set(records.map(\.recordID))
+        let requested = Set(records.map(\.recordID) + deletions)
         var failures: [CKRecord.ID: CKError] = [:]
         for record in sampleRecords {
             guard let id = UUID(uuidString: record.recordID.recordName),
@@ -1541,6 +1618,9 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
         return CloudSyncUploadConfirmation(
             requestedRecordIDs: requested,
             confirmedRecordIDs: requested
+                .subtracting(Set(deletions.filter {
+                    UUID(uuidString: $0.recordName).map(unconfirmedDeletionIDs.contains) ?? false
+                }))
                 .subtracting(Set(failures.keys))
                 .subtracting(Set(sampleRecords.filter {
                     UUID(uuidString: $0.recordID.recordName).map(unknownSampleIDs.contains) ?? false
@@ -1553,6 +1633,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     func setNextSampleUploadHook(_ hook: @escaping @Sendable () async -> Void) { nextSampleUploadHook = hook }
     func setNextDeletionUploadHook(_ hook: @escaping @Sendable () async -> Void) { nextDeletionUploadHook = hook }
     func setUnknownSampleIDs(_ ids: Set<UUID>) { unknownSampleIDs = ids }
+    func setUnconfirmedDeletionIDs(_ ids: Set<UUID>) { unconfirmedDeletionIDs = ids }
     func failWholeUploads(count: Int, error: Error = DrainHardeningBoundaryError.forced) {
         remainingWholeUploadFailures = count
         wholeUploadError = error
@@ -1743,7 +1824,7 @@ private actor SuspendedRetryBoundary: CloudSyncEngineBoundary {
             .filter { $0.recordType == PingScopeCloudKitModel.RecordType.pingSample }
             .compactMap { UUID(uuidString: $0.recordID.recordName) }
         guard !ids.isEmpty else {
-            return CloudSyncUploadConfirmation(confirming: records)
+            return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
         }
         batches.append(ids)
         if batches.count == 1 {
@@ -1752,7 +1833,7 @@ private actor SuspendedRetryBoundary: CloudSyncEngineBoundary {
             }
             throw CKError(.networkFailure, userInfo: [CKErrorRetryAfterKey: 5.0])
         }
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func waitForFirstUpload(timeout: Duration = .seconds(1)) async throws {
@@ -1798,7 +1879,7 @@ private actor RecoveryDrainBoundary: CloudSyncEngineBoundary {
                 uploadedHosts.append(host)
             }
         }
-        return CloudSyncUploadConfirmation(confirming: records)
+        return CloudSyncUploadConfirmation(confirming: records, deletions: deletions)
     }
 
     func setAvailability(_ availability: CloudSyncAccountAvailability) {

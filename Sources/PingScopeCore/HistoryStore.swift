@@ -71,6 +71,7 @@ public protocol PendingSampleDeletionStoring: Sendable {
 /// entries commit together, and rejected host versions use indexed lookups.
 public protocol CloudSyncHistoryMetadataStoring: PendingSampleDeletionStoring {
     func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID]
+    func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID]
     func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID>
     func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws
     func rejectedHostVersionReceipt(
@@ -441,6 +442,10 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
 
     public func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
         try await worker.pendingSampleDeletionBatch(limit: limit)
+    }
+
+    public func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID] {
+        try await worker.pendingSampleDeletionBatch(limit: limit, after: id)
     }
 
     public func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> {
@@ -900,6 +905,27 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try self.openIfNeeded()
             return try self.withStatement("SELECT id FROM pending_sample_deletions ORDER BY rowid ASC LIMIT ?;") { statement in
                 sqlite3_bind_int64(statement, 1, Int64(limit))
+                return try self.sampleDeletionIDs(from: statement)
+            }
+        }
+    }
+
+    func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID] {
+        guard limit > 0 else { return [] }
+        return try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            // The primary-key order survives acknowledgement of the cursor
+            // row and lets a drain advance past unconfirmed tombstones.
+            let sql = id == nil
+                ? "SELECT id FROM pending_sample_deletions ORDER BY id ASC LIMIT ?;"
+                : "SELECT id FROM pending_sample_deletions WHERE id > ? ORDER BY id ASC LIMIT ?;"
+            return try self.withStatement(sql) { statement in
+                if let id {
+                    self.bindText(id.uuidString, to: 1, in: statement)
+                    sqlite3_bind_int64(statement, 2, Int64(limit))
+                } else {
+                    sqlite3_bind_int64(statement, 1, Int64(limit))
+                }
                 return try self.sampleDeletionIDs(from: statement)
             }
         }
