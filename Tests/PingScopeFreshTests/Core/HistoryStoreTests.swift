@@ -3,6 +3,37 @@ import SQLite3
 @testable import PingScopeCore
 
 final class HistoryStoreTests: XCTestCase {
+    func testPendingDeletionQueriesBoundWorkAndPropagateStorageFailures() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let ids = (0..<501).map { _ in UUID() }
+        await store.markPendingSampleDeletions(ids)
+        let batch = try await store.pendingSampleDeletionBatch(limit: 200)
+        let matching = try await store.pendingSampleDeletions(matching: [ids[450], UUID()])
+        XCTAssertEqual(batch, Array(ids.prefix(200)))
+        XCTAssertEqual(matching, [ids[450]])
+        try executeHistorySQL("DROP TABLE pending_sample_deletions;", url: url)
+        do {
+            _ = try await store.pendingSampleDeletions()
+            XCTFail("a read error must not look like an empty outbox")
+        } catch {}
+        do {
+            try await store.confirmSampleDeletions([ids[0]])
+            XCTFail("a failed acknowledgement must stop the drain")
+        } catch {}
+    }
+
+    func testRemoteInsertChecksTombstonesInItsWriteTransaction() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let hostID = UUID()
+        let deleted = PingResult.success(hostID: hostID, latency: .milliseconds(1))
+        let visible = PingResult.success(hostID: hostID, latency: .milliseconds(2))
+        await store.markPendingSampleDeletions([deleted.id])
+        try await store.upsertRemoteSamples([deleted, visible])
+        let rows = await store.samples(hostID: hostID, since: .distantPast, limit: 10)
+        XCTAssertEqual(rows.map(\.id), [visible.id])
+    }
+
     func testSampleDeletionAndTombstoneCommitTogetherAndRollBackTogether() async throws {
         let url = temporaryHistoryURL()
         let store = SQLiteHistoryStore(url: url)
@@ -13,7 +44,7 @@ final class HistoryStoreTests: XCTestCase {
             try await store.deleteSamplesAndMarkPendingDeletions(ids: [sample.id])
             XCTFail("delete should fail")
         } catch {}
-        let failedPending = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        let failedPending = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
         let retained = await store.samples(hostID: sample.hostID, since: .distantPast, limit: 10)
         XCTAssertTrue(failedPending.isEmpty, "a failed row delete must roll back its tombstone")
         XCTAssertEqual(retained.map(\.id), [sample.id])
@@ -21,7 +52,7 @@ final class HistoryStoreTests: XCTestCase {
         try removeFailingHistoryPruneTrigger(url: url)
         try await store.deleteSamplesAndMarkPendingDeletions(ids: [sample.id])
         let reopened = SQLiteHistoryStore(url: url)
-        let pending = await reopened.pendingSampleDeletions()
+        let pending = try await reopened.pendingSampleDeletions()
         let rows = await reopened.samples(hostID: sample.hostID, since: .distantPast, limit: 10)
         XCTAssertEqual(pending, [sample.id])
         XCTAssertTrue(rows.isEmpty)
@@ -54,15 +85,15 @@ final class HistoryStoreTests: XCTestCase {
         await store.markPendingSampleDeletions(Array(ids.prefix(3)))
 
         let reopened = SQLiteHistoryStore(url: url)
-        let pending = await reopened.pendingSampleDeletions()
+        let pending = try await reopened.pendingSampleDeletions()
         XCTAssertEqual(pending, Set(ids))
-        await reopened.confirmSampleDeletions(Array(ids.prefix(2)))
-        await reopened.confirmSampleDeletions([ids[0], UUID()])
+        try await reopened.confirmSampleDeletions(Array(ids.prefix(2)))
+        try await reopened.confirmSampleDeletions([ids[0], UUID()])
 
-        let remaining = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        let remaining = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
         XCTAssertEqual(remaining, Set(ids.dropFirst(2)))
-        await reopened.confirmSampleDeletions(Array(ids.dropFirst(2)))
-        let empty = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        try await reopened.confirmSampleDeletions(Array(ids.dropFirst(2)))
+        let empty = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
         XCTAssertTrue(empty.isEmpty)
     }
 
@@ -360,7 +391,7 @@ final class HistoryStoreTests: XCTestCase {
         await store.append(old)
         await store.append(.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120)).withHostMetadata(from: host))
 
-        let pending = await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        let pending = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
         XCTAssertTrue(pending.contains(old.id), "the deletion must be durable before its detached callback runs")
 
         // Handler fires detached after commit; poll briefly.

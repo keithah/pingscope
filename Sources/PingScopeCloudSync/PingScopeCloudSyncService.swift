@@ -147,8 +147,8 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             .compactMap(UUID.init(uuidString:)))
         if !ids.isEmpty {
             await tombstoneStore.markPendingSampleDeletions(Array(ids))
-            let persisted = await tombstoneStore.pendingSampleDeletions()
-            guard ids.isSubset(of: persisted) else {
+            guard let persisted = try? await tombstoneStore.pendingSampleDeletions(),
+                  ids.isSubset(of: persisted) else {
                 DebugLog.write("CloudKit legacy sample deletion import failed; source retained")
                 return false
             }
@@ -368,6 +368,17 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
 
     func confirmSampleDeletions(_ ids: [UUID]) {
         pendingSampleDeletionIDs.subtract(ids)
+        // A nonpersistent store keeps the legacy source until confirmation.
+        // Remove only acknowledged legacy IDs so relaunch cannot replay them.
+        if let legacy = defaults.stringArray(forKey: Self.legacySampleDeletionDefaultsKey) {
+            let confirmed = Set(ids)
+            let remaining = legacy.filter { UUID(uuidString: $0).map { !confirmed.contains($0) } ?? false }
+            if remaining.isEmpty {
+                defaults.removeObject(forKey: Self.legacySampleDeletionDefaultsKey)
+            } else {
+                defaults.set(remaining, forKey: Self.legacySampleDeletionDefaultsKey)
+            }
+        }
     }
 
     private func persist() {
@@ -419,7 +430,12 @@ private actor CloudSyncRemoteReceiver {
     }
 
     func apply(records: [CKRecord], deletions: [CloudSyncRemoteDeletion]) async {
-        guard await versions.preparePersistence(tombstoneStore: tombstoneStore) else { return }
+        // Production startup prepares persistence before starting the engine.
+        // Retain this guard for direct callers, which must not bypass import.
+        guard await versions.preparePersistence(tombstoneStore: tombstoneStore) else {
+            DebugLog.write("CloudKit remote apply refused before legacy metadata import completed")
+            return
+        }
         // Defense in depth: only ever apply our own zone's changes, even if
         // a database subscription delivers another zone's records.
         let records = records.filter { $0.recordID.zoneID == PingScopeCloudKitModel.zoneID }
@@ -431,17 +447,17 @@ private actor CloudSyncRemoteReceiver {
             // Never resurrect samples this device has already deleted locally
             // and is still trying to delete in CloudKit (pending tombstones),
             // e.g. when a fresh engine refetches before the deletion drain.
-            let pendingSampleDeletions = await tombstoneStore.pendingSampleDeletions()
-            let visibleSampleRecords = sampleRecords.filter { record in
-                guard let id = UUID(uuidString: record.recordID.recordName) else { return true }
-                return !pendingSampleDeletions.contains(id)
-            }
             do {
+                let pendingSampleDeletions = try await pendingTombstones(for: sampleRecords)
+                let visibleSampleRecords = sampleRecords.filter { record in
+                    guard let id = UUID(uuidString: record.recordID.recordName) else { return true }
+                    return !pendingSampleDeletions.contains(id)
+                }
                 try await CloudSyncRemoteChangeApplier.apply(sampleRecords: visibleSampleRecords, to: historyStore)
                 // A local delete can commit after the tombstone snapshot above
                 // and before this write. Reconcile against tombstones recorded
                 // during the apply so a deleted sample does not stay restored.
-                let currentTombstones = await tombstoneStore.pendingSampleDeletions()
+                let currentTombstones = try await pendingTombstones(for: visibleSampleRecords)
                 let newlyTombstonedIDs = visibleSampleRecords.compactMap { record -> UUID? in
                     guard let id = UUID(uuidString: record.recordID.recordName),
                           currentTombstones.contains(id),
@@ -526,7 +542,7 @@ private actor CloudSyncRemoteReceiver {
                 // Only clear tombstones after the local delete actually
                 // succeeded: clearing them on failure would leave the local
                 // row stuck with no retry (the engine will not redeliver).
-                await tombstoneStore.confirmSampleDeletions(remotelyDeletedSampleIDs)
+                try await tombstoneStore.confirmSampleDeletions(remotelyDeletedSampleIDs)
             }
         } catch {
             DebugLog.write("CloudKit remote sample delete failed; tombstones kept: \(cloudSyncErrorSummary(error))")
@@ -566,6 +582,14 @@ private actor CloudSyncRemoteReceiver {
             await acceptedHostStateHandler?(hostState)
         }
     }
+
+    private func pendingTombstones(for records: [CKRecord]) async throws -> Set<UUID> {
+        let ids = records.compactMap { UUID(uuidString: $0.recordID.recordName) }
+        if let metadataStore = historyStore as? any CloudSyncHistoryMetadataStoring {
+            return try await metadataStore.pendingSampleDeletions(matching: ids)
+        }
+        return try await tombstoneStore.pendingSampleDeletions().intersection(ids)
+    }
 }
 
 public actor PingScopeCloudSyncService {
@@ -598,6 +622,8 @@ public actor PingScopeCloudSyncService {
     private var consecutiveRetryCount = 0
     private var sampleIDsAwaitingLocalAcknowledgement: [UUID] = []
     private var lastDrainReachedEmptyQueue = false
+    private var sampleDeletionDrainTask: Task<Void, Never>?
+    private var sampleDeletionDrainRequested = false
 
     public init(
         historyStore: any PingHistoryStore,
@@ -1330,36 +1356,62 @@ public actor PingScopeCloudSyncService {
         return await versions.isSyncPreferred()
     }
 
-    /// Runs the pending-deletion drain detached so enabling sync (and the
+    /// Schedules the pending-deletion drain so enabling sync (and the
     /// activation state derived from it) never waits on a deletion backlog.
     /// The coordinator serializes uploads,
     /// and failures stay queued for the next drain.
     private func schedulePendingSampleDeletionDrain() {
-        Task.detached { [weak self] in
-            await self?.drainPendingSampleDeletions()
-        }
+        _ = startPendingSampleDeletionDrain()
     }
 
     public func drainPendingSampleDeletions() async {
+        await startPendingSampleDeletionDrain()?.value
+    }
+
+    private func startPendingSampleDeletionDrain() -> Task<Void, Never>? {
+        guard isSyncEnabled, requestedSyncEnabled else { return nil }
+        sampleDeletionDrainRequested = true
+        if let sampleDeletionDrainTask { return sampleDeletionDrainTask }
         let drainLifecycle = lifecycleGeneration
-        guard isSyncEnabled, requestedSyncEnabled else { return }
+        let task = Task { await self.runPendingSampleDeletionDrain(lifecycle: drainLifecycle) }
+        sampleDeletionDrainTask = task
+        return task
+    }
+
+    private func runPendingSampleDeletionDrain(lifecycle drainLifecycle: UInt) async {
+        defer {
+            sampleDeletionDrainTask = nil
+            // A new enable may have joined an old generation's in-flight
+            // upload. Give that new lifecycle its own drain after teardown.
+            if drainLifecycle != lifecycleGeneration, sampleDeletionDrainRequested {
+                _ = startPendingSampleDeletionDrain()
+            }
+        }
         guard await versions.preparePersistence(tombstoneStore: tombstoneStore) else { return }
-        let pendingIDs = await tombstoneStore.pendingSampleDeletions().sorted { $0.uuidString < $1.uuidString }
-        let batchSize = 200
-        for startIndex in stride(from: 0, to: pendingIDs.count, by: batchSize) {
-            guard drainLifecycle == lifecycleGeneration,
-                  isSyncEnabled,
-                  requestedSyncEnabled,
-                  !Task.isCancelled else { return }
-            let endIndex = min(pendingIDs.count, startIndex + batchSize)
-            let batch = Array(pendingIDs[startIndex..<endIndex])
-            guard await uploadSampleDeletions(batch) else { continue }
-            // An account/lifecycle switch during the upload owns a new
-            // generation; leave the tombstones for its own drain.
-            guard drainLifecycle == lifecycleGeneration,
-                  isSyncEnabled,
-                  requestedSyncEnabled else { return }
-            await tombstoneStore.confirmSampleDeletions(batch)
+        do {
+            while drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled, !Task.isCancelled {
+                sampleDeletionDrainRequested = false
+                let batch: [UUID]
+                if let metadataStore = historyStore as? any CloudSyncHistoryMetadataStoring {
+                    batch = try await metadataStore.pendingSampleDeletionBatch(limit: 200)
+                } else {
+                    batch = Array(try await tombstoneStore.pendingSampleDeletions()
+                        .sorted { $0.uuidString < $1.uuidString }.prefix(200))
+                }
+                guard drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled else { return }
+                if batch.isEmpty {
+                    if sampleDeletionDrainRequested { continue }
+                    return
+                }
+                // An offline/rate-limited request parks the whole drain.
+                // The next trigger retries the durable queue without flooding
+                // the shared upload lane with every remaining batch.
+                guard await uploadSampleDeletions(batch) else { return }
+                guard drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled else { return }
+                try await tombstoneStore.confirmSampleDeletions(batch)
+            }
+        } catch {
+            DebugLog.write("CloudKit sample deletion drain storage failed; queue retained: \(error)")
         }
     }
 
@@ -1504,7 +1556,7 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
             await destination.prune(olderThan: cutoff)
         }
         // One drain for the whole prune, not one per chunk.
-        await service.drainPendingSampleDeletions()
+        Task.detached { await service.drainPendingSampleDeletions() }
     }
     public func deleteAll() async {
         // Local reset only. Propagating deleteAll would erase every

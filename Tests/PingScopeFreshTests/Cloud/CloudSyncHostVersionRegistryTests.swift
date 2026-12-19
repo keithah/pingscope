@@ -6,6 +6,26 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testFallbackConfirmationRemovesOnlyAcknowledgedLegacyTombstones() async throws {
+        let suite = "CloudSyncLegacyFallback.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ids = [UUID(), UUID()]
+        let key = "PingScope.CloudSync.PendingSampleDeletions"
+        defaults.set(ids.map(\.uuidString), forKey: key)
+        let registry = CloudSyncHostVersionRegistry(suiteName: suite)
+        let ready = await registry.preparePersistence(tombstoneStore: registry)
+        XCTAssertTrue(ready)
+        await registry.confirmSampleDeletions([ids[0]])
+        XCTAssertEqual(defaults.stringArray(forKey: key), [ids[1].uuidString])
+        let reloaded = CloudSyncHostVersionRegistry(suiteName: suite)
+        _ = await reloaded.preparePersistence(tombstoneStore: reloaded)
+        let pending = await reloaded.pendingSampleDeletions()
+        XCTAssertEqual(pending, [ids[1]])
+        await reloaded.confirmSampleDeletions([ids[1]])
+        XCTAssertNil(defaults.object(forKey: key))
+    }
+
     func testRemoteDeletionRejectsQueuedHostSaveButAllowsLaterRecreation() async throws {
         try await withRegistry { registry in
             let host = localHost()

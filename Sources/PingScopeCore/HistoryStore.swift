@@ -62,14 +62,16 @@ public struct HistoryWeeklyDigestSample: Equatable, Sendable, Identifiable {
 /// CloudKit. SQLite-backed history stores implement this so the queue can grow
 /// without rewriting every ID into UserDefaults.
 public protocol PendingSampleDeletionStoring: Sendable {
-    func pendingSampleDeletions() async -> Set<UUID>
+    func pendingSampleDeletions() async throws -> Set<UUID>
     func markPendingSampleDeletions(_ ids: [UUID]) async
-    func confirmSampleDeletions(_ ids: [UUID]) async
+    func confirmSampleDeletions(_ ids: [UUID]) async throws
 }
 
 /// Cloud sync metadata colocated with history so deletes and their outbox
 /// entries commit together, and rejected host versions use indexed lookups.
 public protocol CloudSyncHistoryMetadataStoring: PendingSampleDeletionStoring {
+    func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID]
+    func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID>
     func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws
     func rejectedHostVersionReceipt(
         hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
@@ -389,16 +391,24 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
         await worker.deleteAll()
     }
 
-    public func pendingSampleDeletions() async -> Set<UUID> {
-        await worker.pendingSampleDeletions()
+    public func pendingSampleDeletions() async throws -> Set<UUID> {
+        Set(try await worker.pendingSampleDeletionBatch(limit: Int.max))
+    }
+
+    public func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
+        try await worker.pendingSampleDeletionBatch(limit: limit)
+    }
+
+    public func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await worker.pendingSampleDeletions(matching: ids)
     }
 
     public func markPendingSampleDeletions(_ ids: [UUID]) async {
         await worker.markPendingSampleDeletions(ids)
     }
 
-    public func confirmSampleDeletions(_ ids: [UUID]) async {
-        await worker.confirmSampleDeletions(ids)
+    public func confirmSampleDeletions(_ ids: [UUID]) async throws {
+        try await worker.confirmSampleDeletions(ids)
     }
 
     public func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws {
@@ -825,31 +835,40 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func pendingSampleDeletions() async -> Set<UUID> {
-        do {
-            return try await performWithSQLiteRetry {
-                try self.openIfNeeded()
-                var ids = Set<UUID>()
-                try self.withStatement(
-                    "SELECT id FROM pending_sample_deletions ORDER BY rowid ASC;"
-                ) { statement in
-                    while true {
-                        let result = sqlite3_step(statement)
-                        if result == SQLITE_DONE { break }
-                        guard result == SQLITE_ROW else {
-                            throw self.sqliteError(.stepFailed, code: result)
-                        }
-                        if let text = self.text(at: 0, in: statement),
-                           let id = UUID(uuidString: text) {
-                            ids.insert(id)
-                        }
-                    }
-                }
-                return ids
+    func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
+        guard limit > 0 else { return [] }
+        return try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            return try self.withStatement("SELECT id FROM pending_sample_deletions ORDER BY rowid ASC LIMIT ?;") { statement in
+                sqlite3_bind_int64(statement, 1, Int64(limit))
+                return try self.sampleDeletionIDs(from: statement)
             }
-        } catch {
-            logger?("pending sample deletion query failed: \(error)")
-            return []
+        }
+    }
+
+    func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            return try self.pendingSampleDeletionsSync(matching: ids)
+        }
+    }
+
+    private func pendingSampleDeletionsSync(matching ids: [UUID]) throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        let json = String(decoding: try metadataEncoder.encode(ids.map(\.uuidString)), as: UTF8.self)
+        return try withStatement("SELECT id FROM pending_sample_deletions WHERE id IN (SELECT value FROM json_each(?));") { statement in
+            bindText(json, to: 1, in: statement)
+            return Set(try sampleDeletionIDs(from: statement))
+        }
+    }
+
+    private func sampleDeletionIDs(from statement: OpaquePointer) throws -> [UUID] {
+        var ids: [UUID] = []
+        while true {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { return ids }
+            guard result == SQLITE_ROW else { throw sqliteError(.stepFailed, code: result) }
+            if let text = text(at: 0, in: statement), let id = UUID(uuidString: text) { ids.append(id) }
         }
     }
 
@@ -867,19 +886,15 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func confirmSampleDeletions(_ ids: [UUID]) async {
+    func confirmSampleDeletions(_ ids: [UUID]) async throws {
         guard !ids.isEmpty else { return }
-        do {
-            try await performWithSQLiteRetry {
-                try self.openIfNeeded()
-                try self.withImmediateTransaction {
-                    try self.executeIDBatches(ids: ids) { placeholders in
-                        "DELETE FROM pending_sample_deletions WHERE id IN (\(placeholders));"
-                    }
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            try self.withImmediateTransaction {
+                try self.executeIDBatches(ids: ids) { placeholders in
+                    "DELETE FROM pending_sample_deletions WHERE id IN (\(placeholders));"
                 }
             }
-        } catch {
-            logger?("pending sample deletion confirm failed: \(error)")
         }
     }
 
@@ -1074,7 +1089,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         replacingExisting: Bool
     ) throws {
         try withImmediateTransaction {
-            _ = try insertRows(results, synced: synced, replacingExisting: replacingExisting)
+            // A local deletion may race the receiver's earlier lookup. Check
+            // pending tombstones in the same transaction as the remote insert.
+            let pending = synced ? try pendingSampleDeletionsSync(matching: results.map(\.id)) : []
+            _ = try insertRows(results.filter { !pending.contains($0.id) }, synced: synced, replacingExisting: replacingExisting)
         }
     }
 

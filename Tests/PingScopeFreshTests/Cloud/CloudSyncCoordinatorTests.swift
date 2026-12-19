@@ -9,6 +9,75 @@ import PingScopeObjCExceptionBoundary
 // live send/fetch, and subscription deletion require an on-device/Xcode smoke.
 
 final class CloudSyncCoordinatorTests: XCTestCase {
+    func testRemoteSamplesFilterPendingTombstonesAndReconcileDeletionsDuringApply() async throws {
+        let history = TombstoneReceiverHistoryStore()
+        let suite = "CloudSyncTombstoneApply.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let service = tombstoneService(history: history, suite: suite)
+        let alreadyDeleted = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        let racingDelete = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+        let visible = PingResult.success(hostID: UUID(), latency: .milliseconds(3))
+        await history.markPendingSampleDeletions([alreadyDeleted.id])
+        await history.configure(tombstoneDuringUpsert: racingDelete.id)
+        await service.applyRemoteChanges(records: [alreadyDeleted, racingDelete, visible].map { PingSampleRecordMapper.record(from: $0) })
+        let remaining = await history.storedIDs()
+        XCTAssertEqual(remaining, [visible.id])
+    }
+
+    func testTombstoneReadFailureSkipsRemoteWritesAndDeleteFailureKeepsTombstone() async throws {
+        let history = TombstoneReceiverHistoryStore()
+        let suite = "CloudSyncTombstoneErrors.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let service = tombstoneService(history: history, suite: suite)
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        let record = PingSampleRecordMapper.record(from: sample)
+        await history.configure(readFails: true)
+        await service.applyRemoteChanges(records: [record])
+        let skipped = await history.storedIDs()
+        XCTAssertTrue(skipped.isEmpty)
+
+        await history.configure(deleteFails: true)
+        await history.append(sample)
+        await history.markPendingSampleDeletions([sample.id])
+        let deletion = CloudSyncRemoteDeletion(recordID: record.recordID, recordType: record.recordType)
+        await service.applyRemoteChanges(records: [], deletions: [deletion])
+        let pending = try await history.pendingSampleDeletions()
+        XCTAssertEqual(pending, [sample.id])
+        await history.configure()
+        await service.applyRemoteChanges(records: [], deletions: [deletion])
+        let confirmed = try await history.pendingSampleDeletions()
+        let rows = await history.storedIDs()
+        XCTAssertTrue(confirmed.isEmpty)
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testMirroredPruneFailureDoesNotRunUnmirroredFallback() async throws {
+        let history = TombstoneReceiverHistoryStore()
+        let suite = "CloudSyncPruneFailure.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let service = tombstoneService(history: history, suite: suite)
+        await service.setEnabled(true, hosts: [])
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1), timestamp: .distantPast)
+        await history.append(sample)
+        await history.configure(deleteFails: true)
+        await CloudSyncingHistoryStore(destination: history, service: service).prune(olderThan: Date())
+        let rows = await history.storedIDs()
+        let pending = try await history.pendingSampleDeletions()
+        let fallbackCount = await history.pruneCount()
+        XCTAssertEqual(rows, [sample.id])
+        XCTAssertTrue(pending.isEmpty)
+        XCTAssertEqual(fallbackCount, 0)
+        await service.setEnabled(false, hosts: [])
+    }
+
+    private func tombstoneService(history: TombstoneReceiverHistoryStore, suite: String) -> PingScopeCloudSyncService {
+        PingScopeCloudSyncService(
+            historyStore: history, hostStore: LockedSharedHostStore(state: SharedHostStoreState(hosts: [])),
+            boundary: RecordingCloudSyncBoundary(failingUploadAttempts: []),
+            recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+    }
+
     func testMonitoredHostRecordRoundTripPreservesDisplayColorInsideConfigJSON() throws {
         let config = HostConfig(
             id: UUID(),
@@ -3667,4 +3736,49 @@ private actor ThrowingUploadBoundary: CloudSyncEngineBoundary {
         _ = deletions
         throw ThrowingUploadBoundaryError.forced
     }
+}
+
+private actor TombstoneReceiverHistoryStore: PingHistoryStore, PendingSampleDeletionStoring {
+    private enum Failure: Error { case forced }
+    private var rows: [UUID: PingResult] = [:]
+    private var pending: Set<UUID> = []
+    private var readFails = false
+    private var deleteFails = false
+    private var tombstoneDuringUpsert: UUID?
+    private var fallbackPrunes = 0
+
+    func configure(readFails: Bool = false, deleteFails: Bool = false, tombstoneDuringUpsert: UUID? = nil) {
+        self.readFails = readFails
+        self.deleteFails = deleteFails
+        self.tombstoneDuringUpsert = tombstoneDuringUpsert
+    }
+    func append(_ result: PingResult) { rows[result.id] = result }
+    func append(_ results: [PingResult]) { results.forEach { rows[$0.id] = $0 } }
+    func upsertRemoteSamples(_ results: [PingResult]) {
+        append(results)
+        if let tombstoneDuringUpsert { pending.insert(tombstoneDuringUpsert) }
+    }
+    func deleteSamples(ids: [UUID]) throws {
+        if deleteFails { throw Failure.forced }
+        ids.forEach { rows[$0] = nil }
+    }
+    func pendingSampleDeletions() throws -> Set<UUID> {
+        if readFails { throw Failure.forced }
+        return pending
+    }
+    func markPendingSampleDeletions(_ ids: [UUID]) { pending.formUnion(ids) }
+    func confirmSampleDeletions(_ ids: [UUID]) { pending.subtract(ids) }
+    func storedIDs() -> Set<UUID> { Set(rows.keys) }
+    func samples(hostID: UUID, since: Date, limit: Int) -> [PingResult] {
+        Array(rows.values.filter { $0.hostID == hostID && $0.timestamp >= since }.prefix(limit))
+    }
+    func latestSamples(hostID: UUID, since: Date, limit: Int) -> [PingResult] {
+        samples(hostID: hostID, since: since, limit: limit)
+    }
+    func sampleIDs(olderThan cutoff: Date, limit: Int) -> [UUID] {
+        Array(rows.values.filter { $0.timestamp < cutoff }.map(\.id).prefix(limit))
+    }
+    func prune(olderThan cutoff: Date) { fallbackPrunes += 1 }
+    func pruneCount() -> Int { fallbackPrunes }
+    func deleteAll() { rows.removeAll() }
 }
