@@ -1,6 +1,6 @@
 # PingScope Privacy Policy
 
-PingScope is a local network latency monitor for macOS, with an iOS companion app. It does not require an account and does not collect, sell, or share personal information.
+PingScope is a local network latency monitor for macOS, with an iOS companion app. It does not require a PingScope account and does not sell or share personal information. PingScope does not operate analytics, tracking, advertising, or telemetry servers. If you opt in to History map tagging and iCloud Sync, precise location coordinates you attach to history samples are uploaded to your private iCloud database under your iCloud account so your devices can show the same map; this is used only for app functionality and is not accessible to PingScope.
 
 PingScope stores app settings, configured hosts, recent samples, local history, overlay position, notification preferences, and optional widget snapshots locally on your device. If widget support is enabled, PingScope writes a small status snapshot to its App Group container so the widget can display current network status.
 

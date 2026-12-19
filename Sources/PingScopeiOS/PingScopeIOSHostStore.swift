@@ -240,7 +240,11 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     private func recoverLegacyBackupIfDecodable() -> (hosts: [HostConfig], primaryHostID: UUID?, selectedHostID: UUID?)? {
         let shared = sharedStore.load()
         if shared.source == .unreadable { return nil }
-        if let existing = shared.state, existing.hosts != defaultHosts { return nil }
+        if let existing = shared.state,
+           existing.hosts != defaultHosts,
+           !isUntouchedDefaultSeed(existing.hosts) {
+            return nil
+        }
         if let data = defaults.data(forKey: Self.legacyBackupCurrentKey),
            let state = try? SharedHostStoreCodec.decode(data) {
             let hosts = HostConfig.sanitizedHosts(state.hosts)
@@ -266,6 +270,19 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             return (hosts, nil, recovered.selectedHostID)
         }
         return nil
+    }
+
+    /// Generated default hosts get fresh UUIDs on each process launch, so a
+    /// previously persisted default seed cannot be compared by identity. Compare
+    /// every persisted field except the generated ID to detect an untouched seed.
+    private func isUntouchedDefaultSeed(_ hosts: [HostConfig]) -> Bool {
+        let expected = defaultHosts
+        guard hosts.count == expected.count else { return false }
+        return zip(hosts, expected).allSatisfy { stored, template in
+            var normalized = stored
+            normalized.id = template.id
+            return normalized == template
+        }
     }
 
     private func clearLegacyBackup() {

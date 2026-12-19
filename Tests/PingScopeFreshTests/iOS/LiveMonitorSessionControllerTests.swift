@@ -1950,6 +1950,52 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(legacyDefaults.data(forKey: SharedHostStoreKeys.current), undecodable)
     }
 
+    func testIOSHostStoreRecoversLegacyBackupWithFreshDefaultHostIDsOnLaterLaunch() throws {
+        let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
+        let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        let sharedDefaults = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+        defer {
+            legacyDefaults.removePersistentDomain(forName: legacySuite)
+            sharedDefaults.removePersistentDomain(forName: sharedSuite)
+        }
+        let undecodable = Data("future host envelope".utf8)
+        legacyDefaults.set(undecodable, forKey: SharedHostStoreKeys.current)
+
+        let firstDefaults = [HostConfig.defaultInternet]
+        let firstStore = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: firstDefaults,
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        let firstState = firstStore.load()
+        XCTAssertEqual(firstState.hosts.map(\.id), firstDefaults.map(\.id))
+        firstStore.save(hosts: firstState.hosts, selectedHostID: firstState.selectedHost.id)
+
+        let recoveredHost = HostConfig(
+            id: UUID(),
+            displayName: "Recovered",
+            address: "recovered.example.com"
+        )
+        let encoded = try SharedHostStoreCodec.encode(SharedHostStoreState(
+            hosts: [recoveredHost],
+            selectedHostID: recoveredHost.id
+        ))
+        legacyDefaults.set(encoded, forKey: SharedHostStoreKeys.current)
+        sharedDefaults.set(encoded, forKey: "PingScope.iOS.hostStore.legacyBackup.current")
+
+        let secondStore = PingScopeIOSHostStore(
+            defaults: sharedDefaults,
+            defaultHosts: [HostConfig.defaultInternet],
+            migratesFromStandard: true,
+            legacyDefaults: legacyDefaults
+        )
+        let secondState = secondStore.load()
+        XCTAssertEqual(secondState.hosts.map(\.id), [recoveredHost.id])
+        XCTAssertEqual(secondState.selectedHost.id, recoveredHost.id)
+    }
+
     func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
         let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
         let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"

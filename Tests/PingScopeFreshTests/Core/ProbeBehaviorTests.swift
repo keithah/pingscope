@@ -211,6 +211,9 @@ final class ProbeBehaviorTests: XCTestCase {
         XCTAssertEqual(ProcessICMPProbe.parseRoundTripMilliseconds(from: "a time=0.081 ms\nb time=9 ms"), 0.081)
         XCTAssertNil(ProcessICMPProbe.parseRoundTripMilliseconds(from: "no reply here"))
         XCTAssertNil(ProcessICMPProbe.parseRoundTripMilliseconds(from: "x time=abc ms"))
+        XCTAssertEqual(ProcessICMPProbe.failureReason(forTerminationStatus: 2), .timeout)
+        XCTAssertEqual(ProcessICMPProbe.failureReason(forTerminationStatus: 1), .unknown)
+        XCTAssertEqual(ProcessICMPProbe.failureReason(forTerminationStatus: 68), .unknown)
     }
 
     func testStarlinkProbeRejectsNonFiniteLatency() async {

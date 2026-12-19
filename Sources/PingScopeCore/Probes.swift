@@ -652,7 +652,10 @@ public struct ProcessICMPProbe: PingProbe {
                     metadata: ProbeMetadata(note: "ICMP reply unparseable")
                 ).withHostMetadata(from: host)
             }
-            return .failure(hostID: host.id, reason: .unknown).withHostMetadata(from: host)
+            return .failure(
+                hostID: host.id,
+                reason: Self.failureReason(forTerminationStatus: result.terminationStatus)
+            ).withHostMetadata(from: host)
         } catch is CancellationError {
             return .failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host)
         } catch AsyncProcessError.timedOut {
@@ -661,6 +664,12 @@ public struct ProcessICMPProbe: PingProbe {
             return .failure(hostID: host.id, reason: .icmpUnavailable).withHostMetadata(from: host)
         }
         #endif
+    }
+
+    /// macOS `ping` exits with status 2 when no echo reply arrives (`-W`
+    /// elapsed); other non-zero statuses indicate an execution or argument error.
+    static func failureReason(forTerminationStatus status: Int32) -> FailureReason {
+        status == 2 ? .timeout : .unknown
     }
 
     /// Extracts the reply RTT from `ping` stdout (`... time=12.345 ms`).
