@@ -299,22 +299,24 @@ extension HTTPSRoundTripError: LocalizedError {
 public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
     public init() {}
 
-    /// Ephemeral session: no shared cookies/cache (a probed host must not
-    /// set state for other targets), and redirects are refused outright so
-    /// a hostile/broken origin cannot bounce probes at internal URLs.
-    private static let session: URLSession = {
+    static func makeSessionConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        return URLSession(
-            configuration: configuration,
-            delegate: RedirectRefusingDelegate.shared,
-            delegateQueue: nil
-        )
-    }()
+        return configuration
+    }
 
-    private final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    /// Ephemeral session: no shared cookies/cache (a probed host must not
+    /// set state for other targets), and redirects are refused outright so
+    /// a hostile/broken origin cannot bounce probes at internal URLs.
+    private static let session: URLSession = URLSession(
+        configuration: makeSessionConfiguration(),
+        delegate: RedirectRefusingDelegate.shared,
+        delegateQueue: nil
+    )
+
+    final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         static let shared = RedirectRefusingDelegate()
         func urlSession(
             _ session: URLSession,
@@ -333,16 +335,16 @@ public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
     }
 
     /// Status classification separated from transport so the health rules
-    /// (2xx/3xx healthy, 4xx/5xx failed, non-HTTP failed) are testable
+    /// (2xx/3xx/4xx healthy, 5xx failed, non-HTTP failed) are testable
     /// without a live endpoint.
     static func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else {
             throw HTTPSRoundTripError.nonHTTPResponse
         }
-        // Status-blind success masked outages (500 counted healthy), but a
-        // 3xx still proves the host responded (apex/www redirects are
-        // common); only 4xx/5xx count as failures.
-        guard (200..<400).contains(http.statusCode) else {
+        // Any 2xx-4xx response proves the host is reachable. A 3xx proves an
+        // apex/www redirect works; a 4xx proves the origin answered. Only a
+        // 5xx server error or an invalid status counts as a failed probe.
+        guard (200..<500).contains(http.statusCode) else {
             throw HTTPSRoundTripError.httpStatus(http.statusCode)
         }
     }

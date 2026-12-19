@@ -64,23 +64,53 @@ final class HTTPSRoundTripFetcherValidationTests: XCTestCase {
         )!
     }
 
-    func testSuccessAndRedirectStatusCodesPassValidation() {
-        for code in [200, 204, 301, 399] {
+    func testReachableStatusCodesPassValidation() {
+        for code in [200, 204, 301, 399, 400, 404, 429] {
             XCTAssertNoThrow(
                 try URLSessionHTTPSRoundTripFetcher.validate(response(statusCode: code)),
-                "HTTP \(code) must count as healthy"
+                "HTTP \(code) proves the host responded and must count as healthy"
             )
         }
     }
 
-    func testErrorStatusCodesThrowWithCode() {
-        for code in [400, 404, 500, 503] {
+    func testServerErrorStatusCodesThrowWithCode() {
+        for code in [500, 503] {
             XCTAssertThrowsError(
                 try URLSessionHTTPSRoundTripFetcher.validate(response(statusCode: code))
             ) { error in
                 XCTAssertEqual(error as? HTTPSRoundTripError, .httpStatus(code))
             }
         }
+    }
+
+    func testFetcherSessionIsEphemeralAndCookieFree() {
+        let configuration = URLSessionHTTPSRoundTripFetcher.makeSessionConfiguration()
+        XCTAssertNil(configuration.httpCookieStorage)
+        XCTAssertNil(configuration.urlCache)
+        XCTAssertEqual(configuration.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
+    }
+
+    func testRedirectDelegateRefusesRedirect() {
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: URL(string: "https://example.com/")!)
+        let redirect = HTTPURLResponse(
+            url: URL(string: "https://example.com/")!,
+            statusCode: 302,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil
+        )!
+        let expectation = expectation(description: "redirect completion")
+        URLSessionHTTPSRoundTripFetcher.RedirectRefusingDelegate.shared.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: redirect,
+            newRequest: URLRequest(url: URL(string: "https://internal.example/")!)
+        ) { request in
+            XCTAssertNil(request, "redirects must be refused")
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 1)
+        task.cancel()
     }
 
     func testNonHTTPResponseThrows() {

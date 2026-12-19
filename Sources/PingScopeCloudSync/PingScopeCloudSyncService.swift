@@ -23,16 +23,29 @@ actor CloudSyncHostVersionRegistry {
     private static let configDefaultsKey = "PingScope.CloudSync.HostConfig"
     private static let pendingDeletionDefaultsKey = "PingScope.CloudSync.PendingHostDeletions"
     private static let pendingSampleDeletionDefaultsKey = "PingScope.CloudSync.PendingSampleDeletions"
-    /// Maximum accepted peer clock skew. Accepted versions stay inside this
-    /// horizon so a far-future record cannot block later edits indefinitely.
-    private static let maximumClockSkew: TimeInterval = 300
+    /// Maximum accepted peer clock skew (one day). Versions inside this
+    /// horizon keep their wire timestamps so LWW ordering survives restarts.
+    /// Records beyond it are poisoned clock skew and cannot block sane edits.
+    static let maximumClockSkew: TimeInterval = 24 * 60 * 60
+    /// Map a wire timestamp into the supported ordering domain. Sane skewed
+    /// timestamps keep their original value so peers agree on LWW order;
+    /// poisoned far-future values collapse to the receive time and cannot
+    /// outrank later normal edits or stale redeliveries.
+    static func effectiveTimestamp(
+        _ date: Date,
+        at now: Date,
+        latestAcceptable: Date? = nil
+    ) -> Date {
+        let horizon = latestAcceptable ?? now.addingTimeInterval(maximumClockSkew)
+        return date > horizon ? now : date
+    }
     private let defaults: UserDefaults
     private let onPersist: @Sendable () -> Void
     private var modifiedAtByID: [UUID: Date]
     private var configByID: [UUID: HostConfig]
     /// Our-clock instant at which a REMOTE version was last accepted for a
     /// host. Queued-upload guards compare against this instead of the
-    /// remote's `modifiedAt`: a peer's clock can be up to 300s ahead, and a
+    /// remote's `modifiedAt`: a peer's clock can be up to one day ahead, and a
     /// stored future timestamp would then make a local edit queued *after*
     /// the acceptance look stale. Both sides of that comparison are our own
     /// clock, so skew cannot order them. Not persisted: a queued upload
@@ -54,14 +67,15 @@ actor CloudSyncHostVersionRegistry {
         self.defaults = defaults
         self.onPersist = onPersist
         let persisted = defaults.dictionary(forKey: Self.defaultsKey) as? [String: Double] ?? [:]
-        // Keep accepted versions inside the supported peer-clock skew horizon
-        // across restart. Repair poisoned far-future entries by clamping them
-        // to that same horizon instead of discarding valid skew order.
+        // Preserve valid peer-clock skew ordering across restart. Old
+        // poisoned far-future entries are repaired to the load time instead
+        // of blocking later edits for the whole skew horizon.
         let loadedAt = Date()
         let latestRestorable = loadedAt.addingTimeInterval(Self.maximumClockSkew)
         self.modifiedAtByID = Dictionary(uniqueKeysWithValues: persisted.compactMap { key, value in
             guard let id = UUID(uuidString: key) else { return nil }
-            return (id, min(Date(timeIntervalSince1970: value), latestRestorable))
+            let stored = Date(timeIntervalSince1970: value)
+            return (id, stored > latestRestorable ? loadedAt : stored)
         })
         self.remoteAcceptedAtByID = [:]
         self.localUploadQueuedAtByID = [:]
@@ -137,11 +151,12 @@ actor CloudSyncHostVersionRegistry {
             if let acceptedAt = remoteAcceptedAtByID[host.id], acceptedAt > capturedAt {
                 continue
             }
+            let storedModifiedAt = modifiedAtByID[host.id] ?? .distantPast
             let modifiedAt: Date
             if configByID[host.id] == host, let stored = modifiedAtByID[host.id] {
                 modifiedAt = stored
             } else {
-                modifiedAt = now
+                modifiedAt = max(now, storedModifiedAt.addingTimeInterval(0.001))
             }
             localUploadQueuedAtByID[host.id] = capturedAt
             versions.append(CloudSyncHostVersion(config: host, modifiedAt: modifiedAt))
@@ -201,10 +216,15 @@ actor CloudSyncHostVersionRegistry {
         let acceptedAt = Date()
         let latestAcceptable = acceptedAt.addingTimeInterval(Self.maximumClockSkew)
         for version in versions {
-            modifiedAtByID[version.config.id] = min(version.modifiedAt, latestAcceptable)
+            // Keep the original queue time for in-flight uploads: a remote
+            // accept must not make an older queued snapshot look newer.
+            modifiedAtByID[version.config.id] = Self.effectiveTimestamp(
+                version.modifiedAt,
+                at: acceptedAt,
+                latestAcceptable: latestAcceptable
+            )
             configByID[version.config.id] = version.config
             remoteAcceptedAtByID[version.config.id] = acceptedAt
-            localUploadQueuedAtByID[version.config.id] = nil
         }
         for id in deletionIDs {
             pendingDeletionIDs.remove(id)
@@ -253,10 +273,9 @@ actor CloudSyncHostVersionRegistry {
     private func persist() {
         // Persist a bounded timestamp: a peer with a fast clock must not
         // poison LWW across relaunches with a far-future modifiedAt.
-        let latestPersistable = Date().addingTimeInterval(Self.maximumClockSkew)
         defaults.set(
             Dictionary(uniqueKeysWithValues: modifiedAtByID.map { key, value in
-                (key.uuidString, min(value, latestPersistable).timeIntervalSince1970)
+                (key.uuidString, value.timeIntervalSince1970)
             }),
             forKey: Self.defaultsKey
         )
@@ -336,12 +355,24 @@ private actor CloudSyncRemoteReceiver {
         for record in records where record.recordType == PingScopeCloudKitModel.RecordType.monitoredHost {
             guard let remote = MonitoredHostRecordMapper.monitoredHost(from: record) else { continue }
             guard !(await versions.isPendingDeletion(remote.config.id)) else { continue }
-            // Compare raw timestamps: clamping both sides to the same future
-            // bound makes a newer remote edit tie with the stored local one,
-            // and local-wins-on-tie would discard it. Future-date protection
-            // applies when the registry persists the accepted value.
-            let remoteVersion = CloudSyncHostVersion(config: remote.config, modifiedAt: remote.modifiedAt)
+            let receivedAt = Date()
+            let latestAcceptable = receivedAt.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew)
+            let remoteEffectiveModifiedAt = CloudSyncHostVersionRegistry.effectiveTimestamp(
+                remote.modifiedAt,
+                at: receivedAt,
+                latestAcceptable: latestAcceptable
+            )
+            let remoteVersion = CloudSyncHostVersion(
+                config: remote.config,
+                modifiedAt: remoteEffectiveModifiedAt
+            )
             if let localConfig = hostsByID[remote.config.id] {
+                // A poisoned far-future record must not replace an existing
+                // sane host version, including a stale redelivery after a
+                // newer local edit.
+                if remote.modifiedAt > latestAcceptable {
+                    continue
+                }
                 let localModifiedAt: Date
                 if let acceptedVersion = acceptedVersionsByID[localConfig.id] {
                     localModifiedAt = acceptedVersion.modifiedAt

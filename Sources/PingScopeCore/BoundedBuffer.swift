@@ -169,8 +169,8 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         let decodedCapacity = try container.decode(Int.self, forKey: .capacity)
         let decodedElements = try container.decode([Element].self, forKey: .elements)
         // A corrupt/hostile payload must not allocate `capacity` slots
-        // blindly (capacity == Int.max traps/OOMs). Bound it relative to
-        // what was actually persisted.
+        // blindly (capacity == Int.max traps/OOMs). Reject capacities above
+        // a fixed cap before allocating storage.
         guard decodedCapacity <= 1_000_000 else {
             throw DecodingError.dataCorruptedError(
                 forKey: .capacity,

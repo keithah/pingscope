@@ -1928,6 +1928,72 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(CloudSyncConflictResolver.resolve(local: local, remote: tiedRemote), local)
     }
 
+    func testFastPeerClockLocalEditWinsAndRedeliveryDoesNotRevertIt() async throws {
+        let host = HostConfig(displayName: "Local", address: "local.example")
+        let remote = HostConfig(id: host.id, displayName: "Remote", address: "remote.example")
+        let localEdit = HostConfig(id: host.id, displayName: "Local Edit", address: "edited.example")
+        let fixture = makeServiceFixture(hosts: [host])
+        defer { fixture.cleanup() }
+        await fixture.service.setEnabled(true, hosts: [host])
+        await fixture.boundary.resetUploads()
+
+        // Peer clock is one hour ahead: beyond the old 300s bound, but inside
+        // the supported one-day skew horizon.
+        let remoteDate = Date().addingTimeInterval(3_600)
+        let remoteRecord = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: remoteDate)
+        await fixture.service.applyRemoteChanges(records: [remoteRecord])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts.first?.displayName, "Remote")
+
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [localEdit]))
+        await fixture.service.uploadHosts([localEdit], modifiedAt: Date().addingTimeInterval(1))
+        let uploaded = await fixture.boundary.uploadedHostVersions()
+        let localVersion = try XCTUnwrap(uploaded.first)
+        XCTAssertGreaterThan(
+            localVersion.modifiedAt,
+            remoteDate,
+            "the local edit must out-rank the ahead-clock peer version"
+        )
+
+        // Redelivery of the peer's original record must not revert the edit.
+        await fixture.service.applyRemoteChanges(records: [remoteRecord])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts.first?.displayName, "Local Edit")
+    }
+
+    func testPoisonedFutureRemoteCannotBlockLaterSaneEditOrOverwriteIt() async throws {
+        let id = UUID()
+        let poisoned = HostConfig(id: id, displayName: "Poison", address: "poison.example")
+        let sane = HostConfig(id: id, displayName: "Sane", address: "sane.example")
+        let fixture = makeServiceFixture(hosts: [])
+        defer { fixture.cleanup() }
+        await fixture.service.setEnabled(true, hosts: [])
+        await fixture.boundary.resetUploads()
+
+        let poisonedRecord = try MonitoredHostRecordMapper.record(
+            from: poisoned,
+            modifiedAt: Date().addingTimeInterval(60 * 60 * 24 * 365)
+        )
+        await fixture.service.applyRemoteChanges(records: [poisonedRecord])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [poisoned])
+
+        let saneRecord = try MonitoredHostRecordMapper.record(
+            from: sane,
+            modifiedAt: Date().addingTimeInterval(400)
+        )
+        await fixture.service.applyRemoteChanges(records: [saneRecord])
+        XCTAssertEqual(
+            fixture.hostStore.load().state?.hosts,
+            [sane],
+            "a later sane remote edit must heal a poisoned timestamp"
+        )
+
+        await fixture.service.applyRemoteChanges(records: [poisonedRecord])
+        XCTAssertEqual(
+            fixture.hostStore.load().state?.hosts,
+            [sane],
+            "a redelivered poisoned record must not overwrite the sane version"
+        )
+    }
+
     func testNewerFarFutureRemoteEditWinsAfterClockCorrection() async throws {
         let host = HostConfig(id: UUID(), displayName: "Local", address: "local.example")
         let firstRemote = HostConfig(id: host.id, displayName: "Remote 1", address: "one.example")

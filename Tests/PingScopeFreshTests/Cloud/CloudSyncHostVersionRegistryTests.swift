@@ -113,65 +113,102 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
 
         XCTAssertLessThanOrEqual(
             stored.timeIntervalSinceNow,
-            300,
-            "a stored timestamp a year ahead must not survive the load clamp"
+            1,
+            "a stored timestamp a year ahead must be repaired to the load time"
         )
-        XCTAssertGreaterThan(
-            stored.timeIntervalSinceNow,
-            250,
-            "supported peer-clock skew must keep its ordering across restart"
-        )
+        XCTAssertGreaterThanOrEqual(stored.timeIntervalSinceNow, -1)
         // And the local edit uploads: nothing was accepted this launch, so
         // no accept-time guard can hold it back.
         let versions = await registry.changedVersions(for: [host], modifiedAt: Date())
         XCTAssertEqual(versions.count, 1)
     }
 
-    func testFastClockRemoteTimestampIsClampedWhenPersisted() async throws {
+    func testSupportedPeerClockSkewOrderingSurvivesRestart() async throws {
         let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
         let remote = HostConfig(id: UUID(), displayName: "Remote DNS", address: "1.1.1.1")
         await registry.applyBatch(
-            [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(60 * 60 * 24))],
+            [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(3_600))],
             confirmingDeletions: []
         )
-
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        let persisted = try XCTUnwrap(
-            defaults.dictionary(forKey: "PingScope.CloudSync.HostModifiedAt") as? [String: Double]
-        )
-        let stored = try XCTUnwrap(persisted[remote.id.uuidString])
-        XCTAssertLessThanOrEqual(Date(timeIntervalSince1970: stored).timeIntervalSinceNow, 300)
-
         let reloaded = CloudSyncHostVersionRegistry(suiteName: suiteName)
-        let reloadedValue = await reloaded.modifiedAt(for: remote.id)
-        XCTAssertLessThanOrEqual(try XCTUnwrap(reloadedValue).timeIntervalSinceNow, 300)
+        let reloadedOptional = await reloaded.modifiedAt(for: remote.id)
+        let reloadedValue = try XCTUnwrap(reloadedOptional)
+        XCTAssertEqual(reloadedValue.timeIntervalSinceNow, 3_600, accuracy: 5)
     }
 
-    func testFarFutureRemoteTimestampIsClampedAtAcceptance() async throws {
+    func testFarFutureRemoteTimestampIsRepairedAtAcceptance() async throws {
         try await withRegistry { registry in
             let id = UUID()
             let first = HostConfig(id: id, displayName: "Remote 1", address: "1.1.1.1")
-            let second = HostConfig(id: id, displayName: "Remote 2", address: "1.1.1.1")
             await registry.applyBatch(
-                [CloudSyncHostVersion(config: first, modifiedAt: Date().addingTimeInterval(60 * 60 * 24))],
+                [CloudSyncHostVersion(config: first, modifiedAt: Date().addingTimeInterval(60 * 60 * 24 * 365))],
                 confirmingDeletions: []
             )
             let storedValue = await registry.modifiedAt(for: id)
             let stored = try XCTUnwrap(storedValue)
-            XCTAssertLessThanOrEqual(stored.timeIntervalSinceNow, 301)
+            XCTAssertLessThanOrEqual(
+                stored.timeIntervalSinceNow,
+                1,
+                "a poisoned timestamp must not create a future ordering block"
+            )
+        }
+    }
+
+    func testRemoteAcceptancePreservesOriginalQueuedUploadTime() async throws {
+        try await withRegistry { registry in
+            let id = UUID()
+            let initial = HostConfig(id: id, displayName: "Initial", address: "1.1.1.1")
+            let local = HostConfig(id: id, displayName: "Local", address: "local.example")
+            let remote = HostConfig(id: id, displayName: "Remote", address: "remote.example")
+
+            // Establish a stored future version, then clear its queue entry.
+            let futureVersion = await registry.changedVersions(
+                for: [initial],
+                modifiedAt: Date().addingTimeInterval(1_000)
+            )
+            await registry.recordIfNotSuperseded(futureVersion)
+
+            // Queue this upload before the remote acceptance, but give it an
+            // emitted timestamp advanced above the stored future version.
+            let stale = await registry.changedVersions(
+                for: [local],
+                modifiedAt: Date().addingTimeInterval(-10)
+            )
+            XCTAssertEqual(stale.count, 1)
+            XCTAssertGreaterThan(stale[0].modifiedAt, Date().addingTimeInterval(900))
 
             await registry.applyBatch(
-                [CloudSyncHostVersion(config: second, modifiedAt: Date().addingTimeInterval(400))],
+                [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(120))],
                 confirmingDeletions: []
             )
-            let storedConfig = await registry.config(for: id)
-            XCTAssertEqual(
-                storedConfig?.displayName,
-                "Remote 2",
-                "a later remote edit must be accepted after an out-of-range timestamp is clamped"
+            let current = await registry.filterStillCurrent(stale)
+            XCTAssertTrue(
+                current.isEmpty,
+                "the upload keeps its original queue time after the remote accept"
             )
+        }
+    }
+
+    func testChangedInitialSnapshotAdvancesPastFutureStoredVersion() async throws {
+        try await withRegistry { registry in
+            let id = UUID()
+            let remote = HostConfig(id: id, displayName: "Remote", address: "1.1.1.1")
+            let changed = HostConfig(id: id, displayName: "Changed", address: "2.2.2.2")
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(3_600))],
+                confirmingDeletions: []
+            )
+            let storedOptional = await registry.modifiedAt(for: id)
+            let stored = try XCTUnwrap(storedOptional)
+            let versions = await registry.initialVersions(
+                for: [changed],
+                capturedAt: Date(),
+                now: Date()
+            )
+            XCTAssertEqual(versions.count, 1)
+            XCTAssertGreaterThan(versions[0].modifiedAt, stored)
         }
     }
 
@@ -191,27 +228,6 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         }
     }
 
-    func testFarFutureRemoteVersionsKeepOrderingForConflictResolution() async throws {
-        try await withRegistry { registry in
-            let id = UUID()
-            let older = HostConfig(id: id, displayName: "Remote Older", address: "1.1.1.1")
-            let newer = HostConfig(id: id, displayName: "Remote Newer", address: "1.1.1.1")
-            let base = Date().addingTimeInterval(1_000)
-            await registry.applyBatch(
-                [CloudSyncHostVersion(config: older, modifiedAt: base)],
-                confirmingDeletions: []
-            )
-
-            let storedLocal = await registry.modifiedAt(for: id)
-            let localVersion = CloudSyncHostVersion(
-                config: older,
-                modifiedAt: try XCTUnwrap(storedLocal)
-            )
-            let remoteVersion = CloudSyncHostVersion(config: newer, modifiedAt: base.addingTimeInterval(100))
-
-            XCTAssertEqual(CloudSyncConflictResolver.resolve(local: localVersion, remote: remoteVersion), remoteVersion)
-        }
-    }
 
     func testDeletedHostClearsBothVersionAndAcceptTime() async throws {
         try await withRegistry { registry in
