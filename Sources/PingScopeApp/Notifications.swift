@@ -2,7 +2,7 @@ import Foundation
 import PingScopeCore
 @preconcurrency import UserNotifications
 
-enum NotificationPermissionState: String {
+enum NotificationPermissionState: String, Sendable {
     case notDetermined
     case unavailable
     case requesting
@@ -24,38 +24,72 @@ enum NotificationPermissionState: String {
     }
 }
 
+struct MacNotificationOperations: Sendable {
+    var permissionState: @Sendable () async -> NotificationPermissionState
+    var requestAuthorization: @Sendable () async throws -> Bool
+    var add: @Sendable (UNNotificationRequest) async throws -> Void
+}
+
+typealias MacNotificationValidation = @Sendable ([AlertDecision], Bool) async -> [AlertDecision]
+
 final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
-    // The dispatcher's nonisolated async methods run concurrently; `center` is
-    // the only mutable state, so the lock is what makes @unchecked Sendable true.
+    private struct AuthorizationRequest: Sendable {
+        let id = UUID()
+        let result = AsyncFirstResult<Bool>()
+    }
+
+    // The dispatcher's nonisolated async methods run concurrently; the lock
+    // protects both the cached center and the shared user-facing request.
     private let centerLock = NSLock()
     private var center: UNUserNotificationCenter?
+    private var authorizationRequest: AuthorizationRequest?
+    private var authorizationRevision: UInt64 = 0
     private let logger: (@Sendable (String) -> Void)?
+    private let operations: MacNotificationOperations?
 
-    init(logger: (@Sendable (String) -> Void)? = DebugLog.write) {
+    init(
+        logger: (@Sendable (String) -> Void)? = DebugLog.write,
+        operations: MacNotificationOperations? = nil
+    ) {
         self.logger = logger
+        self.operations = operations
         super.init()
     }
 
-    func deliver(_ decision: AlertDecision, hosts: [HostConfig]) async {
-        await deliver([decision], hosts: hosts)
+    func deliver(
+        _ decision: AlertDecision,
+        hosts: [HostConfig],
+        waitForPendingAuthorization: Bool = true
+    ) async {
+        await deliver([decision], hosts: hosts, waitForPendingAuthorization: waitForPendingAuthorization)
     }
 
-    func deliver(_ decisions: [AlertDecision], hosts: [HostConfig]) async {
-        guard !decisions.isEmpty else { return }
-        // Check-only: never fire a system permission prompt from a background
+    func deliver(
+        _ decisions: [AlertDecision],
+        hosts: [HostConfig],
+        waitForPendingAuthorization: Bool = true,
+        validate: MacNotificationValidation? = nil
+    ) async {
+        guard !decisions.isEmpty, !Task.isCancelled else { return }
+        // Never fire a system permission prompt from a background
         // alert path (it can appear at arbitrary moments, e.g. a fresh
         // install's first host-down seconds after launch). The launch refresh
         // prompts once when rules are enabled and permission is undetermined;
         // otherwise authorization is requested from explicit user actions
-        // (settings toggle/test).
-        guard await hasAuthorization() else { return }
-        guard let center = notificationCenterIfAvailable() else { return }
+        // (settings toggle/test). An already-open request may be awaited, but
+        // delivery still requires an allowed permission state after it finishes.
+        let authorization = await authorizationForDelivery(waitForPendingAuthorization: waitForPendingAuthorization)
+        guard authorization.allowed, !Task.isCancelled else { return }
+        let currentDecisions = await validate?(decisions, authorization.waited) ?? decisions
+        guard !Task.isCancelled else { return }
+        guard let operations = notificationOperationsIfAvailable() else { return }
 
         await withTaskGroup(of: Void.self) { group in
-            for decision in decisions {
+            for decision in currentDecisions {
                 group.addTask { [logger] in
+                    guard !Task.isCancelled else { return }
                     do {
-                        try await center.add(Self.notificationRequest(for: decision, hosts: hosts))
+                        try await operations.add(Self.notificationRequest(for: decision, hosts: hosts))
                     } catch {
                         logger?("notification delivery failed alert=\(decision) error=\(error.localizedDescription)")
                     }
@@ -86,35 +120,40 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     }
 
     func permissionState() async -> NotificationPermissionState {
-        guard let center = notificationCenterIfAvailable() else { return .unavailable }
-        let settings = await center.notificationSettings()
-        switch settings.authorizationStatus {
-        case .authorized:
-            return .authorized
-        case .provisional, .ephemeral:
-            return .provisional
-        case .notDetermined:
-            return .notDetermined
-        case .denied:
-            return .denied
-        @unknown default:
-            return .unknown
-        }
+        guard let operations = notificationOperationsIfAvailable() else { return .unavailable }
+        return await operations.permissionState()
     }
 
     func requestAuthorization() async -> Bool {
-        guard let center = notificationCenterIfAvailable() else { return false }
-        do {
-            return try await center.requestAuthorization(options: [.alert, .sound])
-        } catch {
-            logger?("notification authorization failed error=\(error.localizedDescription)")
-            return false
+        guard !Task.isCancelled else { return false }
+        guard let operations = notificationOperationsIfAvailable() else { return false }
+        while !Task.isCancelled {
+            let beforeRead = authorizationState()
+            let state = await operations.permissionState()
+            guard !Task.isCancelled else { return false }
+            if Self.isAuthorized(state) { return true }
+            guard state == .notDetermined || state == .unknown else { return false }
+            guard let request = beforeRead.request ?? sharedAuthorizationRequest(
+                using: operations,
+                expectedRevision: beforeRead.revision
+            ) else {
+                // A completed request raced this settings read. Check the
+                // actual permission again before starting another request.
+                continue
+            }
+            do {
+                let granted = try await request.result.value()
+                return granted && !Task.isCancelled
+            } catch {
+                return false
+            }
         }
+        return false
     }
 
     func sendTestNotification() async -> Bool {
-        guard await ensureAuthorization() else { return false }
-        guard let center = notificationCenterIfAvailable() else { return false }
+        guard await ensureAuthorization(), !Task.isCancelled else { return false }
+        guard let operations = notificationOperationsIfAvailable() else { return false }
 
         let content = UNMutableNotificationContent()
         content.title = "PingScope Notifications"
@@ -130,7 +169,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         )
 
         do {
-            try await center.add(request)
+            try await operations.add(request)
             return true
         } catch {
             logger?("test notification delivery failed error=\(error.localizedDescription)")
@@ -139,29 +178,115 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     }
 
     func hasAuthorization() async -> Bool {
+        await authorizationForDelivery(waitForPendingAuthorization: true).allowed
+    }
+
+    private func authorizationForDelivery(waitForPendingAuthorization: Bool) async -> (allowed: Bool, waited: Bool) {
+        // Capture before the settings await: that read may return an old
+        // notDetermined value after the shared request has already completed.
+        let beforeRead = authorizationState()
         let state = await permissionState()
-        switch state {
-        case .authorized, .provisional:
-            return true
-        default:
-            logger?("notification delivery skipped authorization=\(state.rawValue)")
-            return false
+        guard !Task.isCancelled else { return (false, false) }
+        let afterRead = authorizationState()
+        if Self.isAuthorized(state) {
+            let overlappedRequest = beforeRead.request != nil || beforeRead.revision != afterRead.revision
+            return (true, waitForPendingAuthorization && overlappedRequest)
+        }
+        if waitForPendingAuthorization, state == .notDetermined,
+           let request = beforeRead.request ?? afterRead.request {
+            do {
+                _ = try await request.result.value()
+            } catch {
+                return (false, true)
+            }
+            guard !Task.isCancelled else { return (false, true) }
+            let latest = await permissionState()
+            guard !Task.isCancelled else { return (false, true) }
+            if Self.isAuthorized(latest) { return (true, true) }
+            logger?("notification delivery skipped authorization=\(latest.rawValue)")
+            return (false, true)
+        }
+        if waitForPendingAuthorization, state == .notDetermined, beforeRead.revision != afterRead.revision {
+            // An entire request may have started and finished during the
+            // settings read, leaving neither snapshot with a pending task.
+            let latest = await permissionState()
+            return (!Task.isCancelled && Self.isAuthorized(latest), true)
+        }
+        logger?("notification delivery skipped authorization=\(state.rawValue)")
+        return (false, false)
+    }
+
+    private static func isAuthorized(_ state: NotificationPermissionState) -> Bool {
+        state == .authorized || state == .provisional
+    }
+
+    private func authorizationState() -> (request: AuthorizationRequest?, revision: UInt64) {
+        centerLock.withLock { (authorizationRequest, authorizationRevision) }
+    }
+
+    private func sharedAuthorizationRequest(
+        using operations: MacNotificationOperations,
+        expectedRevision: UInt64
+    ) -> AuthorizationRequest? {
+        centerLock.withLock {
+            if let authorizationRequest { return authorizationRequest }
+            guard authorizationRevision == expectedRevision else { return nil }
+            let request = AuthorizationRequest()
+            authorizationRequest = request
+            authorizationRevision &+= 1
+            // This task belongs to the user-facing request. Cancelling one
+            // delivery or explicit caller only cancels its own result waiter.
+            Task { [weak self, logger] in
+                do {
+                    _ = try await operations.requestAuthorization()
+                } catch {
+                    logger?("notification authorization failed error=\(error.localizedDescription)")
+                }
+                let granted = Self.isAuthorized(await operations.permissionState())
+                self?.clearAuthorizationRequest(id: request.id)
+                await request.result.finish(granted)
+            }
+            return request
+        }
+    }
+
+    private func clearAuthorizationRequest(id: UUID) {
+        centerLock.withLock {
+            if authorizationRequest?.id == id {
+                authorizationRequest = nil
+                authorizationRevision &+= 1
+            }
         }
     }
 
     func ensureAuthorization() async -> Bool {
-        guard let center = notificationCenterIfAvailable() else { return false }
-        let settings = await center.notificationSettings()
-        switch settings.authorizationStatus {
-        case .authorized, .provisional, .ephemeral:
+        switch await permissionState() {
+        case .authorized, .provisional:
             return true
         case .notDetermined:
             return await requestAuthorization()
-        case .denied:
-            return false
-        @unknown default:
+        default:
             return false
         }
+    }
+
+    private func notificationOperationsIfAvailable() -> MacNotificationOperations? {
+        if let operations { return operations }
+        guard let center = notificationCenterIfAvailable() else { return nil }
+        return MacNotificationOperations(
+            permissionState: {
+                let settings = await center.notificationSettings()
+                switch settings.authorizationStatus {
+                case .authorized: return .authorized
+                case .provisional, .ephemeral: return .provisional
+                case .notDetermined: return .notDetermined
+                case .denied: return .denied
+                @unknown default: return .unknown
+                }
+            },
+            requestAuthorization: { try await center.requestAuthorization(options: [.alert, .sound]) },
+            add: { try await center.add($0) }
+        )
     }
 
     private func notificationCenterIfAvailable() -> UNUserNotificationCenter? {

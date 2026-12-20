@@ -279,13 +279,17 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     let gatewayEndpointResolver: DefaultGatewayEndpointResolver
     let gatewayDetector = DefaultGatewayDetector()
     let starlinkDetector = StarlinkDishDetector()
-    private let notificationDispatcher = MacNotificationDispatcher()
+    private let notificationDispatcher: MacNotificationDispatcher
+    private let notificationDeliveryObserver: (@Sendable () -> Void)?
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "com.pingscope.network-path")
     private let networkCaptureStore: NetworkCaptureSnapshotStore
     var widgetSnapshotStore: WidgetSnapshotStore?
     private var snapshotTask: Task<Void, Never>?
     private var alertTask: Task<Void, Never>?
+    private var suppressedPermissionHostDownIDs: Set<UUID> = []
+    private var admittedPermissionHostDownIDs: Set<UUID> = []
+    private var permissionDelaySequenceLimit: UInt64 = 0
     private var networkTask: Task<Void, Never>?
     var endpointRefreshTask: Task<Void, Never>?
     private var historyTask: Task<Void, Never>?
@@ -335,7 +339,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         runtimeOverride: PingRuntime? = nil,
         historyDatabaseURL: URL? = nil,
         acceptedHostReconciliationGate: @escaping @Sendable () async -> Void = {},
-        cloudHostUploadObserver: @escaping @Sendable ([HostConfig]) -> Void = { _ in }
+        cloudHostUploadObserver: @escaping @Sendable ([HostConfig]) -> Void = { _ in },
+        notificationDispatcher: MacNotificationDispatcher? = nil,
+        notificationDeliveryObserver: (@Sendable () -> Void)? = nil
     ) {
         let cloudSyncDefaults = cloudSyncDefaultsSuiteName.flatMap(UserDefaults.init(suiteName:)) ?? UITestingEnvironment.defaults
         let hostConfigPersistence = HostConfigPersistence(defaults: cloudSyncDefaults)
@@ -423,6 +429,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         self.cloudSyncDefaults = cloudSyncDefaults
         self.acceptedHostReconciliationGate = acceptedHostReconciliationGate
         self.cloudHostUploadObserver = cloudHostUploadObserver
+        self.notificationDispatcher = notificationDispatcher ?? MacNotificationDispatcher()
+        self.notificationDeliveryObserver = notificationDeliveryObserver
         self.hostConfigPersistence = hostConfigPersistence
         self.hostTester = HostTester(probeFactory: probeFactory)
         self.gatewayEndpointResolver = DefaultGatewayEndpointResolver(probeFactory: probeFactory)
@@ -473,6 +481,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     convenience init(runtimeForTesting runtime: PingRuntime) {
         self.init(cloudSyncDefaultsSuiteName: nil, runtimeOverride: runtime)
+    }
+
+    deinit {
+        alertTask?.cancel()
     }
 
     convenience init(
@@ -642,11 +654,28 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // above deliberately drops intermediate states when the main actor is
         // busy, which would silently and permanently lose one-shot alerts.
         alertTask?.cancel()
-        alertTask = Task { [weak self] in
-            guard let events = await self?.runtime.alerts() else { return }
+        alertTask = Task { [weak self, runtime, notificationDispatcher, notificationDeliveryObserver] in
+            let events = await runtime.alerts()
             for await event in events {
-                guard let self else { return }
-                self.deliverAlerts(event.decisions, hosts: event.hosts)
+                guard self != nil else { return }
+                guard self?.notificationRules.isEnabled == true else { continue }
+                // Await here so an open permission prompt uses the runtime's
+                // bounded alert stream instead of creating a task per event.
+                // Neither the wait nor its validator retains the model.
+                await notificationDispatcher.deliver(
+                    event.decisions,
+                    hosts: event.hosts,
+                    waitForPendingAuthorization: event.decisions.contains(where: Self.isHostScopedAlert)
+                ) { [weak self, runtime] alerts, waited in
+                    let latestSequence = waited ? await runtime.latestAlertSequence : nil
+                    let needsValidation = await self?.needsPermissionDelayValidation(
+                        sequence: event.sequence,
+                        latestSequence: latestSequence
+                    ) ?? false
+                    let current = needsValidation ? await runtime.currentSnapshot() : nil
+                    return await self?.validatedRuntimeAlerts(alerts, current: current) ?? []
+                }
+                notificationDeliveryObserver?()
             }
         }
     }
@@ -1424,10 +1453,86 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private func deliverAlerts(_ alerts: [AlertDecision], hosts: [HostConfig]) {
-        guard notificationRules.isEnabled, !alerts.isEmpty else { return }
-        Task { [notificationDispatcher] in
-            await notificationDispatcher.deliver(alerts, hosts: hosts)
+    private static func isHostScopedAlert(_ alert: AlertDecision) -> Bool {
+        switch alert {
+        case .hostDown, .recovered, .highLatency: true
+        default: false
+        }
+    }
+
+    private func needsPermissionDelayValidation(sequence: UInt64, latestSequence: UInt64?) -> Bool {
+        if sequence > permissionDelaySequenceLimit {
+            // Overlapping inclusive windows share admissions; only an event
+            // beyond the previous cutoff starts fresh tracking.
+            admittedPermissionHostDownIDs.removeAll(keepingCapacity: true)
+        }
+        if let latestSequence {
+            // Include events buffered behind the permission waiter, but keep
+            // later ordinary transitions outside this finite freshness window.
+            permissionDelaySequenceLimit = max(permissionDelaySequenceLimit, latestSequence)
+        }
+        return latestSequence != nil || (sequence > 0 && sequence <= permissionDelaySequenceLimit)
+    }
+
+    private func validatedRuntimeAlerts(_ alerts: [AlertDecision], current: RuntimeSnapshot?) -> [AlertDecision] {
+        if let current {
+            suppressedPermissionHostDownIDs.formIntersection(current.hosts.map(\.id))
+            admittedPermissionHostDownIDs.formIntersection(current.hosts.map(\.id))
+        }
+        return alerts.filter { alert in
+            if case let .recovered(hostID) = alert,
+               suppressedPermissionHostDownIDs.remove(hostID) != nil {
+                // The core stream records handoff to this subscriber, not OS
+                // notification delivery. Omit the recovery paired with a down
+                // that became stale while the permission prompt was open.
+                return false
+            }
+            guard let current else {
+                if case let .hostDown(hostID) = alert {
+                    suppressedPermissionHostDownIDs.remove(hostID)
+                }
+                return true
+            }
+            func eligibleHost(_ id: UUID) -> Bool {
+                current.hosts.contains {
+                    $0.id == id && $0.isEnabled && $0.hasSupportedMethod && $0.notifications != .muted
+                }
+            }
+            let permitted: Bool
+            switch alert {
+            case let .hostDown(hostID):
+                permitted = notificationRules.alertTypes.contains(.hostDown)
+                    && eligibleHost(hostID) && current.healthByHost[hostID]?.status == .down
+            case let .recovered(hostID):
+                let status = current.healthByHost[hostID]?.status
+                permitted = notificationRules.alertTypes.contains(.recovered) && notificationRules.notifyOnRecovery
+                    && eligibleHost(hostID)
+                    && (status == .healthy || status == .degraded)
+            case let .highLatency(hostID):
+                permitted = notificationRules.alertTypes.contains(.highLatency) && eligibleHost(hostID)
+                    && (current.healthByHost[hostID]?.latestResult?.latency ?? .zero) >= notificationRules.latencyThreshold
+            default:
+                // Only host-scoped decisions join an existing permission
+                // request. Aggregate/diagnosis/informational decisions remain
+                // check-only, including their buffered path recovery edges.
+                permitted = false
+            }
+            let shouldDeliver = notificationRules.isEnabled && permitted
+            if case let .hostDown(hostID) = alert {
+                if shouldDeliver {
+                    suppressedPermissionHostDownIDs.remove(hostID)
+                    // Several pre-grant cycles can all match the same current
+                    // down state. Admit it once without suppressing a later
+                    // ordinary recovery for this already-admitted outage.
+                    return admittedPermissionHostDownIDs.insert(hostID).inserted
+                } else if !admittedPermissionHostDownIDs.contains(hostID),
+                          current.hosts.contains(where: { $0.id == hostID }) {
+                    suppressedPermissionHostDownIDs.insert(hostID)
+                }
+            } else if shouldDeliver, case let .recovered(hostID) = alert {
+                admittedPermissionHostDownIDs.remove(hostID)
+            }
+            return shouldDeliver
         }
     }
 
@@ -1550,7 +1655,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         guard let previousGateway = lastObservedGateway, let gateway, previousGateway != gateway else { return }
         Task {
             if let alert = await runtime.evaluateNetworkChange(previousGateway: previousGateway, currentGateway: gateway) {
-                await notificationDispatcher.deliver(alert, hosts: snapshot.hosts)
+                await notificationDispatcher.deliver(alert, hosts: snapshot.hosts, waitForPendingAuthorization: false)
             }
         }
     }
@@ -1574,7 +1679,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         guard status != .noInternet else { return }
         guard notificationRules.isEnabled, enabledNetworkStatusAlerts.contains(status) else { return }
         Task {
-            await notificationDispatcher.deliver(.networkStatus(status), hosts: snapshot.hosts)
+            await notificationDispatcher.deliver(.networkStatus(status), hosts: snapshot.hosts, waitForPendingAuthorization: false)
         }
     }
 

@@ -674,6 +674,8 @@ public actor PingRuntime {
     private var alertWaiter: CheckedContinuation<RuntimeAlertEvent?, Never>?
     private var alertDeliveryFinished = false
     private var pendingAlertEvents = RuntimeAlertEventBuffer(capacity: 256)
+    /// Publication order for freshness checks; this is not a delivery receipt.
+    public private(set) var latestAlertSequence: UInt64 = 0
     private var cachedHosts: [HostConfig] = []
     private var hostByID: [UUID: HostConfig] = [:]
     private var cachedPrimaryHostID: UUID?
@@ -1198,7 +1200,8 @@ public actor PingRuntime {
 
     private func publishAlerts(_ decisions: [AlertDecision]) {
         guard !decisions.isEmpty else { return }
-        let event = RuntimeAlertEvent(decisions: decisions, hosts: cachedHosts)
+        latestAlertSequence += 1
+        let event = RuntimeAlertEvent(decisions: decisions, hosts: cachedHosts, sequence: latestAlertSequence)
         pendingAlertEvents.append(event)
         if let waiter = alertWaiter, let next = pendingAlertEvents.popFirst() {
             alertWaiter = nil
@@ -1247,10 +1250,13 @@ private extension HostConfig {
 public struct RuntimeAlertEvent: Sendable, Equatable {
     public let decisions: [AlertDecision]
     public let hosts: [HostConfig]
+    /// Runtime publication order. Zero preserves synthetic event construction.
+    public let sequence: UInt64
 
-    public init(decisions: [AlertDecision], hosts: [HostConfig]) {
+    public init(decisions: [AlertDecision], hosts: [HostConfig], sequence: UInt64 = 0) {
         self.decisions = decisions
         self.hosts = hosts
+        self.sequence = sequence
     }
 }
 
@@ -1276,6 +1282,7 @@ struct RuntimeAlertEventBuffer {
         let eventID: UUID
         let decision: AlertDecision
         let hosts: [HostConfig]
+        let sequence: UInt64
     }
 
     let capacity: Int
@@ -1296,7 +1303,7 @@ struct RuntimeAlertEventBuffer {
     mutating func append(_ event: RuntimeAlertEvent) {
         let eventID = UUID()
         for decision in event.decisions {
-            entries.append(Entry(eventID: eventID, decision: decision, hosts: event.hosts))
+            entries.append(Entry(eventID: eventID, decision: decision, hosts: event.hosts, sequence: event.sequence))
         }
         if entries.count > capacity {
             isCoalescingUnderPressure = true
@@ -1321,7 +1328,8 @@ struct RuntimeAlertEventBuffer {
         }
         return RuntimeAlertEvent(
             decisions: matchingEntries.map(\.decision),
-            hosts: matchingEntries.last?.hosts ?? first.hosts
+            hosts: matchingEntries.last?.hosts ?? first.hosts,
+            sequence: first.sequence
         )
     }
 

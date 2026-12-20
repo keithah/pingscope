@@ -1,0 +1,756 @@
+import XCTest
+@testable import PingScope
+import PingScopeCore
+@preconcurrency import UserNotifications
+
+@MainActor
+final class MacNotificationDispatcherTests: XCTestCase {
+    func testHostDownWaitsForAnAlreadyRequestedPermissionAndDeliversAfterGrant() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+        let requestFinished = XCTestExpectation(description: "explicit permission request finished")
+        let request = Task {
+            _ = await dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("explicit permission request started") { await center.requestCount == 1 }
+
+        let deliveryFinished = XCTestExpectation(description: "host-down delivery finished")
+        let delivery = Task {
+            await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+            deliveryFinished.fulfill()
+        }
+        await waitUntil("delivery checked the still-undetermined permission") { await center.permissionReadCount >= 2 }
+        let beforeGrant = await center.deliveredTitles
+        XCTAssertTrue(beforeGrant.isEmpty, "An open prompt is not permission to deliver.")
+
+        await center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished, deliveryFinished], timeout: 1)
+        request.cancel()
+        delivery.cancel()
+        let deliveredTitles = await center.deliveredTitles
+        let requestCount = await center.requestCount
+        XCTAssertEqual(deliveredTitles, ["Edge is down"], "The outage must not disappear while the existing prompt is open.")
+        XCTAssertEqual(requestCount, 1)
+    }
+
+    func testBackgroundDeliveryWithoutAnActiveRequestNeverPrompts() async {
+        for state in [NotificationPermissionState.notDetermined, .denied] {
+            let center = NotificationOperationProbe(state: state)
+            let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+            let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+
+            await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+
+            let requestCount = await center.requestCount
+            let deliveredTitles = await center.deliveredTitles
+            XCTAssertEqual(requestCount, 0, "Background delivery must not initiate permission for \(state).")
+            XCTAssertTrue(deliveredTitles.isEmpty)
+        }
+    }
+
+    func testExistingAuthorizedAndProvisionalPermissionDeliverWithoutRequesting() async {
+        for state in [NotificationPermissionState.authorized, .provisional] {
+            let center = NotificationOperationProbe(state: state)
+            let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+            let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+
+            await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+
+            let requestCount = await center.requestCount
+            let deliveredTitles = await center.deliveredTitles
+            XCTAssertEqual(requestCount, 0)
+            XCTAssertEqual(deliveredTitles, ["Edge is down"])
+        }
+    }
+
+    func testConcurrentExplicitRequestsShareThePromptAndCompletionAllowsANewRequest() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let firstFinished = XCTestExpectation(description: "first request finished")
+        let first = Task {
+            _ = await dispatcher.requestAuthorization()
+            firstFinished.fulfill()
+        }
+        await waitUntil("first prompt started") { await center.requestCount == 1 }
+
+        // The second caller captures the active request before its settings
+        // read. Hold that read until the first request has actually completed.
+        let readGate = await center.holdNextPermissionRead()
+        let secondFinished = XCTestExpectation(description: "second request finished")
+        let second = Task {
+            _ = await dispatcher.requestAuthorization()
+            secondFinished.fulfill()
+        }
+        await waitUntil("second caller entered its permission read") { await center.permissionReadCount >= 2 }
+        await center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [firstFinished], timeout: 1)
+        await readGate.finish(())
+        await fulfillment(of: [secondFinished], timeout: 1)
+        first.cancel()
+        second.cancel()
+        let coalescedCount = await center.requestCount
+        XCTAssertEqual(coalescedCount, 1)
+
+        await center.resetPermission(to: .notDetermined)
+        let thirdFinished = XCTestExpectation(description: "new permission request finished")
+        let third = Task {
+            _ = await dispatcher.requestAuthorization()
+            thirdFinished.fulfill()
+        }
+        await waitUntil("completed prompt was cleared") { await center.requestCount == 2 }
+        await center.finishRequest(state: .denied, returned: false)
+        await fulfillment(of: [thirdFinished], timeout: 1)
+        third.cancel()
+    }
+
+    func testStalePermissionReadDetectsARequestThatStartedAndFinishedDuringTheRead() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+        let readGate = await center.holdNextPermissionRead()
+        let deliveryFinished = XCTestExpectation(description: "delivery with stale settings finished")
+        let delivery = Task {
+            await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+            deliveryFinished.fulfill()
+        }
+        await waitUntil("background read began before any request") { await center.permissionReadCount == 1 }
+
+        let requestFinished = XCTestExpectation(description: "intervening request finished")
+        let request = Task {
+            _ = await dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("intervening prompt started") { await center.requestCount == 1 }
+        await center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        await readGate.finish(())
+        await fulfillment(of: [deliveryFinished], timeout: 1)
+        request.cancel()
+        delivery.cancel()
+        let deliveredTitles = await center.deliveredTitles
+        XCTAssertEqual(deliveredTitles, ["Edge is down"])
+    }
+
+    func testCancellingOneDeliveryDoesNotCancelThePromptOrAnotherDelivery() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+        let requestFinished = XCTestExpectation(description: "prompt completed after cancelled delivery")
+        let request = Task {
+            _ = await dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await center.requestCount == 1 }
+        let cancelledFinished = XCTestExpectation(description: "cancelled delivery returned before grant")
+        let cancelled = Task {
+            await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+            cancelledFinished.fulfill()
+        }
+        await waitUntil("cancelled delivery observed the prompt") { await center.permissionReadCount >= 2 }
+        cancelled.cancel()
+        await fulfillment(of: [cancelledFinished], timeout: 1)
+        let cancelledRequestCount = await center.cancelledRequestCount
+        XCTAssertEqual(cancelledRequestCount, 0)
+
+        let survivingFinished = XCTestExpectation(description: "surviving delivery completed")
+        let surviving = Task {
+            await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+            survivingFinished.fulfill()
+        }
+        await waitUntil("surviving delivery observed the prompt") { await center.permissionReadCount >= 3 }
+        await center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished, survivingFinished], timeout: 1)
+        request.cancel()
+        surviving.cancel()
+        let deliveredTitles = await center.deliveredTitles
+        XCTAssertEqual(deliveredTitles, ["Edge is down"])
+    }
+
+    func testRequestBooleanAndErrorsDoNotOverrideActualDeniedOrUndeterminedPermission() async {
+        for requestThrows in [false, true] {
+            let center = NotificationOperationProbe(state: .notDetermined)
+            let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+            let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+            let requestFinished = XCTestExpectation(description: "unsuccessful prompt finished")
+            let request = Task {
+                let granted = await dispatcher.requestAuthorization()
+                XCTAssertFalse(granted)
+                requestFinished.fulfill()
+            }
+            await waitUntil("prompt started") { await center.requestCount == 1 }
+            let deliveryFinished = XCTestExpectation(description: "unauthorized delivery finished")
+            let delivery = Task {
+                await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+                deliveryFinished.fulfill()
+            }
+            await waitUntil("delivery observed the prompt") { await center.permissionReadCount >= 2 }
+            await center.finishRequest(
+                state: requestThrows ? .notDetermined : .denied,
+                returned: true,
+                throwsError: requestThrows
+            )
+            await fulfillment(of: [requestFinished, deliveryFinished], timeout: 1)
+            request.cancel()
+            delivery.cancel()
+            let deliveredTitles = await center.deliveredTitles
+            XCTAssertTrue(deliveredTitles.isEmpty)
+        }
+    }
+
+    func testUnknownPermissionStillAllowsAnExplicitRequestButNeverABackgroundPrompt() async {
+        let center = NotificationOperationProbe(state: .unknown)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+        await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+        let backgroundRequestCount = await center.requestCount
+        XCTAssertEqual(backgroundRequestCount, 0)
+
+        let requestFinished = XCTestExpectation(description: "explicit unknown permission request finished")
+        let request = Task {
+            let granted = await dispatcher.requestAuthorization()
+            XCTAssertTrue(granted)
+            requestFinished.fulfill()
+        }
+        await waitUntil("explicit unknown permission request started") { await center.requestCount == 1 }
+        await center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        request.cancel()
+    }
+
+    func testInformationalCheckOnlyDeliveryDoesNotWaitForAnOpenPrompt() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let requestFinished = XCTestExpectation(description: "explicit request finished")
+        let request = Task {
+            _ = await dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("explicit prompt started") { await center.requestCount == 1 }
+        let deliveryFinished = XCTestExpectation(description: "informational delivery skipped before grant")
+        let delivery = Task {
+            await dispatcher.deliver(.networkStatus(.connected), hosts: [], waitForPendingAuthorization: false)
+            deliveryFinished.fulfill()
+        }
+        await fulfillment(of: [deliveryFinished], timeout: 1)
+        await center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        request.cancel()
+        delivery.cancel()
+        let deliveredTitles = await center.deliveredTitles
+        XCTAssertTrue(deliveredTitles.isEmpty)
+    }
+
+    func testModelStreamDeliversAnOngoingHostDownAfterGrant() async throws {
+        try await checkModelHostDownAfterPermissionChange(.unchanged)
+    }
+
+    func testModelStreamSuppressesHostDownAfterRecoveryWhilePermissionIsPending() async throws {
+        try await checkModelHostDownAfterPermissionChange(.recovered)
+    }
+
+    func testModelStreamSuppressesHostDownAfterDisableWhilePermissionIsPending() async throws {
+        try await checkModelHostDownAfterPermissionChange(.disabled)
+    }
+
+    func testModelStreamSuppressesHostDownAfterMuteWhilePermissionIsPending() async throws {
+        try await checkModelHostDownAfterPermissionChange(.muted)
+    }
+
+    func testModelStreamSuppressesHostDownAfterDeletionWhilePermissionIsPending() async throws {
+        try await checkModelHostDownAfterPermissionChange(.deleted)
+    }
+
+    func testModelStreamSuppressesHostDownAfterRulesDisableWhilePermissionIsPending() async throws {
+        try await checkModelHostDownAfterPermissionChange(.rulesDisabled)
+    }
+
+    func testModelStreamSuppressesHostDownAfterTypeDisableWhilePermissionIsPending() async throws {
+        try await checkModelHostDownAfterPermissionChange(.typeDisabled)
+    }
+
+    func testModelStreamSuppressesTheRecoveryPairedWithAnUndeliveredDelayedDown() async throws {
+        let finished = XCTestExpectation(description: "both runtime alert decisions completed")
+        finished.expectedFulfillmentCount = 2
+        let fixture = try NotificationModelFixture(alertTypes: [.hostDown, .recovered], didDeliver: { finished.fulfill() })
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("down reached the dispatcher while permission was pending") { await fixture.center.permissionReadCount >= 2 }
+        await fixture.ingestRecovery()
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished, finished], timeout: 2)
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertTrue(deliveredTitles.isEmpty, "Discarding the stale down must also discard its queued recovery.")
+        await fixture.close()
+    }
+
+    func testModelRevalidatesWhenAnActivePromptCompletesDuringItsPermissionRead() async throws {
+        let deliveryFinished = XCTestExpectation(description: "delivery after the held permission read finished")
+        let fixture = try NotificationModelFixture(didDeliver: { deliveryFinished.fulfill() })
+        let requestFinished = XCTestExpectation(description: "prompt finished during the settings read")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        let readGate = await fixture.center.holdNextPermissionRead(returnCurrentStateAfterRelease: true)
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("delivery entered its held settings read") { await fixture.center.permissionReadCount >= 2 }
+        await fixture.ingestRecovery()
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        await readGate.finish(())
+        await fulfillment(of: [deliveryFinished], timeout: 1)
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertTrue(deliveredTitles.isEmpty, "An allowed settings result must not hide the permission delay and stale host-down.")
+        await fixture.close()
+    }
+
+    func testModelCanBeReleasedWhileItsAlertWaitsForPermission() async throws {
+        let deliveryFinished = XCTestExpectation(description: "released model abandoned its pending delivery")
+        let fixture = try NotificationModelFixture(didDeliver: { deliveryFinished.fulfill() })
+        let requestFinished = XCTestExpectation(description: "independent user prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("model alert reached the pending prompt") { await fixture.center.permissionReadCount >= 2 }
+        weak var weakModel: PingScopeModel?
+        weakModel = fixture.model
+        fixture.model = nil
+        for _ in 0..<100 where weakModel != nil { await Task.yield() }
+        XCTAssertNil(weakModel, "Awaiting permission must not retain the model through its subscription task.")
+        await fulfillment(of: [deliveryFinished], timeout: 1)
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertTrue(deliveredTitles.isEmpty, "A released model must not deliver after the user eventually grants permission.")
+        await fixture.close()
+    }
+
+    func testModelRevalidatesQueuedAlertsForOtherHostsAfterPermissionWait() async throws {
+        let finished = XCTestExpectation(description: "all queued host transitions completed")
+        finished.expectedFulfillmentCount = 4
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered],
+            hasSecondHost: true,
+            didDeliver: { finished.fulfill() }
+        )
+        let peer = try XCTUnwrap(fixture.peer)
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("first host is waiting for permission") { await fixture.center.permissionReadCount >= 2 }
+        await fixture.runtime.ingest(.failure(hostID: peer.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 100)))
+        await fixture.ingestRecovery()
+        await fixture.runtime.ingest(.success(hostID: peer.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 101)))
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished, finished], timeout: 2)
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertTrue(deliveredTitles.isEmpty, "Queued hosts must not replay resolved down/recovery cycles after the prompt.")
+        await fixture.close()
+    }
+
+    func testModelDeliversOneOngoingDownAfterARepeatedCycleDuringPermissionAndPreservesLaterRecovery() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered],
+            didDeliver: { Task { await completions.record() } }
+        )
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("first down is waiting for permission") { await fixture.center.permissionReadCount >= 2 }
+        await fixture.ingestRecovery()
+        await fixture.runtime.ingest(.failure(hostID: fixture.host.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 102)))
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        await waitUntil("all permission-backlog transitions finished") { await completions.count == 3 }
+        let backlogTitles = await fixture.center.deliveredTitles
+        XCTAssertEqual(backlogTitles, ["Edge is down"], "One host's pre-grant cycles must yield only its ongoing down notification.")
+
+        await fixture.runtime.ingest(.success(hostID: fixture.host.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 103)))
+        await waitUntil("ordinary recovery finished") { await completions.count == 4 }
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertEqual(deliveredTitles, ["Edge is down", "Edge recovered"], "Skipping a duplicate down must not suppress the later ordinary recovery.")
+        await fixture.close()
+    }
+
+    func testModelPreservesRecoveryWhenADuplicateBufferedDownBecomesStaleAfterAnAdmittedDown() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered],
+            didDeliver: { Task { await completions.record() } }
+        )
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("first down is waiting for permission") { await fixture.center.permissionReadCount >= 2 }
+        await fixture.ingestRecovery()
+        await fixture.runtime.ingest(.failure(hostID: fixture.host.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 102)))
+        let previousReads = await fixture.center.permissionReadCount
+        // Let the request owner, waiting down, and buffered recovery read
+        // permission, then hold the second buffered down before validation.
+        let readGate = await fixture.center.holdNextPermissionRead(skippingReads: 3)
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        await waitUntil("second buffered down reached its settings read") { await fixture.center.permissionReadCount == previousReads + 4 }
+        await waitUntil("first down and stale recovery finished") { await completions.count == 2 }
+        let beforeRecoveryTitles = await fixture.center.deliveredTitles
+        XCTAssertEqual(beforeRecoveryTitles, ["Edge is down"])
+
+        await fixture.runtime.ingest(.success(hostID: fixture.host.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 103)))
+        await readGate.finish(())
+        await waitUntil("buffered down and ordinary recovery finished") { await completions.count == 4 }
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertEqual(deliveredTitles, ["Edge is down", "Edge recovered"], "A stale duplicate down must not suppress recovery for the down already admitted during the permission backlog.")
+        await fixture.close()
+    }
+
+    func testModelPreservesOrdinaryTransitionsPublishedAfterThePermissionBacklog() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered],
+            hasSecondHost: true,
+            didDeliver: { Task { await completions.record() } }
+        )
+        let peer = try XCTUnwrap(fixture.peer)
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("first host is waiting for permission") { await fixture.center.permissionReadCount >= 2 }
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        await waitUntil("permission backlog finished") { await completions.count == 1 }
+        let previousReads = await fixture.center.permissionReadCount
+        let readGate = await fixture.center.holdNextPermissionRead()
+        await fixture.runtime.ingest(.failure(hostID: peer.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 102)))
+        await waitUntil("ordinary authorized delivery reached its settings read") { await fixture.center.permissionReadCount > previousReads }
+        await fixture.runtime.ingest(.success(hostID: peer.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 103)))
+        await readGate.finish(())
+        await waitUntil("later ordinary transitions finished") { await completions.count == 3 }
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertEqual(deliveredTitles, ["Edge is down", "Peer is down", "Peer recovered"])
+        await fixture.close()
+    }
+
+    func testModelBroadOutageRemainsCheckOnlyDuringAnOpenPermissionPrompt() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.internetLoss],
+            hasSecondHost: true,
+            didDeliver: { Task { await completions.record() } }
+        )
+        let peer = try XCTUnwrap(fixture.peer)
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await fixture.runtime.ingest(.failure(hostID: peer.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 100)))
+        await waitUntil("broad outage was checked and skipped before permission grant") { await completions.count == 1 }
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished], timeout: 1)
+        await waitUntil("broad delivery completed for cleanup") { await completions.count == 1 }
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertTrue(deliveredTitles.isEmpty)
+        await fixture.close()
+    }
+
+    func testModelDoesNotReplayBufferedBroadOutageAndPathRecoveryAfterHostPermissionWait() async throws {
+        let finished = XCTestExpectation(description: "host and broad backlog completed")
+        finished.expectedFulfillmentCount = 3
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered],
+            hasSecondHost: true,
+            didDeliver: { finished.fulfill() }
+        )
+        let peer = try XCTUnwrap(fixture.peer)
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("host alert owns the permission wait") { await fixture.center.permissionReadCount >= 2 }
+        fixture.model?.notificationRules.alertTypes.insert(.internetLoss)
+        await fixture.model?.notificationRulesTask?.value
+        await fixture.runtime.ingest(.failure(hostID: peer.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 100)))
+        await fixture.ingestRecovery()
+        await fixture.runtime.ingest(.success(hostID: peer.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 101)))
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished, finished], timeout: 2)
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertTrue(deliveredTitles.isEmpty, "A broad outage and its queued path recovery retain check-only permission behavior.")
+        await fixture.close()
+    }
+
+    private func checkModelHostDownAfterPermissionChange(_ change: NotificationModelChange) async throws {
+        let deliveryFinished = XCTestExpectation(description: "runtime host-down delivery completed")
+        let fixture = try NotificationModelFixture(didDeliver: { deliveryFinished.fulfill() })
+        let requestFinished = XCTestExpectation(description: "prompt finished")
+        let request = Task {
+            _ = await fixture.dispatcher.requestAuthorization()
+            requestFinished.fulfill()
+        }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("host-down reached the pending prompt") { await fixture.center.permissionReadCount >= 2 }
+        switch change {
+        case .unchanged: break
+        case .recovered: await fixture.ingestRecovery()
+        case .disabled:
+            var host = fixture.host
+            host.isEnabled = false
+            await fixture.hostStore.upsert(host)
+        case .muted:
+            var host = fixture.host
+            host.notifications = .muted
+            await fixture.hostStore.upsert(host)
+        case .deleted: await fixture.hostStore.delete(fixture.host.id)
+        case .rulesDisabled: fixture.model?.notificationRules.isEnabled = false
+        case .typeDisabled: fixture.model?.notificationRules.alertTypes.remove(.hostDown)
+        }
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        await fulfillment(of: [requestFinished, deliveryFinished], timeout: 2)
+        request.cancel()
+        let deliveredTitles = await fixture.center.deliveredTitles
+        XCTAssertEqual(deliveredTitles, change == .unchanged ? ["Edge is down"] : [], "Change while awaiting permission: \(change)")
+        await fixture.close()
+    }
+
+    private func waitUntil(
+        _ description: String,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: @escaping @Sendable () async -> Bool
+    ) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(1))
+        while !(await condition()), clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        let satisfied = await condition()
+        XCTAssertTrue(satisfied, description, file: file, line: line)
+    }
+}
+
+private actor NotificationOperationProbe {
+    private var state: NotificationPermissionState
+    private var requestResult = AsyncFirstResult<Bool>()
+    private var requestThrows = false
+    private var nextPermissionReadGate: (gate: AsyncFirstResult<Void>, returnCurrentState: Bool)?
+    private var permissionReadsToSkip = 0
+    private(set) var requestCount = 0
+    private(set) var cancelledRequestCount = 0
+    private(set) var permissionReadCount = 0
+    private(set) var deliveredTitles: [String] = []
+
+    init(state: NotificationPermissionState) {
+        self.state = state
+    }
+
+    nonisolated var operations: MacNotificationOperations {
+        MacNotificationOperations(
+            permissionState: { await self.readPermission() },
+            requestAuthorization: { try await self.request() },
+            add: { await self.record($0.content.title) }
+        )
+    }
+
+    func finishRequest(state: NotificationPermissionState, returned: Bool, throwsError: Bool = false) async {
+        self.state = state
+        requestThrows = throwsError
+        await requestResult.finish(returned)
+    }
+
+    func resetPermission(to state: NotificationPermissionState) {
+        self.state = state
+        requestResult = AsyncFirstResult<Bool>()
+        requestThrows = false
+    }
+
+    func holdNextPermissionRead(returnCurrentStateAfterRelease: Bool = false, skippingReads: Int = 0) -> AsyncFirstResult<Void> {
+        let gate = AsyncFirstResult<Void>()
+        nextPermissionReadGate = (gate, returnCurrentStateAfterRelease)
+        permissionReadsToSkip = skippingReads
+        return gate
+    }
+
+    private func readPermission() async -> NotificationPermissionState {
+        let observedState = state
+        let gate = permissionReadsToSkip == 0 ? nextPermissionReadGate : nil
+        if permissionReadsToSkip > 0 {
+            permissionReadsToSkip -= 1
+        } else {
+            nextPermissionReadGate = nil
+        }
+        permissionReadCount += 1
+        if let gate {
+            _ = try? await gate.gate.value()
+            if gate.returnCurrentState { return state }
+        }
+        return observedState
+    }
+
+    private func request() async throws -> Bool {
+        requestCount += 1
+        do {
+            let returned = try await requestResult.value()
+            if requestThrows { throw NotificationOperationError.forced }
+            return returned
+        } catch is CancellationError {
+            cancelledRequestCount += 1
+            throw CancellationError()
+        }
+    }
+
+    private func record(_ title: String) {
+        deliveredTitles.append(title)
+    }
+}
+
+private enum NotificationOperationError: Error { case forced }
+
+private actor NotificationCompletionCounter {
+    private(set) var count = 0
+    func record() { count += 1 }
+}
+
+private enum NotificationModelChange: Equatable {
+    case unchanged, recovered, disabled, muted, deleted, rulesDisabled, typeDisabled
+}
+
+@MainActor
+private final class NotificationModelFixture {
+    let center = NotificationOperationProbe(state: .notDetermined)
+    let dispatcher: MacNotificationDispatcher
+    let host: HostConfig
+    let peer: HostConfig?
+    let hostStore: HostStore
+    let runtime: PingRuntime
+    var model: PingScopeModel?
+    private let suiteName = "MacNotificationDispatcherTests.\(UUID().uuidString)"
+    private let defaults: UserDefaults
+    private let directory: URL
+    private let savedSettings: [String: Any?]
+
+    init(
+        alertTypes: Set<AlertType> = [.hostDown],
+        hasSecondHost: Bool = false,
+        didDeliver: (@Sendable () -> Void)? = nil
+    ) throws {
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        savedSettings = Dictionary(uniqueKeysWithValues: ["notificationRules", "widgetsEnabled"].map {
+            ($0, UITestingEnvironment.defaults.object(forKey: $0))
+        })
+        let rules = NotificationRuleSet(cooldown: .zero, alertTypes: alertTypes)
+        UITestingEnvironment.defaults.notificationRules = rules
+        UITestingEnvironment.defaults.set(false, forKey: "widgetsEnabled")
+        host = HostConfig(
+            displayName: "Edge",
+            address: "1.1.1.1",
+            thresholds: LatencyThresholds(downAfterFailures: 1)
+        )
+        peer = hasSecondHost ? HostConfig(
+            displayName: "Peer",
+            address: "8.8.8.8",
+            thresholds: LatencyThresholds(downAfterFailures: 1)
+        ) : nil
+        let hosts = [host] + (peer.map { [$0] } ?? [])
+        try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS).save(
+            SharedHostStoreState(hosts: hosts, primaryHostID: host.id)
+        )
+        hostStore = HostStore(defaultHosts: hosts, primaryHostID: host.id)
+        runtime = PingRuntime(
+            hostStore: hostStore,
+            scheduler: MeasurementScheduler(probeFactory: NotificationTestProbeFactory()),
+            notificationRules: rules
+        )
+        dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        model = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suiteName,
+            runtimeOverride: runtime,
+            historyDatabaseURL: directory.appendingPathComponent("History.sqlite"),
+            notificationDispatcher: dispatcher,
+            notificationDeliveryObserver: didDeliver
+        )
+    }
+
+    func ingestDown() async {
+        await runtime.ingest(.failure(hostID: host.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 100)))
+    }
+
+    func ingestRecovery() async {
+        await runtime.ingest(.success(hostID: host.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 101)))
+    }
+
+    func close() async {
+        model?.stop()
+        model = nil
+        await runtime.stop()
+        defaults.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: directory)
+        for (key, value) in savedSettings {
+            UITestingEnvironment.defaults.set(value, forKey: key)
+        }
+    }
+}
+
+private struct NotificationTestProbeFactory: ProbeFactory {
+    func makeProbe(for method: PingMethod) async -> any PingProbe { NotificationTestProbe() }
+}
+
+private struct NotificationTestProbe: PingProbe {
+    func measure(_ host: HostConfig) async -> PingResult {
+        .failure(hostID: host.id, reason: .cancelled)
+    }
+}

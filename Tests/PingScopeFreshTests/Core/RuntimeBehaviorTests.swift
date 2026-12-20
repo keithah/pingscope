@@ -584,6 +584,29 @@ final class RuntimeBehaviorTests: XCTestCase {
         )
     }
 
+    func testAlertBufferPreservesEventSequenceThroughBatchingAndCoalescing() throws {
+        let hostA = UUID()
+        let hostB = UUID()
+        var ordinary = RuntimeAlertEventBuffer(capacity: 8)
+        let batch = RuntimeAlertEvent(
+            decisions: [.hostDown(hostID: hostA), .highLatency(hostID: hostB)],
+            hosts: [],
+            sequence: 17
+        )
+        ordinary.append(batch)
+        XCTAssertEqual(ordinary.popFirst(), batch)
+
+        var pressured = RuntimeAlertEventBuffer(capacity: 2)
+        pressured.append(RuntimeAlertEvent(decisions: [.hostDown(hostID: hostA)], hosts: [], sequence: 18))
+        pressured.append(RuntimeAlertEvent(decisions: [.recovered(hostID: hostA)], hosts: [], sequence: 19))
+        pressured.append(RuntimeAlertEvent(decisions: [.hostDown(hostID: hostB)], hosts: [], sequence: 20))
+        let retained = try XCTUnwrap(pressured.popFirst())
+        XCTAssertEqual(retained.decisions, [.hostDown(hostID: hostB)])
+        XCTAssertEqual(retained.sequence, 20, "Coalescing must retain the newest decision's publication sequence.")
+        XCTAssertNil(pressured.popFirst())
+        XCTAssertEqual(RuntimeAlertEvent(decisions: [], hosts: []).sequence, 0)
+    }
+
     func testRuntimeSuppressesAlertEventsForMutedHosts() async throws {
         let host = HostConfig(
             displayName: "Muted",
