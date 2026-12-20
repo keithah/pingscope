@@ -176,7 +176,11 @@ final class CloudSyncRecordMapperTests: XCTestCase {
         XCTAssertNil(PingSampleRecordMapper.pingResult(from: record))
 
         record[PingScopeCloudKitModel.PingSampleField.address] = "example.com" as CKRecordValue
+        XCTAssertNil(PingSampleRecordMapper.pingResult(from: record), "a missing method must be rejected independently")
         record[PingScopeCloudKitModel.PingSampleField.method] = PingMethod.tcp.rawValue as CKRecordValue
+        record[PingScopeCloudKitModel.PingSampleField.address] = nil
+        XCTAssertNil(PingSampleRecordMapper.pingResult(from: record), "a missing address must be rejected independently")
+        record[PingScopeCloudKitModel.PingSampleField.address] = "example.com" as CKRecordValue
         let decoded = try XCTUnwrap(PingSampleRecordMapper.pingResult(from: record))
 
         XCTAssertEqual(decoded.id, id)

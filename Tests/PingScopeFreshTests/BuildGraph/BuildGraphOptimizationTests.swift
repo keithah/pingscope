@@ -1046,12 +1046,22 @@ final class BuildGraphOptimizationTests: XCTestCase {
             encoding: .utf8
         )
         let release = try currentReleaseVersion()
-        XCTAssertTrue(
-            notes.contains("Version: \(release.marketing)"),
+        let releaseHeader = try XCTUnwrap(notes.range(of: "## Release\n"))
+        let releaseSection = notes[releaseHeader.upperBound...]
+            .components(separatedBy: "\n## ")[0]
+        let releaseLines = releaseSection.split(whereSeparator: \.isNewline)
+        func values(for field: String) -> [String] {
+            let prefix = "- \(field):"
+            return releaseLines.filter { $0.hasPrefix(prefix) }.map {
+                $0.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        XCTAssertEqual(
+            values(for: "Version"), [release.marketing],
             "RELEASE_NOTES.md Version must match the project MARKETING_VERSION (\(release.marketing))"
         )
-        XCTAssertTrue(
-            notes.contains("Build: \(release.build)"),
+        XCTAssertEqual(
+            values(for: "Build"), [release.build],
             "RELEASE_NOTES.md Build must match the project CURRENT_PROJECT_VERSION (\(release.build))"
         )
         XCTAssertTrue(notes.contains("Live Activity and Dynamic Island settings default to off"))

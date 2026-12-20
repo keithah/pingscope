@@ -523,6 +523,9 @@ private actor CloudSyncRemoteReceiver {
     private let tombstoneStore: any PendingSampleDeletionStoring
     private let now: @Sendable () -> Date
     private var acceptedHostStateHandler: PingScopeCloudSyncAcceptedHostStateHandler?
+    private var activeSampleApplyCount = 0
+    private var deferredSampleDeletionConfirmations: Set<UUID> = []
+    private var inFlightSampleDeletionConfirmations: [UUID: Set<UUID>] = [:]
 
     init(
         historyStore: any PingHistoryStore,
@@ -544,13 +547,6 @@ private actor CloudSyncRemoteReceiver {
 
     @discardableResult
     func apply(records: [CKRecord], deletions: [CloudSyncRemoteDeletion]) async -> Bool {
-        // Production startup prepares persistence before starting the engine.
-        // Retain this guard for direct callers, which must not bypass import.
-        guard await versions.preparePersistence(tombstoneStore: tombstoneStore) else {
-            DebugLog.write("CloudKit remote apply refused before legacy metadata import completed")
-            return false
-        }
-        var appliedSuccessfully = true
         // Defense in depth: only ever apply our own zone's changes, even if
         // a database subscription delivers another zone's records.
         let records = records.filter { $0.recordID.zoneID == PingScopeCloudKitModel.zoneID }
@@ -558,12 +554,32 @@ private actor CloudSyncRemoteReceiver {
         let sampleRecords = records.filter {
             $0.recordType == PingScopeCloudKitModel.RecordType.pingSample
         }
+        // Register before the first await: even persistence preparation can
+        // suspend while a deletion drain confirms one of these older samples.
+        // A confirmation already in storage may have cleared its tombstone,
+        // so suppress those IDs before writing, rather than deleting them later.
+        let confirmationsAtStart = inFlightSampleDeletionConfirmations.values.reduce(
+            into: deferredSampleDeletionConfirmations
+        ) { $0.formUnion($1) }
+        if !sampleRecords.isEmpty { activeSampleApplyCount += 1 }
+        // Production startup prepares persistence before starting the engine.
+        // Retain this guard for direct callers, which must not bypass import.
+        guard await versions.preparePersistence(tombstoneStore: tombstoneStore) else {
+            if !sampleRecords.isEmpty {
+                do { try await finishSampleApply() }
+                catch { DebugLog.write("CloudKit deferred sample confirmation failed: \(cloudSyncErrorSummary(error))") }
+            }
+            DebugLog.write("CloudKit remote apply refused before legacy metadata import completed")
+            return false
+        }
+        var appliedSuccessfully = true
         if !sampleRecords.isEmpty {
             // Never resurrect samples this device has already deleted locally
             // and is still trying to delete in CloudKit (pending tombstones),
             // e.g. when a fresh engine refetches before the deletion drain.
             do {
                 let pendingSampleDeletions = try await pendingTombstones(for: sampleRecords)
+                    .union(confirmationsAtStart)
                 let visibleSampleRecords = sampleRecords.filter { record in
                     guard let id = UUID(uuidString: record.recordID.recordName) else { return true }
                     return !pendingSampleDeletions.contains(id)
@@ -586,6 +602,13 @@ private actor CloudSyncRemoteReceiver {
                 // Keep the engine's pre-fetch checkpoint for replay whenever
                 // any local write fails; partial applications are idempotent.
                 DebugLog.write("CloudKit remote sample apply failed: \(cloudSyncErrorSummary(error))")
+                appliedSuccessfully = false
+            }
+            // End before host callbacks, which may themselves wait for a
+            // network drain. Confirmation never waits for an active apply.
+            do { try await finishSampleApply() }
+            catch {
+                DebugLog.write("CloudKit deferred sample confirmation failed: \(cloudSyncErrorSummary(error))")
                 appliedSuccessfully = false
             }
         }
@@ -664,7 +687,7 @@ private actor CloudSyncRemoteReceiver {
                 // Only clear tombstones after the local delete actually
                 // succeeded: clearing them on failure would leave the local
                 // row stuck with no retry (the engine will not redeliver).
-                try await tombstoneStore.confirmSampleDeletions(remotelyDeletedSampleIDs)
+                try await confirmSampleDeletions(remotelyDeletedSampleIDs)
             }
         } catch {
             DebugLog.write("CloudKit remote sample delete failed; tombstones kept: \(cloudSyncErrorSummary(error))")
@@ -706,6 +729,38 @@ private actor CloudSyncRemoteReceiver {
             await acceptedHostStateHandler?(hostState)
         }
         return appliedSuccessfully
+    }
+
+    /// A positive acknowledgement can finish its drain while an older apply
+    /// is suspended, but its durable tombstone must continue to guard SQLite
+    /// inserts until that apply has finished writing and reconciling.
+    @discardableResult
+    func confirmSampleDeletions(_ ids: [UUID]) async throws -> Bool {
+        guard !ids.isEmpty else { return true }
+        deferredSampleDeletionConfirmations.formUnion(ids)
+        return try await flushSampleDeletionConfirmations()
+    }
+
+    private func finishSampleApply() async throws {
+        activeSampleApplyCount -= 1
+        _ = try await flushSampleDeletionConfirmations()
+    }
+
+    private func flushSampleDeletionConfirmations() async throws -> Bool {
+        guard activeSampleApplyCount == 0 else { return false }
+        guard !deferredSampleDeletionConfirmations.isEmpty else { return true }
+        let ids = deferredSampleDeletionConfirmations
+        deferredSampleDeletionConfirmations.subtract(ids)
+        let operation = UUID()
+        inFlightSampleDeletionConfirmations[operation] = ids
+        defer { inFlightSampleDeletionConfirmations[operation] = nil }
+        do {
+            try await tombstoneStore.confirmSampleDeletions(Array(ids))
+            return true
+        } catch {
+            deferredSampleDeletionConfirmations.formUnion(ids)
+            throw error
+        }
     }
 
     private func pendingTombstones(for records: [CKRecord]) async throws -> Set<UUID> {
@@ -1660,8 +1715,11 @@ public actor PingScopeCloudSyncService {
                     return
                 }
                 guard drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled else { return }
-                try await tombstoneStore.confirmSampleDeletions(batch.filter(confirmedIDs.contains))
-                if confirmedIDs.count < batch.count { needsRetry = true }
+                let cleared = try await receiver.confirmSampleDeletions(batch.filter(confirmedIDs.contains))
+                // Deferred confirmations keep the durable queue intact. Use
+                // the existing backoff if an apply stays suspended or its
+                // eventual storage clear fails, rather than spinning here.
+                if !cleared || confirmedIDs.count < batch.count { needsRetry = true }
                 cursor = batch.last
             }
         } catch {

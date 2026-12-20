@@ -815,6 +815,11 @@ public actor PingRuntime {
         let generation = lifecycleGeneration
         if isDestructiveReset {
             measurementRequestDuringReset = .stop
+            // A termination caller must await deletion and the owner's final
+            // lifecycle handoff, including the deferred stop's history flush.
+            // The owner clears isDestructiveReset before replaying stop(), so
+            // it never joins itself; a later explicit start still wins.
+            await resetTask?.value
             return
         }
         await stopMeasurementSession()

@@ -110,6 +110,53 @@ final class PingScopeIOSHistoryPresentationTests: XCTestCase {
         XCTAssertEqual(session.status, .down)
     }
 
+    func testSessionAndNetworkSparklinesPreserveRecordedEndpointsAndInteriorEvents() throws {
+        for includesFailures in [false, true] {
+            let samples = (0..<1_200).map { index -> PingResult in
+                switch index % 60 {
+                case 1: success(at: Double(index), latency: 1)
+                case 2: success(at: Double(index), latency: 900)
+                case 3 where includesFailures: failure(at: Double(index))
+                default: success(at: Double(index), latency: 50)
+                }
+            }
+            let session = try XCTUnwrap(HistorySession.sessionize(samples, sparklineLimit: 60).first)
+            let card = try XCTUnwrap(HistoryNetworkPresentation(samples: samples).cards.first)
+
+            for (path, sparkline) in [("session", session.sparklineSamples), ("network", card.sparklineSamples)] {
+                XCTAssertEqual(sparkline.first?.id, samples.first?.id, "\(path) must start at the recorded boundary")
+                XCTAssertEqual(sparkline.last?.id, samples.last?.id, "\(path) must reach the newest recorded sample")
+                XCTAssertLessThanOrEqual(sparkline.count, 60, path)
+                XCTAssertEqual(Set(sparkline.map(\.id)).count, sparkline.count, path)
+                XCTAssertEqual(sparkline.map(\.timestamp), sparkline.map(\.timestamp).sorted(), path)
+                XCTAssertTrue(sparkline.contains { $0.latency?.milliseconds == 1 }, path)
+                XCTAssertTrue(sparkline.contains { $0.latency?.milliseconds == 900 }, path)
+                XCTAssertEqual(sparkline.contains { !$0.isSuccess }, includesFailures, path)
+            }
+        }
+    }
+
+    func testSparklineEndpointReservationHonorsSmallAndRemainderLimits() throws {
+        var samples = (0..<100).map { success(at: Double($0), latency: 50) }
+        samples[1] = success(at: 1, latency: 1)
+        samples[2] = success(at: 2, latency: 900)
+        samples[3] = failure(at: 3)
+        for limit in 0...8 {
+            let session = try XCTUnwrap(HistorySession.sessionize(samples, sparklineLimit: limit).first)
+            let sparkline = session.sparklineSamples
+            XCTAssertLessThanOrEqual(sparkline.count, limit, "limit \(limit)")
+            XCTAssertEqual(Set(sparkline.map(\.id)).count, sparkline.count, "limit \(limit)")
+            if limit == 0 {
+                XCTAssertTrue(sparkline.isEmpty)
+            } else {
+                XCTAssertEqual(sparkline.first?.id, samples.first?.id, "limit \(limit)")
+                if limit >= 2 {
+                    XCTAssertEqual(sparkline.last?.id, samples.last?.id, "limit \(limit)")
+                }
+            }
+        }
+    }
+
     func testHistorySessionIdentityComesFromFirstChronologicalSample() throws {
         let firstID = UUID(uuidString: "10000000-0000-0000-0000-000000000001")!
         let first = PingResult(

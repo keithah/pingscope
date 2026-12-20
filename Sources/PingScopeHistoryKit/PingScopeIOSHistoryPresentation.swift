@@ -699,43 +699,47 @@ private func boundedSamples(_ samples: [PingResult], limit: Int) -> [PingResult]
 }
 
 /// Min/max-preserving downsample for sparklines: evenly-stride sampling can
-/// erase the single spike/failure that defined a session. Each bucket
-/// contributes its failure representative (if any) or its latency min+max,
-/// in timestamp order.
+/// erase the single spike/failure that defined a session. Keep both recorded
+/// endpoints, then use the remaining slots for each interior bucket's failure
+/// representative and latency min/max, in timestamp order.
 func minMaxBoundedSamples(_ samples: [PingResult], limit: Int) -> [PingResult] {
     guard limit > 0 else { return [] }
     guard samples.count > limit else { return samples }
     guard limit > 2 else {
         return limit == 1 ? [samples[0]] : [samples[0], samples[samples.count - 1]]
     }
-    // Three picks per bucket (failure representative + latency min/max), so
-    // mixed success/failure buckets keep their successful latencies too.
-    let bucketCount = max(1, limit / 3)
-    var result: [PingResult] = []
+    let interiorLimit = limit - 2
+    let interiorCount = samples.count - 2
+    // Three picks per bucket (failure representative + latency min/max).
+    // Tiny limits prioritize a failure and then a latency spike.
+    let bucketCount = max(1, interiorLimit / 3)
+    let picksPerBucket = min(3, interiorLimit)
+    var result: [PingResult] = [samples[0]]
     result.reserveCapacity(limit)
     for bucketIndex in 0..<bucketCount {
-        let lower = bucketIndex * samples.count / bucketCount
-        let upper = (bucketIndex + 1) * samples.count / bucketCount
+        let lower = 1 + bucketIndex * interiorCount / bucketCount
+        let upper = 1 + (bucketIndex + 1) * interiorCount / bucketCount
         guard lower < upper else { continue }
         let slice = samples[lower..<upper]
         var picks: [PingResult] = []
         var pickedIDs = Set<UUID>()
         func addPick(_ sample: PingResult) {
-            guard pickedIDs.insert(sample.id).inserted else { return }
+            guard picks.count < picksPerBucket, pickedIDs.insert(sample.id).inserted else { return }
             picks.append(sample)
         }
         if let failure = slice.first(where: { !$0.isSuccess }) {
             addPick(failure)
         }
         let successes = slice.filter { $0.isSuccess && $0.latency != nil }
-        if let minSample = successes.min(by: { ($0.latency?.milliseconds ?? .infinity) < ($1.latency?.milliseconds ?? .infinity) }) {
-            addPick(minSample)
-        }
         if let maxSample = successes.max(by: { ($0.latency?.milliseconds ?? -.infinity) < ($1.latency?.milliseconds ?? -.infinity) }) {
             addPick(maxSample)
+        }
+        if let minSample = successes.min(by: { ($0.latency?.milliseconds ?? .infinity) < ($1.latency?.milliseconds ?? .infinity) }) {
+            addPick(minSample)
         }
         picks.sort { $0.timestamp < $1.timestamp }
         result.append(contentsOf: picks)
     }
+    result.append(samples[samples.count - 1])
     return result
 }

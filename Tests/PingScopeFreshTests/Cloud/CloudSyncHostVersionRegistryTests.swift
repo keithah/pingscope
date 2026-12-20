@@ -171,7 +171,7 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             let storedRemoteValue = await registry.modifiedAt(for: id)
             let storedRemote = try XCTUnwrap(storedRemoteValue)
             XCTAssertGreaterThan(
-                versions[0].modifiedAt,
+                try XCTUnwrap(versions.first).modifiedAt,
                 storedRemote,
                 "the local edit must out-rank the retained peer version on other devices"
             )
@@ -348,7 +348,7 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
                 modifiedAt: Date().addingTimeInterval(-10)
             )
             XCTAssertEqual(stale.count, 1)
-            XCTAssertGreaterThan(stale[0].modifiedAt, Date().addingTimeInterval(900))
+            XCTAssertGreaterThan(try XCTUnwrap(stale.first).modifiedAt, Date().addingTimeInterval(900))
 
             let remoteModifiedAt = Date().addingTimeInterval(120)
             await registry.applyBatch(
@@ -385,7 +385,7 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
                 now: Date()
             )
             XCTAssertEqual(versions.count, 1)
-            XCTAssertGreaterThan(versions[0].modifiedAt, stored)
+            XCTAssertGreaterThan(try XCTUnwrap(versions.first).modifiedAt, stored)
         }
     }
 

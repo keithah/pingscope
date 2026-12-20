@@ -283,6 +283,59 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         }
     }
 
+    func testIOSWidgetBuilderRejectsQueuedAllHostsMeasurementsFromPreviousSession() {
+        let host = HostConfig(displayName: "Same endpoint", address: "example.com")
+        let oldStart = Date(timeIntervalSince1970: 20_000)
+        let newStart = oldStart.addingTimeInterval(100)
+        let oldFailure = PingResult.failure(
+            hostID: host.id, reason: .timeout, timestamp: newStart.addingTimeInterval(10)
+        ).withHostMetadata(from: host)
+        var oldSnapshot = monitorSnapshot(host: host, samples: [oldFailure])
+        oldSnapshot.session = MonitorSessionState(hostID: host.id, duration: .continuous, startedAt: oldStart)
+        var newSnapshot = monitorSnapshot(host: host, samples: [])
+        newSnapshot.session = MonitorSessionState(hostID: host.id, duration: .continuous, startedAt: newStart)
+
+        for snapshots in [[oldSnapshot], [oldSnapshot, newSnapshot], [newSnapshot, oldSnapshot]] {
+            let result = PingScopeIOSWidgetSnapshotBuilder.make(
+                savedHosts: [host], liveSnapshots: snapshots,
+                rememberedPrimaryHostID: host.id, scope: .allHosts,
+                generatedAt: newStart, isMonitoringActive: true,
+                allHostsSessionStartedAt: newStart
+            )
+            XCTAssertEqual(result.monitoring, WidgetMonitoringContext(isActive: true, scope: .allHosts))
+            XCTAssertEqual(result.health.first?.status, .noData)
+            XCTAssertNil(result.health.first?.failureReason)
+            XCTAssertNil(result.health.first?.latestResultAt)
+            XCTAssertTrue(result.recentSamples.isEmpty, "an old run must not supply a new run's first measurement")
+        }
+
+        let currentResult = PingResult.success(
+            hostID: host.id, latency: .milliseconds(12), timestamp: newStart
+        ).withHostMetadata(from: host)
+        var currentSnapshot = monitorSnapshot(host: host, samples: [currentResult])
+        currentSnapshot.session = newSnapshot.session
+        let current = PingScopeIOSWidgetSnapshotBuilder.make(
+            savedHosts: [host], liveSnapshots: [oldSnapshot, currentSnapshot],
+            rememberedPrimaryHostID: host.id, scope: .allHosts,
+            generatedAt: newStart, isMonitoringActive: true,
+            allHostsSessionStartedAt: newStart
+        )
+        XCTAssertEqual(current.recentSamples.map(\.id), [currentResult.id])
+        XCTAssertEqual(current.health.first?.latencyMilliseconds, 12)
+
+        let cachedPeer = HostConfig(displayName: "Cached peer", address: "peer.example")
+        let cachedResult = PingResult.success(
+            hostID: cachedPeer.id, latency: .milliseconds(22), timestamp: oldStart
+        ).withHostMetadata(from: cachedPeer)
+        let focused = PingScopeIOSWidgetSnapshotBuilder.make(
+            savedHosts: [host, cachedPeer], liveSnapshots: [currentSnapshot],
+            cachedSeries: [PingScopeIOSHostGraphSeries(host: cachedPeer, samples: [cachedResult])],
+            rememberedPrimaryHostID: host.id, scope: .focused,
+            generatedAt: newStart, isMonitoringActive: true
+        )
+        XCTAssertEqual(Set(focused.recentSamples.map(\.id)), [currentResult.id, cachedResult.id])
+    }
+
     func testIOSWidgetPublisherSupplementallyWiresBothScopesThroughPureBuilder() throws {
         let appSource = try sourceFile("Sources/PingScopeiOSApp/PingScopeIOSApp.swift")
         let publisherStart = try XCTUnwrap(appSource.range(of: "private func publishWidgetSnapshot("))

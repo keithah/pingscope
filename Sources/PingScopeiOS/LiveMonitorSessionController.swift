@@ -189,6 +189,33 @@ public actor LiveMonitorSessionController {
         self.currentNextProbeDeadline = now().addingTimeInterval(policy.probeInterval.seconds)
     }
 
+    /// Replaces focused monitoring while sharing the predecessor's pending
+    /// history and destination. Call after stopping the predecessor; accepted
+    /// samples (including a late observer completion) keep their original
+    /// metadata and remain covered by the replacement's flush deadline.
+    public init(
+        replacing predecessor: LiveMonitorSessionController,
+        host: HostConfig,
+        policy: MonitorSessionPolicy = MonitorSessionPolicy(),
+        cadenceInputs: CadenceInputs = .default
+    ) {
+        self.host = BuildFlavor.appStore.normalizedHost(host)
+        self.probeFactory = predecessor.probeFactory
+        self.policy = policy
+        self.backgroundRuntimeLimit = predecessor.backgroundRuntimeLimit
+        self.historyStore = predecessor.historyStore
+        self.historyWriter = predecessor.historyWriter
+        self.clock = predecessor.clock
+        self.now = predecessor.now
+        self.cadenceInputs = cadenceInputs
+        self.historySampleEnricher = predecessor.historySampleEnricher
+        self.measurementObserver = predecessor.measurementObserver
+        self.health = HostHealth(hostID: self.host.id, thresholds: self.host.thresholds)
+        self.series = SampleSeries(hostID: self.host.id)
+        self.currentNextProbeInterval = policy.probeInterval
+        self.currentNextProbeDeadline = predecessor.now().addingTimeInterval(policy.probeInterval.seconds)
+    }
+
     public func start(duration: MonitorSessionDuration) async {
         await start(duration: duration, at: now())
     }

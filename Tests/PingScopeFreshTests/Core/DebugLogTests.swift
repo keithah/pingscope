@@ -127,6 +127,9 @@ final class DebugLogTests: XCTestCase {
         DebugLog.write("permissions-marker")
         await DebugLog.flush()
 
+        let writtenText = try String(contentsOf: logURL, encoding: .utf8)
+        XCTAssertTrue(writtenText.contains("permissions-marker"))
+
         let dirPerms = try XCTUnwrap(
             FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber
         ).intValue

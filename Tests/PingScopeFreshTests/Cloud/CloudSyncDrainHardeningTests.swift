@@ -554,6 +554,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         } }
         defer { drains.forEach { $0.cancel() } }
         try await gate.waitForSleepStart()
+        try await waitForDrain { await service.sampleDeletionDrainRequested }
         XCTAssertTrue(gate.releaseNext())
         try await waitForCloudCompletion([finished])
         let failedBatches = await boundary.deletionBatches()

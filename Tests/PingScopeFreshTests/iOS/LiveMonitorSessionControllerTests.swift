@@ -1188,7 +1188,6 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
     func testForegroundHistoryFlushReportsDeadlineAndRetriesWithoutEndingSession() async throws {
         let host = HostConfig(displayName: "Blocked history", address: "blocked.example")
         let gate = IOSSuspendedHistoryCommitGate()
-        addTeardownBlock { await gate.release() }
         let history = IOSSuspendedLiveMonitorHistoryStore(gate: gate)
         let clock = ManualClock(baseDate: Date())
         let probe = RecordingProbe(results: [.success(hostID: host.id, latency: .milliseconds(18))])
@@ -1196,14 +1195,35 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
             host: host, probeFactory: StaticProbeFactory(probe: probe),
             historyStore: history, clock: clock, now: { clock.currentDate }
         )
+        let flushFinished = XCTestExpectation(description: "Foreground flush finishes after cleanup")
+        addTeardownBlock {
+            await gate.release()
+            let flushCleanupResult = await XCTWaiter.fulfillment(of: [flushFinished], timeout: 3)
+            XCTAssertEqual(flushCleanupResult, .completed)
+            let stopped = XCTestExpectation(description: "Foreground flush controller cleanup finishes")
+            let cleanup = Task {
+                await controller.stop()
+                stopped.fulfill()
+            }
+            let stopCleanupResult = await XCTWaiter.fulfillment(of: [stopped], timeout: 3)
+            XCTAssertEqual(stopCleanupResult, .completed)
+            cleanup.cancel()
+        }
         await controller.start(duration: .oneMinute, at: clock.baseDate)
         try await clock.waitForSleepers(atLeast: 1)
         let before = await controller.snapshot()
-        let firstFlush = Task { await controller.flushHistory() }
+        let deadlineReached = expectation(description: "Foreground flush returns at its deadline")
+        let firstFlush = Task {
+            let completed = await controller.flushHistory()
+            XCTAssertFalse(completed)
+            deadlineReached.fulfill()
+            flushFinished.fulfill()
+        }
+        defer { firstFlush.cancel() }
         try await gate.waitUntilCommitStarts()
-        let firstCompleted = await firstFlush.value
-
-        XCTAssertFalse(firstCompleted)
+        guard await XCTWaiter.fulfillment(of: [deadlineReached], timeout: 3) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
         let beforeRelease = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
         XCTAssertTrue(beforeRelease.isEmpty)
         let afterDeadline = await controller.snapshot()
@@ -1219,6 +1239,57 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         let samples = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
         XCTAssertEqual(samples.map(\.id), before.series.samples.map(\.id))
         await controller.stop()
+    }
+
+    func testFocusedReplacementFlushRetainsFailedOutgoingHistoryAndOriginalHostMetadata() async throws {
+        let host = HostConfig(displayName: "Outgoing", address: "outgoing.example")
+        var disabledHost = host
+        disabledHost.isEnabled = false
+        let history = RecordingLiveMonitorHistoryStore()
+        await history.setFailingHostIDs([host.id])
+        let clock = ManualClock(baseDate: Date())
+        let probe = RecordingProbe(results: [.success(hostID: host.id, latency: .milliseconds(18))])
+        let outgoing = LiveMonitorSessionController(
+            host: host, probeFactory: StaticProbeFactory(probe: probe),
+            historyStore: history, clock: clock, now: { clock.currentDate }
+        )
+        addTeardownBlock {
+            await history.setFailingHostIDs([])
+            await outgoing.stop()
+        }
+        await outgoing.start(duration: .oneMinute, at: clock.baseDate)
+        try await clock.waitForSleepers(atLeast: 1)
+        await outgoing.stop()
+        let buffered = await outgoing.snapshot().series.samples
+        XCTAssertEqual(buffered.count, 1)
+        let outgoingDiagnostics = await outgoing.historyWriterDiagnosticsForTesting()
+        XCTAssertEqual(outgoingDiagnostics?.pendingCount, 1)
+
+        let replacement = LiveMonitorSessionController(replacing: outgoing, host: disabledHost)
+        let failedFlush = await replacement.flushHistory()
+        XCTAssertFalse(failedFlush, "the replacement must cover the outgoing writer's still-failing batch")
+        let replacementDiagnostics = await replacement.historyWriterDiagnosticsForTesting()
+        XCTAssertEqual(replacementDiagnostics?.pendingCount, 1)
+        let disabledSnapshot = await replacement.snapshot()
+        XCTAssertEqual(disabledSnapshot.host, BuildFlavor.appStore.normalizedHost(disabledHost))
+        XCTAssertNil(disabledSnapshot.session)
+        XCTAssertTrue(disabledSnapshot.series.samples.isEmpty)
+
+        let nextHost = HostConfig(displayName: "Next selection", address: "next.example")
+        let nextSelection = LiveMonitorSessionController(replacing: replacement, host: nextHost)
+        await history.setFailingHostIDs([])
+        let recovered = await nextSelection.flushHistory()
+        XCTAssertTrue(recovered)
+        let stored = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(stored.map(\.id), buffered.map(\.id))
+        XCTAssertEqual(stored.first?.address, host.address)
+        XCTAssertEqual(stored.first?.method, host.method)
+        let nextHostSamples = await history.latestSamples(hostID: nextHost.id, since: .distantPast, limit: 10)
+        XCTAssertTrue(nextHostSamples.isEmpty, "history handoff must not retag an outgoing sample for a new selection")
+        let repeated = await nextSelection.flushHistory()
+        XCTAssertTrue(repeated)
+        let afterRepeated = await history.latestSamples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(afterRepeated.map(\.id), buffered.map(\.id), "handoff must not duplicate the accepted row")
     }
 
     func testStopWaitsForHistoryWriteLeftRunningByAnEarlierFlushDeadline() async throws {
@@ -1653,6 +1724,45 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
             PingScopeIOSHistoryLocationFixReducer.latestValidFix(from: candidates, preserving: previous),
             previous
         )
+    }
+
+    func testLatestValidHistoryLocationFixPreservesNewestTimestampAcrossCachedCallbacks() throws {
+        let previous = try XCTUnwrap(SampleLocation(latitude: 1, longitude: 2, horizontalAccuracy: 7))
+        let timestamp = Date(timeIntervalSince1970: 20_000)
+        let cached = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 10, longitude: 20, horizontalAccuracy: 5,
+            timestamp: timestamp.addingTimeInterval(-30)
+        )
+        let sameTime = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 11, longitude: 21, horizontalAccuracy: 4, timestamp: timestamp
+        )
+        let unknownAge = PingScopeIOSHistoryLocationFixCandidate(latitude: 12, longitude: 22)
+        for candidates in [[cached], [sameTime], [unknownAge], [sameTime, cached, unknownAge]] {
+            let resolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+                from: candidates, preserving: previous, preservingTimestamp: timestamp
+            )
+            XCTAssertEqual(resolved.fix, previous)
+            XCTAssertEqual(resolved.timestamp, timestamp)
+        }
+
+        let newest = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 30, longitude: 40, horizontalAccuracy: 3,
+            timestamp: timestamp.addingTimeInterval(20)
+        )
+        let invalid = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: .nan, longitude: 40, timestamp: timestamp.addingTimeInterval(40)
+        )
+        let resolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+            from: [newest, cached, invalid], preserving: previous, preservingTimestamp: timestamp
+        )
+        XCTAssertEqual(resolved.fix, SampleLocation(latitude: 30, longitude: 40, horizontalAccuracy: 3))
+        XCTAssertEqual(resolved.timestamp, newest.timestamp)
+
+        let legacy = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+            from: [unknownAge], preserving: previous
+        )
+        XCTAssertEqual(legacy.fix, SampleLocation(latitude: 12, longitude: 22))
+        XCTAssertNil(legacy.timestamp)
     }
 
     func testHistoryLocationProviderReadsCoherentSnapshotsDuringConcurrentUpdates() async throws {
@@ -3961,16 +4071,54 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(endedIDs, [LiveMonitorBackgroundTaskID(rawValue: 1)])
     }
 
-    func testBackgroundRuntimeEndDuringSuspendedBeginEndsOrphanedTask() async {
+    func testBackgroundRuntimeEndDuringSuspendedBeginEndsOrphanedTask() async throws {
         let client = SuspendedBeginBackgroundTaskClient()
         let runtime = LiveMonitorBackgroundRuntime(client: client)
-
-        let beginTask = Task { await runtime.begin {} }
-        await client.waitForBeginStart()
+        let beginFinished = expectation(description: "Suspended background begin finishes")
+        let beginCleanupFinished = XCTestExpectation(description: "Background begin finishes after cleanup")
+        // Close before waiting on cleanup, including when begin has not yet
+        // reached the client. Late entries then receive an ID immediately.
+        addTeardownBlock {
+            await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9))
+            let beginCleanupResult = await XCTWaiter.fulfillment(of: [beginCleanupFinished], timeout: 1)
+            XCTAssertEqual(beginCleanupResult, .completed)
+            let ended = XCTestExpectation(description: "Background runtime cleanup finishes")
+            let cleanup = Task {
+                await runtime.end()
+                ended.fulfill()
+            }
+            let endCleanupResult = await XCTWaiter.fulfillment(of: [ended], timeout: 1)
+            XCTAssertEqual(endCleanupResult, .completed)
+            cleanup.cancel()
+        }
+        let beginTask = Task {
+            await runtime.begin {}
+            beginFinished.fulfill()
+            beginCleanupFinished.fulfill()
+        }
+        defer { beginTask.cancel() }
+        try await client.waitForBeginStart()
         // User stops the monitor while the OS has not yet returned a task ID.
-        await runtime.end()
+        let endFinished = expectation(description: "Background end returns while begin is suspended")
+        let endCleanupFinished = XCTestExpectation(description: "Background end finishes after gate cleanup")
+        addTeardownBlock {
+            await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9))
+            let result = await XCTWaiter.fulfillment(of: [endCleanupFinished], timeout: 1)
+            XCTAssertEqual(result, .completed)
+        }
+        let endTask = Task {
+            await runtime.end()
+            endFinished.fulfill()
+            endCleanupFinished.fulfill()
+        }
+        defer { endTask.cancel() }
+        guard await XCTWaiter.fulfillment(of: [endFinished], timeout: 1) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
         await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9))
-        await beginTask.value
+        guard await XCTWaiter.fulfillment(of: [beginFinished], timeout: 1) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
 
         let endedIDs = await client.endedIDsSnapshot()
         XCTAssertEqual(
@@ -3978,6 +4126,34 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
             [LiveMonitorBackgroundTaskID(rawValue: 9)],
             "a begin suspended across end() must end the orphaned OS task instead of leaking it"
         )
+    }
+
+    func testSuspendedBackgroundBeginObservationTimesOutAndCleanupReleasesLateEntry() async {
+        let client = SuspendedBeginBackgroundTaskClient()
+        addTeardownBlock { await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9)) }
+        let observed = expectation(description: "Missing begin observation times out")
+        let observation = Task {
+            do {
+                try await client.waitForBeginStart(timeout: .milliseconds(20))
+                XCTFail("an absent begin must time out")
+            } catch is IOSHistoryCommitWaitError {
+            } catch {
+                XCTFail("unexpected begin observation error: \(error)")
+            }
+            observed.fulfill()
+        }
+        defer { observation.cancel() }
+        await fulfillment(of: [observed], timeout: 1)
+
+        await client.resumeBegin(taskID: LiveMonitorBackgroundTaskID(rawValue: 9))
+        let lateBeginFinished = expectation(description: "Closed begin gate admits late entry")
+        let lateBegin = Task {
+            let id = await client.beginBackgroundTask(named: "Late entry", expirationHandler: {})
+            XCTAssertEqual(id, LiveMonitorBackgroundTaskID(rawValue: 9))
+            lateBeginFinished.fulfill()
+        }
+        defer { lateBegin.cancel() }
+        await fulfillment(of: [lateBeginFinished], timeout: 1)
     }
 
     func testIOSAllHostsCoordinatorFansOutToEnabledHostsInSavedOrder() async {
@@ -5215,10 +5391,12 @@ private actor RecordingBackgroundTaskClient: LiveMonitorBackgroundTaskClient {
 private actor SuspendedBeginBackgroundTaskClient: LiveMonitorBackgroundTaskClient {
     private var began = false
     private var continuation: CheckedContinuation<LiveMonitorBackgroundTaskID?, Never>?
+    private var resumedTaskID: LiveMonitorBackgroundTaskID?
     private var endedIDs: [LiveMonitorBackgroundTaskID] = []
 
     func beginBackgroundTask(named name: String, expirationHandler: @escaping @Sendable () -> Void) async -> LiveMonitorBackgroundTaskID? {
         began = true
+        if let resumedTaskID { return resumedTaskID }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
         }
@@ -5228,13 +5406,17 @@ private actor SuspendedBeginBackgroundTaskClient: LiveMonitorBackgroundTaskClien
         endedIDs.append(id)
     }
 
-    func waitForBeginStart() async {
+    func waitForBeginStart(timeout: Duration = .seconds(1)) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
         while !began {
-            try? await Task.sleep(for: .milliseconds(1))
+            guard clock.now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 
     func resumeBegin(taskID: LiveMonitorBackgroundTaskID) {
+        resumedTaskID = taskID
         continuation?.resume(returning: taskID)
         continuation = nil
     }

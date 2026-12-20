@@ -13,6 +13,7 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         scope: WidgetMonitoringScope,
         generatedAt: Date,
         isMonitoringActive: Bool,
+        allHostsSessionStartedAt: Date? = nil,
         includeRecentSamples: Bool = true,
         networkStatus: NetworkConnectivityStatus = .connected
     ) -> WidgetSnapshot {
@@ -22,6 +23,13 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         var staleLiveHostIDs: Set<UUID> = []
         for live in liveSnapshots {
             guard let savedHost = hostsByID[live.host.id] else { continue }
+            if scope == .allHosts, let allHostsSessionStartedAt,
+               live.session?.startedAt != allHostsSessionStartedAt {
+                // Queued measurements can outlive their aggregate run even
+                // when every saved endpoint is unchanged. Admit current-run
+                // duplicates before choosing a snapshot for each host.
+                continue
+            }
             guard live.host.hasSameProbeConfiguration(as: savedHost) else {
                 staleLiveHostIDs.insert(live.host.id)
                 continue

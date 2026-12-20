@@ -403,6 +403,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private var pathDebounceTask: Task<Void, Never>?
     private var wifiFetchTask: Task<Void, Never>?
     private var wifiFetchPendingRefetch = false
+    private var cloudHostReservationTask: Task<Void, Never>?
     private var cloudHostUploadTask: Task<Void, Never>?
 
     init() {
@@ -870,9 +871,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
             // work; startup fetches must see its floor after a quit. This
             // reservation is separate from upload acknowledgement. Keep
             // sends serialized and off the local settings save path.
+            let previousReservation = cloudHostReservationTask
             let reservation = Task {
+                // Separate actor hops are not FIFO; preserve local save order
+                // without waiting for any earlier network upload.
+                await previousReservation?.value
                 await cloudSyncService.reserveHostEdits(hosts, modifiedAt: uploadModifiedAt)
             }
+            cloudHostReservationTask = reservation
             enqueueCloudUpload {
                 await reservation.value
                 await cloudSyncService.uploadHosts(hosts, modifiedAt: uploadModifiedAt)
@@ -1773,12 +1779,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 // currency check below: persisting here would survive a
                 // rollback and reopen the wrong host next launch.
                 self.controller = LiveMonitorSessionController(
+                    replacing: self.controller,
                     host: host,
                     policy: MonitorSessionPolicy(probeInterval: host.interval),
-                    historyStore: self.historyStore,
-                    cadenceInputs: self.cadenceInputs,
-                    historySampleEnricher: self.historyLocationService.snapshotStore.makeHistorySampleEnricher(),
-                    measurementObserver: self.notificationMeasurementObserver()
+                    cadenceInputs: self.cadenceInputs
                 )
                 self.snapshot = LiveMonitorSessionSnapshot(
                     host: host,
@@ -1918,12 +1922,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     private func replaceRememberedFocusedHost(_ host: HostConfig) {
         controller = LiveMonitorSessionController(
+            replacing: controller,
             host: host,
             policy: MonitorSessionPolicy(probeInterval: host.interval),
-            historyStore: historyStore,
-            cadenceInputs: cadenceInputs,
-            historySampleEnricher: historyLocationService.snapshotStore.makeHistorySampleEnricher(),
-            measurementObserver: notificationMeasurementObserver()
+            cadenceInputs: cadenceInputs
         )
         snapshot = LiveMonitorSessionSnapshot(
             host: host,
@@ -2291,14 +2293,20 @@ private final class PingScopeIOSAppModel: ObservableObject {
         let generatedAt = Date()
         let scopeAtEntry = hostScope
         let liveSnapshots: [LiveMonitorSessionSnapshot]
+        let currentAllHostsSession: PingScopeIOSMultiHostSessionState?
         if scopeAtEntry == .allHosts {
             if let allHostsSnapshots {
                 liveSnapshots = allHostsSnapshots
             } else {
                 liveSnapshots = await multiHostCoordinator.orderedSnapshots()
             }
+            // Read aggregate state when this queued write executes. A Start
+            // may already have installed a new coordinator run while the
+            // app's cached presentation still describes the previous one.
+            currentAllHostsSession = await multiHostCoordinator.session()
         } else {
             liveSnapshots = [snapshot]
+            currentAllHostsSession = nil
         }
         // A scope switch during the await above must not produce a mixed
         // snapshot (all-host rows paired with focused scope, or vice versa);
@@ -2306,6 +2314,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard hostScope == scopeAtEntry else { return }
         var widgetSnapshot = makeWidgetSnapshot(
             liveSnapshots: liveSnapshots,
+            allHostsSession: currentAllHostsSession,
             includeRecentSamples: false,
             generatedAt: generatedAt
         )
@@ -2319,6 +2328,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
         }
         widgetSnapshot = makeWidgetSnapshot(
             liveSnapshots: liveSnapshots,
+            allHostsSession: currentAllHostsSession,
             includeRecentSamples: true,
             generatedAt: generatedAt
         )
@@ -2345,6 +2355,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     private func makeWidgetSnapshot(
         liveSnapshots: [LiveMonitorSessionSnapshot],
+        allHostsSession: PingScopeIOSMultiHostSessionState? = nil,
         includeRecentSamples: Bool = true,
         generatedAt: Date = Date()
     ) -> WidgetSnapshot {
@@ -2357,7 +2368,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
             rememberedPrimaryHostID: snapshot.host.id,
             scope: isFocused ? .focused : .allHosts,
             generatedAt: generatedAt,
-            isMonitoringActive: isMonitoringActive,
+            isMonitoringActive: isFocused ? isMonitoringActive : allHostsSession?.isActive(at: generatedAt) == true,
+            allHostsSessionStartedAt: isFocused ? nil : allHostsSession?.startedAt,
             includeRecentSamples: includeRecentSamples,
             networkStatus: NetworkConnectivityStatus(path: pathMonitor.currentPath)
         )

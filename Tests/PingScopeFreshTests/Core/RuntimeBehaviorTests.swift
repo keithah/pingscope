@@ -1148,7 +1148,14 @@ final class RuntimeBehaviorTests: XCTestCase {
             await runtime.stop()
         }
         try await historyStore.waitUntilDeletionStarts()
-        await runtime.stop()
+        let stopStarted = expectation(description: "stop enters the reset owner")
+        let stopFinished = expectation(description: "deferred stop finishes")
+        let stopTask = Task {
+            await stopRuntime(runtime, started: stopStarted)
+            stopFinished.fulfill()
+        }
+        defer { stopTask.cancel() }
+        await fulfillment(of: [stopStarted], timeout: 1)
         let secondReset = Task {
             await runtime.reset()
             secondFinished.fulfill()
@@ -1160,13 +1167,71 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(measurementsDuringDeletion, 0, "a deferred start must wait for deletion")
 
         await historyStore.releaseDeletions()
-        await fulfillment(of: [firstFinished, secondFinished], timeout: 1)
+        await fulfillment(of: [firstFinished, secondFinished, stopFinished], timeout: 1)
         for _ in 0..<100 where await probeFactory.createdProbeCount == 0 { await Task.yield() }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
         XCTAssertEqual(deletionCount, 1)
         XCTAssertGreaterThan(measurementsAfterReset, 0, "the latest explicit start must win over the earlier stop")
         await runtime.stop()
+    }
+
+    func testRuntimeStopDuringResetWaitsForDeletionAndFinalHistoryFlush() async throws {
+        let host = HostConfig(displayName: "Example", address: "example.com")
+        let historyStore = SuspendedResetHistoryStore(suspendsAppends: true)
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host]),
+            scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
+            historyStore: historyStore
+        )
+        addTeardownBlock {
+            await historyStore.releaseDeletions()
+            await historyStore.releaseAppends()
+            let finished = XCTestExpectation(description: "runtime cleanup finishes")
+            let cleanup = Task {
+                await runtime.stop()
+                finished.fulfill()
+            }
+            let result = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+            XCTAssertEqual(result, .completed, "runtime cleanup must not hang after releasing its gates")
+            cleanup.cancel()
+        }
+        let resetFinished = expectation(description: "reset owner finishes")
+        let resetTask = Task {
+            await runtime.reset()
+            resetFinished.fulfill()
+        }
+        defer { resetTask.cancel() }
+        try await historyStore.waitUntilDeletionStarts()
+        // Put a real buffered write behind the reset's discard so the final
+        // stop must join the write, as well as waiting for deleteAll to return.
+        let pending = PingResult.success(hostID: host.id, latency: .milliseconds(12))
+        await runtime.ingest(pending)
+        let stopStarted = expectation(description: "stop enters the reset owner")
+        let stopFinished = expectation(description: "stop finishes after the flush")
+        let prematureStop = expectation(description: "stop cannot return before persistence")
+        prematureStop.isInverted = true
+        let stopCall = SchedulerCallState()
+        let stopTask = Task {
+            await stopRuntime(runtime, started: stopStarted)
+            let saved = await historyStore.samples(hostID: host.id, since: .distantPast, limit: 10)
+            if saved != [pending] { prematureStop.fulfill() }
+            XCTAssertEqual(saved, [pending], "termination may proceed only after the deferred flush")
+            await stopCall.recordReturn()
+            stopFinished.fulfill()
+        }
+        defer { stopTask.cancel() }
+        await fulfillment(of: [stopStarted], timeout: 1)
+        await fulfillment(of: [prematureStop], timeout: 0.1)
+
+        await historyStore.releaseDeletions()
+        try await historyStore.waitUntilAppendStarts()
+        let returnedDuringFlush = await stopCall.didReturn
+        XCTAssertFalse(returnedDuringFlush, "the deferred stop must join the reset owner's flush")
+        await historyStore.releaseAppends()
+        await fulfillment(of: [resetFinished, stopFinished], timeout: 1)
+        let deletionCount = await historyStore.deletionCount
+        XCTAssertEqual(deletionCount, 1)
     }
 
     func testOverlappingRuntimeResetsRestartWithoutExplicitLifecycleRequest() async throws {
@@ -1915,6 +1980,13 @@ private actor SchedulerCallState {
     }
 }
 
+private func stopRuntime(_ runtime: isolated PingRuntime, started: XCTestExpectation) async {
+    // The signal and stop's synchronous prefix run on the same actor, so a
+    // later lifecycle call cannot overtake the deferred stop request.
+    started.fulfill()
+    await runtime.stop()
+}
+
 private func runtimeTestUncancellableSleep(for duration: Duration) async {
     let nanoseconds = max(0, UInt64(duration.seconds * 1_000_000_000))
     await withCheckedContinuation { continuation in
@@ -2131,11 +2203,22 @@ private actor ControlledHistoryStore: PingHistoryStore {
 
 private actor SuspendedResetHistoryStore: PingHistoryStore {
     private(set) var deletionCount = 0
+    private var appendCount = 0
     private var stored: [PingResult] = []
     private var isReleased = false
+    private var appendsReleased: Bool
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var appendReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(suspendsAppends: Bool = false) {
+        appendsReleased = !suspendsAppends
+    }
 
     func append(_ result: PingResult) async {
+        appendCount += 1
+        if !appendsReleased {
+            await withCheckedContinuation { appendReleaseWaiters.append($0) }
+        }
         stored.append(result)
     }
 
@@ -2175,5 +2258,20 @@ private actor SuspendedResetHistoryStore: PingHistoryStore {
         isReleased = true
         releaseWaiters.forEach { $0.resume() }
         releaseWaiters.removeAll()
+    }
+
+    func waitUntilAppendStarts(timeout: Duration = .seconds(1)) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while appendCount == 0 {
+            if clock.now >= deadline { throw TestTimeout() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func releaseAppends() {
+        appendsReleased = true
+        appendReleaseWaiters.forEach { $0.resume() }
+        appendReleaseWaiters.removeAll()
     }
 }

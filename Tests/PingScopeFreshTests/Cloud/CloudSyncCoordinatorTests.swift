@@ -270,6 +270,144 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(remaining, [visible.id])
     }
 
+    func testConfirmedSampleDeletionRemainsDurableUntilEarlierRemoteApplyFinishes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CloudSyncConfirmedDeletionApply.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let url = directory.appendingPathComponent("History.sqlite")
+        let stored = SQLiteHistoryStore(url: url)
+        let beforeWrite = DeferredCancellationGate()
+        let afterWrite = DeferredCancellationGate()
+        let history = GatedRemoteSQLiteHistoryStore(
+            destination: stored, beforeWrite: beforeWrite, afterWrite: afterWrite
+        )
+        let boundary = RecordingCloudSyncBoundary(failingUploadAttempts: [])
+        let service = PingScopeCloudSyncService(
+            historyStore: history, hostStore: LockedSharedHostStore(state: SharedHostStoreState(hosts: [])),
+            boundary: boundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        addTeardownBlock {
+            let stopped = await TimeoutRace.run(.seconds(3)) {
+                await service.setEnabled(false, hosts: [])
+                return true
+            }
+            guard case .success(true) = stopped else { return XCTFail("service cleanup must finish") }
+        }
+        addTeardownBlock {
+            await beforeWrite.release()
+            await afterWrite.release()
+        }
+        let hostID = UUID()
+        let deleted = PingResult.success(hostID: hostID, latency: .milliseconds(1))
+        let unaffected = PingResult.success(hostID: hostID, latency: .milliseconds(2))
+        try await stored.upsertRemoteSamples([deleted])
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let records = [deleted, unaffected].map { PingSampleRecordMapper.record(from: $0) }
+        let applying = Task { await service.applyRemoteChanges(records: records) }
+        defer { applying.cancel() }
+        try await waitUntil { await beforeWrite.hasStarted() }
+        guard await beforeWrite.hasStarted() else { return }
+
+        // The receiver has checked tombstones, but has not begun the remote
+        // SQLite insert. Delete and confirm S while that older apply is held.
+        let wrapper = CloudSyncingHistoryStore(destination: history, service: service)
+        let drained = await TimeoutRace.run(.seconds(3)) {
+            try await wrapper.deleteSamples(ids: [deleted.id])
+            await service.drainPendingSampleDeletions()
+            return true
+        }
+        guard case .success(true) = drained else {
+            return XCTFail("cloud confirmation must not wait for the held remote apply")
+        }
+        let confirmedIDs = await boundary.uploadedDeletionIDs()
+        XCTAssertEqual(Set(confirmedIDs), [deleted.id])
+        let heldTombstones = try await stored.pendingSampleDeletions()
+        XCTAssertEqual(heldTombstones, [deleted.id], "positive CloudKit acknowledgement must retain durable suppression while an older apply can write")
+
+        await beforeWrite.release()
+        try await waitUntil { await afterWrite.hasStarted() }
+        guard await afterWrite.hasStarted() else { return }
+        // Inspect a separate connection after the insert committed, before
+        // post-write reconciliation. A crash here must not leave S restored.
+        let reopened = SQLiteHistoryStore(url: url)
+        let committed = await reopened.samples(hostID: hostID, since: .distantPast, limit: 10)
+        XCTAssertEqual(Set(committed.map(\.id)), [unaffected.id])
+        let durableTombstones = try await reopened.pendingSampleDeletions()
+        XCTAssertEqual(durableTombstones, [deleted.id])
+
+        await afterWrite.release()
+        let result = await TimeoutRace.run(.seconds(3)) { await applying.value }
+        guard case .success(true) = result else { return XCTFail("the reconciled remote apply must succeed") }
+        let remaining = await stored.samples(hostID: hostID, since: .distantPast, limit: 10)
+        let pending = try await stored.pendingSampleDeletions()
+        XCTAssertEqual(Set(remaining.map(\.id)), [unaffected.id], "a sample without an intervening deletion must still import")
+        XCTAssertTrue(pending.isEmpty, "confirmed tombstones clear after the older sample apply finishes")
+    }
+
+    func testRemoteApplyDuringCommittedDeletionConfirmationDoesNotRestoreSample() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CloudSyncCommittedDeletionApply.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let stored = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let beforeWrite = DeferredCancellationGate()
+        let afterWrite = DeferredCancellationGate()
+        let afterConfirmation = DeferredCancellationGate()
+        await beforeWrite.release()
+        await afterWrite.release()
+        let history = GatedRemoteSQLiteHistoryStore(
+            destination: stored, beforeWrite: beforeWrite, afterWrite: afterWrite,
+            afterConfirmation: afterConfirmation
+        )
+        let boundary = RecordingCloudSyncBoundary(failingUploadAttempts: [])
+        let service = PingScopeCloudSyncService(
+            historyStore: history, hostStore: LockedSharedHostStore(state: SharedHostStoreState(hosts: [])),
+            boundary: boundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
+        )
+        addTeardownBlock {
+            let stopped = await TimeoutRace.run(.seconds(3)) {
+                await service.setEnabled(false, hosts: [])
+                return true
+            }
+            guard case .success(true) = stopped else { return XCTFail("service cleanup must finish") }
+        }
+        addTeardownBlock { await afterConfirmation.release() }
+        let hostID = UUID()
+        let deleted = PingResult.success(hostID: hostID, latency: .milliseconds(1))
+        let unaffected = PingResult.success(hostID: hostID, latency: .milliseconds(2))
+        try await stored.upsertRemoteSamples([deleted])
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let wrapper = CloudSyncingHistoryStore(destination: history, service: service)
+        try await wrapper.deleteSamples(ids: [deleted.id])
+        let draining = Task { await service.drainPendingSampleDeletions() }
+        defer { draining.cancel() }
+        try await waitUntil { await afterConfirmation.hasStarted() }
+        guard await afterConfirmation.hasStarted() else { return }
+        let pending = try await stored.pendingSampleDeletions()
+        XCTAssertTrue(pending.isEmpty, "the durable clear has committed while its caller is suspended")
+
+        let records = [deleted, unaffected].map { PingSampleRecordMapper.record(from: $0) }
+        let applied = await TimeoutRace.run(.seconds(3)) {
+            await service.applyRemoteChanges(records: records)
+        }
+        guard case .success(true) = applied else { return XCTFail("a new apply must not wait for the confirmation caller") }
+        let remaining = await stored.samples(hostID: hostID, since: .distantPast, limit: 10)
+        XCTAssertEqual(Set(remaining.map(\.id)), [unaffected.id], "in-flight confirmations must suppress stale records before inserting")
+        await afterConfirmation.release()
+        let drained = await TimeoutRace.run(.seconds(3)) {
+            await draining.value
+            return true
+        }
+        guard case .success(true) = drained else { return XCTFail("the confirmation must finish after release") }
+    }
+
     func testTombstoneReadFailureSkipsRemoteWritesAndDeleteFailureKeepsTombstone() async throws {
         let history = TombstoneReceiverHistoryStore()
         let suite = "CloudSyncTombstoneErrors.\(UUID().uuidString)"
@@ -278,7 +416,8 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
         let record = PingSampleRecordMapper.record(from: sample)
         await history.configure(readFails: true)
-        await service.applyRemoteChanges(records: [record])
+        let failedRead = await service.applyRemoteChanges(records: [record])
+        XCTAssertFalse(failedRead, "a failed tombstone read must request CloudKit replay")
         let skipped = await history.storedIDs()
         XCTAssertTrue(skipped.isEmpty)
 
@@ -286,11 +425,13 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await history.append(sample)
         await history.markPendingSampleDeletions([sample.id])
         let deletion = CloudSyncRemoteDeletion(recordID: record.recordID, recordType: record.recordType)
-        await service.applyRemoteChanges(records: [], deletions: [deletion])
+        let failedDelete = await service.applyRemoteChanges(records: [], deletions: [deletion])
+        XCTAssertFalse(failedDelete, "a failed local deletion must request CloudKit replay")
         let pending = try await history.pendingSampleDeletions()
         XCTAssertEqual(pending, [sample.id])
         await history.configure()
-        await service.applyRemoteChanges(records: [], deletions: [deletion])
+        let reapplied = await service.applyRemoteChanges(records: [], deletions: [deletion])
+        XCTAssertTrue(reapplied)
         let confirmed = try await history.pendingSampleDeletions()
         let rows = await history.storedIDs()
         XCTAssertTrue(confirmed.isEmpty)
@@ -4416,6 +4557,57 @@ private actor ThrowingUploadBoundary: CloudSyncEngineBoundary {
         _ = deletions
         throw ThrowingUploadBoundaryError.forced
     }
+}
+
+private struct GatedRemoteSQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadataStoring {
+    let destination: SQLiteHistoryStore
+    let beforeWrite: DeferredCancellationGate
+    let afterWrite: DeferredCancellationGate
+    var afterConfirmation: DeferredCancellationGate? = nil
+
+    func append(_ result: PingResult) async { await destination.append(result) }
+    func upsertRemoteSamples(_ results: [PingResult]) async throws {
+        await beforeWrite.run()
+        try await destination.upsertRemoteSamples(results)
+        await afterWrite.run()
+    }
+    func deleteSamples(ids: [UUID]) async throws { try await destination.deleteSamples(ids: ids) }
+    func pendingSampleDeletions() async throws -> Set<UUID> { try await destination.pendingSampleDeletions() }
+    func markPendingSampleDeletions(_ ids: [UUID]) async { await destination.markPendingSampleDeletions(ids) }
+    func confirmSampleDeletions(_ ids: [UUID]) async throws {
+        try await destination.confirmSampleDeletions(ids)
+        await afterConfirmation?.run()
+    }
+    func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
+        try await destination.pendingSampleDeletionBatch(limit: limit)
+    }
+    func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID] {
+        try await destination.pendingSampleDeletionBatch(limit: limit, after: id)
+    }
+    func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await destination.pendingSampleDeletions(matching: ids)
+    }
+    func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws {
+        try await destination.deleteSamplesAndMarkPendingDeletions(ids: ids)
+    }
+    func rejectedHostVersionReceipt(
+        hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
+    ) async throws -> Date? {
+        try await destination.rejectedHostVersionReceipt(
+            hostID: hostID, wireModifiedAt: wireModifiedAt, receivedAtIfNew: receivedAtIfNew
+        )
+    }
+    func removeRejectedHostVersions(hostID: UUID) async throws {
+        try await destination.removeRejectedHostVersions(hostID: hostID)
+    }
+    func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] {
+        await destination.samples(hostID: hostID, since: since, limit: limit)
+    }
+    func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] {
+        await destination.latestSamples(hostID: hostID, since: since, limit: limit)
+    }
+    func prune(olderThan cutoff: Date) async { await destination.prune(olderThan: cutoff) }
+    func deleteAll() async { await destination.deleteAll() }
 }
 
 private actor TombstoneReceiverHistoryStore: PingHistoryStore, PendingSampleDeletionStoring {

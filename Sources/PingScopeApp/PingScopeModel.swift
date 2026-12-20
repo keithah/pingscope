@@ -293,6 +293,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     var historySurfaceLoadToken: UInt64 = 0
     private var overlayFramePersistTask: Task<Void, Never>?
     var widgetSnapshotPublishTask: Task<Void, Never>?
+    private var cloudHostReservationTask: Task<Void, Never>?
     private var cloudHostUploadTask: Task<Void, Never>?
     var notificationRulesTask: Task<Void, Never>?
     var localNetworkProbeTask: Task<Void, Never>?
@@ -1265,10 +1266,18 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // upload must not mint a fresh timestamp that beats a remote edit
         // accepted while it waited (the registry also guards on this).
         let uploadModifiedAt = Date()
-        cloudHostUploadTask = Task { @MainActor in
+        let previousReservationTask = cloudHostReservationTask
+        let reservation = Task { @MainActor in
+            // Separate actor hops are not FIFO; preserve local save order
+            // without waiting for any earlier network upload.
+            await previousReservationTask?.value
             // Reserve the durable edit before waiting for earlier network
             // work; startup fetches must see its floor after a quit.
             await cloudSyncService.reserveHostEdits(persistedHosts, modifiedAt: uploadModifiedAt)
+        }
+        cloudHostReservationTask = reservation
+        cloudHostUploadTask = Task { @MainActor in
+            await reservation.value
             // Record tombstones BEFORE waiting on the upload queue: a quit
             // during the wait must not lose the deletion (the cloud record
             // would resurrect the host on the next fetch). deleteHost below

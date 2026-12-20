@@ -186,16 +186,24 @@ public enum PingScopeIOSHistoryLocationFixReducer {
         preserving previous: SampleLocation?,
         preservingTimestamp: Date? = nil
     ) -> (fix: SampleLocation?, timestamp: Date?) {
-        for candidate in candidates.reversed() {
+        var resolved = (fix: previous, timestamp: preservingTimestamp)
+        for candidate in candidates {
             if let fix = SampleLocation(
                 latitude: candidate.latitude,
                 longitude: candidate.longitude,
                 horizontalAccuracy: candidate.horizontalAccuracy
             ) {
-                return (fix, candidate.timestamp)
+                // Cached callbacks can arrive after a newer fix. Once an
+                // age is known, an older or undated candidate cannot replace
+                // it. Untimestamped legacy batches still use input order.
+                if resolved.fix != nil, let timestamp = resolved.timestamp {
+                    guard let candidateTimestamp = candidate.timestamp,
+                          candidateTimestamp > timestamp else { continue }
+                }
+                resolved = (fix, candidate.timestamp)
             }
         }
-        return (previous, preservingTimestamp)
+        return resolved
     }
 }
 
