@@ -49,6 +49,78 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         XCTAssertEqual(widgetSnapshot.hosts.filter(\.isPrimary).map(\.id), [hosts[0].id])
     }
 
+    func testIOSWidgetBuilderExcludesForeignMethodsFromPrimaryHealthAndSamples() throws {
+        let foreign = try widgetHostWithForeignMethod()
+        let measured = HostConfig(displayName: "Measured", address: "measured.example")
+        let unmeasured = HostConfig(displayName: "Unmeasured", address: "unmeasured.example")
+        let foreignSample = sample(hostID: foreign.id, seconds: 10).withHostMetadata(from: foreign)
+        let measuredSample = sample(hostID: measured.id, seconds: 20).withHostMetadata(from: measured)
+        let foreignLive = monitorSnapshot(host: foreign, samples: [foreignSample])
+        let cachedRow = PingScopeIOSHostRowSnapshot(
+            host: foreign, health: foreignLive.health, samples: [foreignSample], isCached: true, sampleLimit: 60
+        )
+        let primaryPreferences: [UUID?] = [foreign.id, nil]
+
+        for scope in [WidgetMonitoringScope.focused, .allHosts] {
+            for primaryHostID in primaryPreferences {
+                let snapshot = PingScopeIOSWidgetSnapshotBuilder.make(
+                    savedHosts: [foreign, measured, unmeasured],
+                    liveSnapshots: [monitorSnapshot(host: measured, samples: [measuredSample])],
+                    cachedRows: [cachedRow],
+                    cachedSeries: [PingScopeIOSHostGraphSeries(host: foreign, samples: [foreignSample])],
+                    rememberedPrimaryHostID: primaryHostID,
+                    scope: scope,
+                    generatedAt: Date(timeIntervalSince1970: 100),
+                    isMonitoringActive: true
+                )
+
+                XCTAssertEqual(snapshot.hosts.map(\.id), [measured.id, unmeasured.id])
+                XCTAssertEqual(snapshot.primaryHostID, measured.id)
+                XCTAssertEqual(snapshot.hosts.filter(\.isPrimary).map(\.id), [measured.id])
+                XCTAssertEqual(snapshot.health.map(\.hostID), [measured.id, unmeasured.id])
+                XCTAssertEqual(snapshot.health.first { $0.hostID == measured.id }?.status, .healthy)
+                XCTAssertEqual(snapshot.health.first { $0.hostID == unmeasured.id }?.status, .noData)
+                XCTAssertEqual(snapshot.recentSamples.map(\.id), [measuredSample.id])
+            }
+        }
+    }
+
+    func testIOSWidgetBuilderWithOnlyForeignMethodsEncodesEmptyHostsAndPreservesNetworkStatus() throws {
+        let foreign = try widgetHostWithForeignMethod()
+        let foreignSample = sample(hostID: foreign.id, seconds: 10).withHostMetadata(from: foreign)
+        let foreignLive = monitorSnapshot(host: foreign, samples: [foreignSample])
+        let generatedAt = Date(timeIntervalSince1970: 100)
+
+        for scope in [WidgetMonitoringScope.focused, .allHosts] {
+            let snapshot = PingScopeIOSWidgetSnapshotBuilder.make(
+                savedHosts: [foreign],
+                liveSnapshots: [],
+                cachedRows: [PingScopeIOSHostRowSnapshot(
+                    host: foreign, health: foreignLive.health, samples: [foreignSample], isCached: true, sampleLimit: 60
+                )],
+                cachedSeries: [PingScopeIOSHostGraphSeries(host: foreign, samples: [foreignSample])],
+                rememberedPrimaryHostID: foreign.id,
+                scope: scope,
+                generatedAt: generatedAt,
+                isMonitoringActive: false,
+                networkStatus: .noInternet
+            )
+
+            XCTAssertNil(snapshot.primaryHostID)
+            XCTAssertTrue(snapshot.hosts.isEmpty)
+            XCTAssertTrue(snapshot.health.isEmpty)
+            XCTAssertTrue(snapshot.recentSamples.isEmpty)
+            XCTAssertEqual(snapshot.networkStatus, .noInternet)
+            XCTAssertEqual(snapshot.generatedAt, generatedAt)
+            XCTAssertEqual(snapshot.monitoring, WidgetMonitoringContext(isActive: false, scope: scope))
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            XCTAssertEqual(try decoder.decode(WidgetSnapshot.self, from: encoder.encode(snapshot)), snapshot)
+        }
+    }
+
     func testIOSWidgetBuilderFocusedScopePublishesSavedOrderLiveCachedAndUnavailableHosts() throws {
         var hosts = (0..<6).map { index in
             HostConfig(
@@ -915,6 +987,13 @@ private func repositoryRoot() -> URL {
 }
 
 private extension IOSResourceEfficiencyTests {
+    func widgetHostWithForeignMethod() throws -> HostConfig {
+        let host = HostConfig(displayName: "Future", address: "future.example")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "future-transport"
+        return try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
     func sample(hostID: UUID, seconds: TimeInterval) -> PingResult {
         PingResult.success(
             hostID: hostID,

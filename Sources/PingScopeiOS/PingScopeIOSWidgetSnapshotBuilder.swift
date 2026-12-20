@@ -17,7 +17,7 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         includeRecentSamples: Bool = true,
         networkStatus: NetworkConnectivityStatus = .connected
     ) -> WidgetSnapshot {
-        let hosts = HostConfig.sanitizedHosts(savedHosts).filter(\.isEnabled)
+        let hosts = HostConfig.sanitizedHosts(savedHosts).filter { $0.isEnabled && $0.hasSupportedMethod }
         let hostsByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
         var liveByHostID: [UUID: LiveMonitorSessionSnapshot] = [:]
         var staleLiveHostIDs: Set<UUID> = []

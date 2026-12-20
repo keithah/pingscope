@@ -1615,6 +1615,86 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(snapshot.hosts.filter(\.isPrimary).map(\.id), [enabledHosts[0].id])
     }
 
+    func testWidgetSnapshotExcludesForeignMethodsFromPrimaryHealthAndSamples() throws {
+        let foreign = try widgetHostWithForeignMethod()
+        let measured = HostConfig(displayName: "Measured", address: "measured.example")
+        let unmeasured = HostConfig(displayName: "Unmeasured", address: "unmeasured.example")
+        let foreignResult = PingResult.success(
+            hostID: foreign.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 10)
+        ).withHostMetadata(from: foreign)
+        let measuredResult = PingResult.success(
+            hostID: measured.id, latency: .milliseconds(20), timestamp: Date(timeIntervalSince1970: 20)
+        ).withHostMetadata(from: measured)
+        var healthByHost: [UUID: HostHealth] = [:]
+        var samplesByHost: [UUID: SampleSeries] = [:]
+        for result in [foreignResult, measuredResult] {
+            var health = HostHealth(hostID: result.hostID)
+            health.ingest(result)
+            healthByHost[result.hostID] = health
+            var series = SampleSeries(hostID: result.hostID)
+            series.append(result)
+            samplesByHost[result.hostID] = series
+        }
+        let primaryPreferences: [UUID?] = [foreign.id, nil]
+
+        for primaryHostID in primaryPreferences {
+            let snapshot = WidgetSnapshot.make(from: RuntimeSnapshot(
+                hosts: [foreign, measured, unmeasured],
+                primaryHostID: primaryHostID,
+                healthByHost: healthByHost,
+                samplesByHost: samplesByHost
+            ))
+
+            XCTAssertEqual(snapshot.hosts.map(\.id), [measured.id, unmeasured.id])
+            XCTAssertEqual(snapshot.primaryHostID, measured.id)
+            XCTAssertEqual(snapshot.hosts.filter(\.isPrimary).map(\.id), [measured.id])
+            XCTAssertEqual(snapshot.health.map(\.hostID), [measured.id, unmeasured.id])
+            XCTAssertEqual(snapshot.health.first { $0.hostID == measured.id }?.status, .healthy)
+            XCTAssertEqual(snapshot.health.first { $0.hostID == unmeasured.id }?.status, .noData)
+            XCTAssertEqual(snapshot.recentSamples.map(\.id), [measuredResult.id])
+        }
+    }
+
+    func testWidgetSnapshotWithOnlyForeignMethodsEncodesEmptyHostsAndPreservesNetworkStatus() throws {
+        let foreign = try widgetHostWithForeignMethod()
+        let result = PingResult.success(
+            hostID: foreign.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 10)
+        ).withHostMetadata(from: foreign)
+        var health = HostHealth(hostID: foreign.id)
+        health.ingest(result)
+        var series = SampleSeries(hostID: foreign.id)
+        series.append(result)
+        let generatedAt = Date(timeIntervalSince1970: 100)
+
+        let snapshot = WidgetSnapshot.make(
+            from: RuntimeSnapshot(
+                hosts: [foreign], primaryHostID: foreign.id,
+                healthByHost: [foreign.id: health], samplesByHost: [foreign.id: series]
+            ),
+            networkStatus: .noInternet,
+            generatedAt: generatedAt
+        )
+
+        XCTAssertNil(snapshot.primaryHostID)
+        XCTAssertTrue(snapshot.hosts.isEmpty)
+        XCTAssertTrue(snapshot.health.isEmpty)
+        XCTAssertTrue(snapshot.recentSamples.isEmpty)
+        XCTAssertEqual(snapshot.networkStatus, .noInternet)
+        XCTAssertEqual(snapshot.generatedAt, generatedAt)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        XCTAssertEqual(try decoder.decode(WidgetSnapshot.self, from: encoder.encode(snapshot)), snapshot)
+    }
+
+    private func widgetHostWithForeignMethod() throws -> HostConfig {
+        let host = HostConfig(displayName: "Future", address: "future.example")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "future-transport"
+        return try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
     func testWidgetSnapshotDecodesHostsWithoutDisplayColor() throws {
         let host = HostConfig(displayName: "Legacy", address: "legacy.example")
         let snapshot = WidgetSnapshot.make(from: RuntimeSnapshot(

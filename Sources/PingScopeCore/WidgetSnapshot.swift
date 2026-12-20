@@ -36,7 +36,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         sampleLimitPerHost: Int = 60,
         generatedAt: Date = Date()
     ) -> WidgetSnapshot {
-        let enabledHosts = snapshot.hosts.filter(\.isEnabled)
+        let enabledHosts = snapshot.hosts.filter { $0.isEnabled && $0.hasSupportedMethod }
         let primaryHostID = snapshot.primaryHostID.flatMap { id in
             enabledHosts.contains { $0.id == id } ? id : nil
         } ?? HostConfig.preferredPrimary(in: enabledHosts)?.id
