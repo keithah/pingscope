@@ -1388,6 +1388,67 @@ final class HistoryStoreTests: XCTestCase {
         }
     }
 
+    func testHistoryExporterJSONPreservesLegacyInterfaceAcrossAllWriters() async throws {
+        let host = HostConfig(displayName: "Legacy history", address: "example.com")
+        let since = Date(timeIntervalSince1970: 2_000)
+        let cases: [(top: String?, legacy: String?, expected: String?)] = [
+            (nil, "wifi", "wifi"),
+            ("cellular", "wifi", "cellular"),
+            (nil, nil, nil),
+            (nil, "en0", "other")
+        ]
+        let samples = try cases.enumerated().map { index, fixture in
+            let location = try XCTUnwrap(SampleLocation(
+                latitude: 37.7749,
+                longitude: -122.4194,
+                networkName: "Legacy network",
+                networkInterface: fixture.legacy
+            ))
+            return PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(12),
+                timestamp: since.addingTimeInterval(Double(index)),
+                location: location,
+                networkInterface: fixture.top,
+                networkName: "Current network",
+                isVPN: index == 0
+            ).withHostMetadata(from: host)
+        }
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        try await store.appendAndWait(samples)
+        let readback = await store.samples(hostID: host.id, since: since, limit: 10)
+        XCTAssertEqual(readback.map(\.networkInterface), cases.map(\.top))
+        XCTAssertEqual(readback.first?.location?.networkInterface, "wifi")
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("array.json")
+        let streamingURL = directory.appendingPathComponent("sqlite.json")
+        try HistoryExporter.write(samples: readback, host: host, format: .json, to: fileURL)
+        let count = try await store.exportSamples(host: host, since: since, format: .json, to: streamingURL)
+        XCTAssertEqual(count, samples.count)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let exports = [
+            ("memory", try HistoryExporter.data(samples: readback, host: host, format: .json)),
+            ("file", try Data(contentsOf: fileURL)),
+            ("sqlite", try Data(contentsOf: streamingURL))
+        ]
+        for (writer, data) in exports {
+            let exported = try decoder.decode(HistoryExportDocumentProbe.self, from: data)
+            XCTAssertEqual(exported.samples.map(\.id), samples.map(\.id), writer)
+            XCTAssertEqual(exported.samples.map(\.networkInterface), cases.map(\.expected), writer)
+            XCTAssertEqual(exported.samples.map(\.isVPN), samples.map(\.isVPN), writer)
+            XCTAssertTrue(exported.samples.allSatisfy { $0.location == nil && $0.networkName == nil }, writer)
+            let json = String(decoding: data, as: UTF8.self)
+            XCTAssertFalse(json.contains("\"location\""), writer)
+            XCTAssertFalse(json.contains("Legacy network"), writer)
+            XCTAssertFalse(json.contains("Current network"), writer)
+        }
+    }
+
     func testHistoryExporterJSONStripsLocationAndSSIDButKeepsNormalizedInterfaceAndVPN() throws {
         let host = HostConfig(displayName: "Host", address: "example.com")
         let location = SampleLocation(latitude: 37.7749, longitude: -122.4194, horizontalAccuracy: 10, networkName: "HomeWiFi", networkInterface: "en0")

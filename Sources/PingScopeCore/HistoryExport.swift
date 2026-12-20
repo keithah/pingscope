@@ -449,6 +449,7 @@ private struct HistoryExportDocument: Encodable {
 /// zeroing `isVPN` would fabricate "not on a VPN" for samples that were.
 private func redactedForExport(_ sample: PingResult) -> PingResult {
     var copy = sample
+    copy.networkInterface = copy.networkInterface ?? copy.location?.networkInterface
     copy.location = nil
     copy.networkName = nil
     return copy
