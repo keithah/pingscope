@@ -40,8 +40,12 @@ jobs:
       - name: Write App Store Connect API key
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
+          : "${ASC_KEY_ID:?Missing required secret ASC_KEY_ID}"
+          : "${ASC_ISSUER_ID:?Missing required secret ASC_ISSUER_ID}"
+          : "${ASC_PRIVATE_KEY:?Missing required secret ASC_PRIVATE_KEY}"
           printf '%s' "$ASC_PRIVATE_KEY" | base64 -d > "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
           chmod 600 "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
 

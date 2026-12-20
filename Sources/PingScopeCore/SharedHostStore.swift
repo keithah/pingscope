@@ -182,10 +182,26 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
     ) throws -> Bool {
         try Self.atomicCoordinator.withLock {
             let latest = loadUnlocked()
-            guard latest == observation else { return false }
+            guard Self.matchesRecoveryObservation(latest, observation) else { return false }
             try saveUnlocked(desiredState, latest: latest)
             return true
         }
+    }
+
+    private static func matchesRecoveryObservation(
+        _ latest: SharedHostStoreLoadResult,
+        _ observation: SharedHostStoreLoadResult
+    ) -> Bool {
+        if latest == observation { return true }
+        // Decoding deliberately retains nonfinite thresholds, whose NaN
+        // values are not reflexively equal. Compare their persisted form
+        // without sanitizing away an actual intervening configuration edit.
+        guard latest.source == observation.source,
+              let latestState = latest.state,
+              let observedState = observation.state,
+              let latestData = try? SharedHostStoreCodec.encode(latestState),
+              let observedData = try? SharedHostStoreCodec.encode(observedState) else { return false }
+        return latestData == observedData
     }
 
     private func saveUnlocked(_ desiredState: SharedHostStoreState, latest: SharedHostStoreLoadResult) throws {

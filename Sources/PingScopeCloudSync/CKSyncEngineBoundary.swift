@@ -548,12 +548,15 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             try startupState.complete()
             DebugLog.write("CloudKit engine startup finished fetching changes")
         } catch {
+            // Cancellation may return while admitted callbacks are still
+            // finishing. Revoke persistence before the first cleanup await.
+            delegate.retirePersistedStateOwnership()
             DebugLog.write("CloudKit engine startup failed: \(cloudSyncErrorSummary(error))")
             await engineHost.cancelOperations(on: engineHandle)
             engineHost.releaseEngine(engineHandle)
-            // Retire this activation before suspending so a retry cannot
-            // reuse its delegate and accept a delayed failure callback.
-            // A newer startup may already own a different handle/delegate.
+            // Drop this activation before the state-actor await so a retry
+            // cannot reuse it and accept a delayed failure callback. A newer
+            // startup may already own a different handle/delegate.
             if self.engineHandle == engineHandle, self.delegate === delegate {
                 self.engineHandle = nil
                 self.delegate = nil
@@ -570,6 +573,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         guard resourcesInitialized || subscriptionTeardownPending else { return }
         let completedDeferredCancellation: Bool
         if let delegate {
+            delegate.retirePersistedStateOwnership()
             // Bounded via the shared race: a hung engine cancellation must
             // not hang disable or recovery forever, and both children are
             // cancelled and joined (the hand-rolled pair leaked whichever
@@ -722,6 +726,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         guard delegate === source else { return }
         switch changeType {
         case .signOut, .switchAccounts:
+            source.retirePersistedStateOwnership()
             // A confirmed identity transition invalidates the old account's
             // tokens, including when availability recovery is already running.
             PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
@@ -977,7 +982,18 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         case didFetchChanges
     }
 
+    private enum PersistenceOwnership {
+        case unactivated
+        case active
+        case retired
+    }
+
     private let state = PingScopeCKSyncEngineDelegateState()
+    // One boundary owns each stateKey. Retirement and complete defaults
+    // mutations share this lock, so admitted callbacks cannot write after
+    // that boundary starts a replacement activation.
+    private let persistenceLock = NSLock()
+    private var persistenceOwnership = PersistenceOwnership.unactivated
     private let stateKey: String
     private let onRemoteChanges: CKSyncEngineBoundary.RemoteChangeHandler
     private let onAccountChange: @Sendable (PingScopeCKSyncEngineDelegate, CKSyncEngine.Event.AccountChange.ChangeType) -> Void
@@ -1017,23 +1033,42 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         }
     }
 
+    func retirePersistedStateOwnership() {
+        persistenceLock.withLock { persistenceOwnership = .retired }
+    }
+
+    /// Persist encoded state only while this activation still owns the keys.
+    /// The native event branch checks apply failure before reaching this write.
+    func persistStateData(_ data: Data) {
+        persistenceLock.withLock {
+            guard case .active = persistenceOwnership else { return }
+            UserDefaults.standard.set(data, forKey: stateKey)
+        }
+    }
+
     /// Preserve the last applied token before CloudKit can advance it. An
     /// interrupted/failed apply replays from this checkpoint on activation,
     /// including remote deletions that a fresh full fetch might omit.
     func beginFetchCheckpoint() {
-        guard !UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay") else { return }
-        if let data = UserDefaults.standard.data(forKey: stateKey) {
-            UserDefaults.standard.set(data, forKey: stateKey + ".FetchCheckpoint")
-        } else {
-            UserDefaults.standard.removeObject(forKey: stateKey + ".FetchCheckpoint")
+        persistenceLock.withLock {
+            guard case .active = persistenceOwnership,
+                  !UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay") else { return }
+            if let data = UserDefaults.standard.data(forKey: stateKey) {
+                UserDefaults.standard.set(data, forKey: stateKey + ".FetchCheckpoint")
+            } else {
+                UserDefaults.standard.removeObject(forKey: stateKey + ".FetchCheckpoint")
+            }
+            UserDefaults.standard.set(true, forKey: stateKey + ".RequiresReplay")
         }
-        UserDefaults.standard.set(true, forKey: stateKey + ".RequiresReplay")
     }
 
     func finishFetchCheckpoint(succeeded: Bool) async {
         guard succeeded, !(await state.hasRemoteApplyFailure()) else { return }
-        UserDefaults.standard.removeObject(forKey: stateKey + ".RequiresReplay")
-        UserDefaults.standard.removeObject(forKey: stateKey + ".FetchCheckpoint")
+        persistenceLock.withLock {
+            guard case .active = persistenceOwnership else { return }
+            UserDefaults.standard.removeObject(forKey: stateKey + ".RequiresReplay")
+            UserDefaults.standard.removeObject(forKey: stateKey + ".FetchCheckpoint")
+        }
     }
 
     func handleFetchCheckpointEvent(_ event: FetchCheckpointEvent) async {
@@ -1073,13 +1108,25 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         cancelOperations: @escaping @Sendable () async -> Void
     ) async {
         if !(await applyRemoteChanges(records: records, deletions: deletions)) {
+            retirePersistedStateOwnership()
             await state.scheduleCancellation(operation: cancelOperations)
         }
     }
 
-    func setActive(_ active: Bool) async { await state.setActive(active) }
+    func setActive(_ active: Bool) async {
+        if active {
+            let mayActivate = persistenceLock.withLock {
+                if case .retired = persistenceOwnership { return false }
+                persistenceOwnership = .active
+                return true
+            }
+            guard mayActivate else { return }
+        }
+        await state.setActive(active)
+    }
     func awaitDeferredCancellation() async -> Bool {
-        await state.deactivateAndAwaitDeferredCancellation()
+        retirePersistedStateOwnership()
+        return await state.deactivateAndAwaitDeferredCancellation()
     }
     func isActive() async -> Bool { await state.isActive() }
     func stage(records: [CKRecord]) async -> Bool { await state.stage(records) }
@@ -1115,8 +1162,10 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
                 // teardown/restart. An inactive retained delegate still uses
                 // sign-in to ask the coordinator to build a fresh engine.
                 guard !(await state.isActive()) else { return }
+                retirePersistedStateOwnership()
                 await state.setActive(false)
             case .stopSync:
+                retirePersistedStateOwnership()
                 // CKSyncEngine traps if this callback directly awaits an
                 // operation that can reenter the delegate. The state actor owns
                 // the deferred task so boundary shutdown can await its lifetime.
@@ -1138,7 +1187,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         case let .stateUpdate(update):
             guard !(await state.hasRemoteApplyFailure()) else { return }
             if let data = try? JSONEncoder().encode(update.stateSerialization) {
-                UserDefaults.standard.set(data, forKey: stateKey)
+                persistStateData(data)
             }
         case let .fetchedRecordZoneChanges(changes):
             let records = changes.modifications.map(\.record)

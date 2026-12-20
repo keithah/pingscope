@@ -1640,9 +1640,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func refreshCurrentWiFiName() {
-        if let name = Self.currentWiFiName() {
-            networkCaptureStore.updateName(name, ifInterfaceMatches: "wifi")
-        }
+        let name = Self.currentWiFiName() ?? NetworkInterfaceNormalizer.displayName(for: "wifi")
+        networkCaptureStore.updateName(name, ifInterfaceMatches: "wifi")
     }
 
     var canRequestWiFiNameAccess: Bool {

@@ -319,6 +319,14 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
                 )
             }
         }
+        // A failed recovery can return here while its only usable copy is
+        // still stashed. Keep that copy and its companion selection together.
+        if let data = defaults.data(forKey: Self.legacyBackupCurrentKey),
+           let state = try? SharedHostStoreCodec.decode(data),
+           !HostConfig.sanitizedHosts(state.hosts).isEmpty { return }
+        if let data = defaults.data(forKey: Self.legacyBackupHostsKey),
+           let hosts = try? JSONDecoder().decode([HostConfig].self, from: data),
+           !HostConfig.sanitizedHosts(hosts).isEmpty { return }
         if let data = legacyDefaults.data(forKey: SharedHostStoreKeys.current) {
             defaults.set(data, forKey: Self.legacyBackupCurrentKey)
         }

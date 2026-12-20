@@ -730,6 +730,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
                 "com.apple.application-identifier": "6R7S5GA944.com.hadm.PingScope",
                 "com.apple.developer.icloud-container-identifiers": ["iCloud.com.hadm.PingScope"],
                 "com.apple.developer.icloud-services": "*",
+                "com.apple.developer.aps-environment": "production",
                 "com.apple.security.application-groups": ["6R7S5GA944.group.com.hadm.PingScope"],
             ]
         )

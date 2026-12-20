@@ -207,6 +207,242 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
         XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
     }
 
+    func testStoppedDelegateCannotReleaseReplacementCheckpointOrFailedReplay() async throws {
+        let stateKey = "CloudSyncRetiredCheckpoint.\(UUID().uuidString)"
+        let host = FetchCheckpointEngineHost()
+        let receiver = FetchCheckpointReceiver()
+        let boundary = CKSyncEngineBoundary(
+            engineHost: host, stateKey: stateKey, subscriptionID: stateKey + ".subscription",
+            onRemoteChanges: { records, deletions in try await receiver.apply(records, deletions) }
+        )
+        try await boundary.start()
+        let original = try XCTUnwrap(host.currentDelegate())
+        let checkpoint = Data("last applied checkpoint before retirement".utf8)
+        let advanced = Data("state saved during the replacement fetch".utf8)
+        UserDefaults.standard.set(checkpoint, forKey: stateKey)
+        await original.handleFetchCheckpointEvent(.willFetchChanges)
+        let cancellationStarted = XCTestExpectation(description: "stop reaches engine cancellation")
+        let cancellationRelease = AsyncFirstResult<Bool>()
+        host.setCancellationHook {
+            cancellationStarted.fulfill()
+            _ = try? await cancellationRelease.value()
+        }
+        let stopped = XCTestExpectation(description: "stop releases the original engine")
+        let stopCleanup = XCTestExpectation(description: "stop task finishes before teardown")
+        let stopTask = Task {
+            await boundary.stop()
+            stopped.fulfill()
+            stopCleanup.fulfill()
+        }
+        addTeardownBlock {
+            await cancellationRelease.finish(true)
+            let completion = await XCTWaiter.fulfillment(of: [stopCleanup], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+            stopTask.cancel()
+            host.setCancellationHook(nil)
+            await boundary.stop()
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+        let cancellation = await XCTWaiter.fulfillment(of: [cancellationStarted], timeout: 1)
+        guard cancellation == .completed else { return XCTFail("stop must reach the held cancellation") }
+        // This is the shipping completion handler after its outer event guard.
+        // Model admitted work resuming while shutdown is suspended, without
+        // claiming to drive the native SDK's continuation scheduling.
+        await original.handleFetchCheckpointEvent(.didFetchChanges)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+        await cancellationRelease.finish(true)
+        let completion = await XCTWaiter.fulfillment(of: [stopped], timeout: 1)
+        guard completion == .completed else { return XCTFail("released cancellation must finish stop") }
+        host.setCancellationHook(nil)
+        try await boundary.start()
+        let replacement = try XCTUnwrap(host.currentDelegate())
+        XCTAssertFalse(replacement === original)
+        await replacement.handleFetchCheckpointEvent(.willFetchChanges)
+        UserDefaults.standard.set(advanced, forKey: stateKey)
+
+        await original.finishFetchCheckpoint(succeeded: true)
+
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+        XCTAssertEqual(replacement.restoredStateData(), checkpoint)
+        await replacement.handleFetchedRecordZoneChanges(records: [], deletions: [], cancelOperations: {})
+        await replacement.handleFetchCheckpointEvent(.didFetchChanges)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+        XCTAssertEqual(replacement.restoredStateData(), checkpoint,
+                       "a replacement apply failure must retain the original pre-fetch checkpoint")
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey), advanced)
+        XCTAssertEqual(host.engineCreationCount(), 2)
+        XCTAssertEqual(host.engineReleaseCount(), 1)
+    }
+
+    func testStoppedDelegateCannotCreateCheckpointAfterReplacementSuccess() async throws {
+        let stateKey = "CloudSyncRetiredCheckpointCreation.\(UUID().uuidString)"
+        let host = FetchCheckpointEngineHost()
+        let boundary = CKSyncEngineBoundary(
+            engineHost: host, stateKey: stateKey, subscriptionID: stateKey + ".subscription",
+            onRemoteChanges: { _, _ in }
+        )
+        addTeardownBlock {
+            await boundary.stop()
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+        try await boundary.start()
+        let original = try XCTUnwrap(host.currentDelegate())
+        await boundary.stop()
+        try await boundary.start()
+        let replacement = try XCTUnwrap(host.currentDelegate())
+        let checkpoint = Data("replacement checkpoint".utf8)
+        let saved = Data("successfully fetched replacement state".utf8)
+        UserDefaults.standard.set(checkpoint, forKey: stateKey)
+        await replacement.handleFetchCheckpointEvent(.willFetchChanges)
+        UserDefaults.standard.set(saved, forKey: stateKey)
+        await replacement.handleFetchCheckpointEvent(.didFetchChanges)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        XCTAssertEqual(replacement.restoredStateData(), saved)
+
+        await original.handleFetchCheckpointEvent(.willFetchChanges)
+
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"),
+                       "retired work must not create replay metadata after a current success")
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey), saved)
+        await replacement.handleFetchCheckpointEvent(.willFetchChanges)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), saved)
+        await replacement.finishFetchCheckpoint(succeeded: false)
+        XCTAssertEqual(replacement.restoredStateData(), saved)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        await replacement.finishFetchCheckpoint(succeeded: true)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+    }
+
+    func testFailedStartupRetiresCheckpointOwnerBeforeCancellationAndRetry() async throws {
+        let stateKey = "CloudSyncFailedStartupCheckpointOwner.\(UUID().uuidString)"
+        let host = FetchCheckpointEngineHost()
+        let boundary = CKSyncEngineBoundary(
+            engineHost: host, stateKey: stateKey, subscriptionID: stateKey + ".subscription",
+            onRemoteChanges: { _, _ in }
+        )
+        let checkpoint = Data("checkpoint before aborted startup".utf8)
+        UserDefaults.standard.set(checkpoint, forKey: stateKey)
+        host.setFetchHook { delegate in
+            await delegate.handleFetchCheckpointEvent(.willFetchChanges)
+            await delegate.setActive(false)
+        }
+        let cancellationStarted = XCTestExpectation(description: "aborted startup reaches cancellation")
+        let cancellationRelease = AsyncFirstResult<Bool>()
+        host.setCancellationHook {
+            cancellationStarted.fulfill()
+            _ = try? await cancellationRelease.value()
+        }
+        let startupFinished = XCTestExpectation(description: "aborted startup finishes cleanup")
+        let startupCleanup = XCTestExpectation(description: "startup task finishes before teardown")
+        let startup = Task {
+            do {
+                try await boundary.start()
+                XCTFail("an inactive startup must fail")
+            } catch {
+                XCTAssertEqual(error as? CloudSyncBoundaryError, .inactive)
+            }
+            startupFinished.fulfill()
+            startupCleanup.fulfill()
+        }
+        addTeardownBlock {
+            await cancellationRelease.finish(true)
+            let completion = await XCTWaiter.fulfillment(of: [startupCleanup], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+            startup.cancel()
+            host.setCancellationHook(nil)
+            await boundary.stop()
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+        let cancellation = await XCTWaiter.fulfillment(of: [cancellationStarted], timeout: 1)
+        guard cancellation == .completed else { return XCTFail("failed startup must reach held cancellation") }
+        let original = try XCTUnwrap(host.currentDelegate())
+
+        await original.finishFetchCheckpoint(succeeded: true)
+
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+        await cancellationRelease.finish(true)
+        let completion = await XCTWaiter.fulfillment(of: [startupFinished], timeout: 1)
+        guard completion == .completed else { return XCTFail("released startup cleanup must finish") }
+        XCTAssertEqual(host.engineReleaseCount(), 1)
+        host.setCancellationHook(nil)
+        host.setFetchHook { _ in }
+        try await boundary.start()
+        let replacement = try XCTUnwrap(host.currentDelegate())
+        XCTAssertFalse(replacement === original)
+        await replacement.handleFetchCheckpointEvent(.willFetchChanges)
+        await original.finishFetchCheckpoint(succeeded: true)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(replacement.restoredStateData(), checkpoint)
+        await replacement.finishFetchCheckpoint(succeeded: true)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+    }
+
+    func testStatePersistenceRequiresActivationAndRejectsRetiredOwner() async throws {
+        let stateKey = "CloudSyncStatePersistenceOwner.\(UUID().uuidString)"
+        let host = FetchCheckpointEngineHost()
+        let boundary = CKSyncEngineBoundary(
+            engineHost: host, stateKey: stateKey, subscriptionID: stateKey + ".subscription",
+            onRemoteChanges: { _, _ in }
+        )
+        addTeardownBlock {
+            await boundary.stop()
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+        let stale = Data("state from an unowned callback".utf8)
+        let unactivated = PingScopeCKSyncEngineDelegate(
+            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: { _, _ in }
+        )
+        unactivated.persistStateData(stale)
+        unactivated.beginFetchCheckpoint()
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey))
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        try await boundary.start()
+        let original = try XCTUnwrap(host.currentDelegate())
+        let checkpoint = Data("last applied activated state".utf8)
+        original.persistStateData(checkpoint)
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey), checkpoint)
+        await original.handleFetchCheckpointEvent(.willFetchChanges)
+        original.persistStateData(Data("interrupted original state".utf8))
+        await boundary.stop()
+        try await boundary.start()
+        let replacement = try XCTUnwrap(host.currentDelegate())
+        await replacement.handleFetchCheckpointEvent(.willFetchChanges)
+        let saved = Data("successfully fetched current state".utf8)
+        replacement.persistStateData(saved)
+
+        // The native stateUpdate branch calls this method after checking
+        // apply failure and encoding. Exercise the persisted-data boundary
+        // directly; the SDK event payload has no public initializer.
+        await original.setActive(true)
+        original.persistStateData(stale)
+        original.beginFetchCheckpoint()
+        await original.finishFetchCheckpoint(succeeded: true)
+
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey), saved)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+        XCTAssertEqual(replacement.restoredStateData(), checkpoint,
+                       "retired ownership cannot be reclaimed by reactivating the old delegate")
+        await replacement.finishFetchCheckpoint(succeeded: true)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        XCTAssertEqual(replacement.restoredStateData(), saved)
+    }
+
     func testZoneFetchFailureDuringReplayRetainsCheckpointAcrossRelaunch() async {
         let stateKey = "CloudSyncFailedReplay.\(UUID().uuidString)"
         defer { PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey) }
@@ -218,6 +454,7 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
             onRemoteChanges: { _, _ in throw CloudSyncBoundaryError.remoteApplyFailed },
             onAccountChange: { _, _ in }
         )
+        await original.setActive(true)
         await original.handleFetchCheckpointEvent(.willFetchChanges)
         UserDefaults.standard.set(savedState, forKey: stateKey)
         let applied = await original.applyRemoteChanges(records: [], deletions: [])
@@ -225,9 +462,11 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
         await original.handleFetchCheckpointEvent(.didFetchChanges)
         XCTAssertEqual(original.restoredStateData(), checkpoint)
 
+        _ = await original.awaitDeferredCancellation()
         let replay = PingScopeCKSyncEngineDelegate(
             stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: { _, _ in }
         )
+        await replay.setActive(true)
         await replay.handleFetchCheckpointEvent(.willFetchChanges)
         await replay.handleFetchCheckpointEvent(.didFetchRecordZoneChanges(error: CKError(.networkFailure)))
         // A later successful zone must not erase another zone's failure.
@@ -252,6 +491,7 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
         let delegate = PingScopeCKSyncEngineDelegate(
             stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: { _, _ in }
         )
+        await delegate.setActive(true)
         await delegate.handleFetchCheckpointEvent(.willFetchChanges)
         UserDefaults.standard.set(savedState, forKey: stateKey)
         await delegate.finishFetchCheckpoint(succeeded: false)
@@ -293,6 +533,7 @@ private final class FetchCheckpointEngineHost: CloudKitEngineHosting, @unchecked
     private var creationCount = 0
     private var releaseCount = 0
     private var fetchHook: (@Sendable (PingScopeCKSyncEngineDelegate) async -> Void)?
+    private var cancellationHook: (@Sendable () async -> Void)?
 
     func prepareResources() {}
     func accountAvailability() async -> CloudSyncAccountAvailability { .privateAccount }
@@ -317,7 +558,10 @@ private final class FetchCheckpointEngineHost: CloudKitEngineHosting, @unchecked
         let work = lock.withLock { (delegate, fetchHook) }
         if let delegate = work.0, let hook = work.1 { await hook(delegate) }
     }
-    func cancelOperations(on handle: CloudKitEngineHandle) async {}
+    func cancelOperations(on handle: CloudKitEngineHandle) async {
+        let hook = lock.withLock { cancellationHook }
+        await hook?()
+    }
     func deleteSubscription(withID subscriptionID: CKSubscription.ID) async {}
     func releaseEngine(_ handle: CloudKitEngineHandle) {
         lock.withLock {
@@ -328,6 +572,9 @@ private final class FetchCheckpointEngineHost: CloudKitEngineHosting, @unchecked
 
     func setFetchHook(_ hook: @escaping @Sendable (PingScopeCKSyncEngineDelegate) async -> Void) {
         lock.withLock { fetchHook = hook }
+    }
+    func setCancellationHook(_ hook: (@Sendable () async -> Void)?) {
+        lock.withLock { cancellationHook = hook }
     }
     func currentDelegate() -> PingScopeCKSyncEngineDelegate? { lock.withLock { delegate } }
     func engineCreationCount() -> Int { lock.withLock { creationCount } }

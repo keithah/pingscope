@@ -2523,6 +2523,70 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         }
     }
 
+    func testIOSHostStorePreservesUsableBackupWhenUnreadableLegacyIsRestashedAfterFailedRecovery() throws {
+        for envelope in [true, false] {
+            let sharedSuite = "RecoveryRestash.shared.\(UUID().uuidString)"
+            let legacySuite = "RecoveryRestash.legacy.\(UUID().uuidString)"
+            let shared = try XCTUnwrap(DroppingHostWritesDefaults(suiteName: sharedSuite))
+            let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+            defer {
+                shared.removePersistentDomain(forName: sharedSuite)
+                legacy.removePersistentDomain(forName: legacySuite)
+            }
+            let first = HostConfig(displayName: "Recovered first", address: "first.example")
+            let second = HostConfig(displayName: "Recovered selected", address: "second.example")
+            let recovered = SharedHostStoreState(hosts: [first, second], selectedHostID: second.id)
+            let fallback = HostConfig(displayName: "Temporary default", address: "fallback.example")
+            let backupCurrentKey = "PingScope.iOS.hostStore.legacyBackup.current"
+            let backupHostsKey = "PingScope.iOS.hostStore.legacyBackup.hosts"
+            let backupSelectedKey = "PingScope.iOS.hostStore.legacyBackup.selectedHostID"
+            let backupSeedKey = "PingScope.iOS.hostStore.legacyBackup.seed"
+            let backupKey = envelope ? backupCurrentKey : backupHostsKey
+            let backup = envelope
+                ? try SharedHostStoreCodec.encode(recovered)
+                : try JSONEncoder().encode(recovered.hosts)
+            shared.set(backup, forKey: backupKey)
+            shared.set(second.id.uuidString, forKey: backupSelectedKey)
+            let unreadableCurrent = Data("future original envelope".utf8)
+            let unreadableHosts = Data("future original host array".utf8)
+            legacy.set(unreadableCurrent, forKey: SharedHostStoreKeys.current)
+            legacy.set(unreadableHosts, forKey: SharedHostStoreKeys.iOSHosts)
+            legacy.set(fallback.id.uuidString, forKey: SharedHostStoreKeys.iOSSelectedHostID)
+            legacy.set(PingScopeIOSHostScope.allHosts.rawValue, forKey: "PingScope.iOS.hostScope")
+            XCTAssertEqual(UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS).load().source, .missing)
+            shared.dropsHostWrites = true
+            let store = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: [fallback], migratesFromStandard: true, legacyDefaults: legacy
+            )
+
+            let temporary = store.load()
+
+            XCTAssertEqual(temporary.hosts, [fallback])
+            XCTAssertEqual(temporary.hostScope, .allHosts, "keep the existing legacy scope policy")
+            XCTAssertNil(shared.data(forKey: SharedHostStoreKeys.current), "failed recovery must not occupy the shared host key")
+            XCTAssertEqual(shared.data(forKey: backupKey), backup, "a failed readback cannot replace usable recovery bytes")
+            XCTAssertEqual(shared.string(forKey: backupSelectedKey), second.id.uuidString)
+            let beforeReadOnly = NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:])
+            XCTAssertEqual(store.loadHostsReadOnly(), recovered.hosts)
+            XCTAssertEqual(NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:]), beforeReadOnly)
+
+            shared.dropsHostWrites = false
+            let restored = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: [fallback], migratesFromStandard: true, legacyDefaults: legacy
+            ).load()
+
+            XCTAssertEqual(restored.hosts, recovered.hosts)
+            XCTAssertEqual(restored.selectedHost.id, second.id)
+            XCTAssertEqual(restored.hostScope, .allHosts)
+            XCTAssertEqual(UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS).load().state, recovered)
+            for key in [backupCurrentKey, backupHostsKey, backupSelectedKey, backupSeedKey] {
+                XCTAssertNil(shared.object(forKey: key), "clear backups only after successful recovered-state readback")
+            }
+            XCTAssertEqual(legacy.data(forKey: SharedHostStoreKeys.current), unreadableCurrent)
+            XCTAssertEqual(legacy.data(forKey: SharedHostStoreKeys.iOSHosts), unreadableHosts)
+        }
+    }
+
     func testIOSHostStoreRetainsBothBackupFormatsUntilRecoveredHostsReadBack() throws {
         for envelope in [true, false] {
             let suite = "PingScopeRecoveryWriteFailure.\(UUID().uuidString)"

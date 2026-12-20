@@ -71,6 +71,94 @@ final class SharedHostStoreTests: XCTestCase {
         }
     }
 
+    func testConditionalSaveAcceptsUnchangedNaNObservationFromEitherStorageFormat() throws {
+        for platform in [SharedHostStoreLegacyPlatform.macOS, .iOS] {
+            for sharedEnvelope in [true, false] {
+                try withDefaults { defaults in
+                    let first = HostConfig(
+                        displayName: "Stored NaN", address: "first.example",
+                        thresholds: LatencyThresholds(degradedMilliseconds: .nan, downAfterFailures: 4)
+                    )
+                    let second = HostConfig(displayName: "Second", address: "second.example")
+                    let state = SharedHostStoreState(
+                        hosts: [first, second], primaryHostID: first.id, selectedHostID: second.id
+                    )
+                    if sharedEnvelope {
+                        defaults.set(try SharedHostStoreCodec.encode(state), forKey: SharedHostStoreKeys.current)
+                    } else {
+                        let encoder = JSONEncoder()
+                        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+                            positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN"
+                        )
+                        let key = switch platform {
+                        case .macOS: SharedHostStoreKeys.macHosts
+                        case .iOS: SharedHostStoreKeys.iOSHosts
+                        }
+                        defaults.set(try encoder.encode(state.hosts), forKey: key)
+                        defaults.set(first.id.uuidString, forKey: SharedHostStoreKeys.macPrimaryHostID)
+                        defaults.set(second.id.uuidString, forKey: SharedHostStoreKeys.iOSSelectedHostID)
+                    }
+                    let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: platform)
+                    let observed = store.load()
+                    XCTAssertEqual(observed.source, sharedEnvelope ? .shared : .legacy)
+                    var desired = try XCTUnwrap(observed.state)
+                    XCTAssertTrue(try XCTUnwrap(desired.hosts.first).thresholds.degradedMilliseconds.isNaN)
+                    desired.hosts[0].displayName = "Recovered finite threshold"
+                    desired.hosts[0].thresholds.degradedMilliseconds = 27
+
+                    let saved = try store.save(desired, ifUnchangedSince: observed)
+
+                    XCTAssertTrue(saved, "unchanged decoded NaN is still the same recovery observation")
+                    let written = defaults.data(forKey: SharedHostStoreKeys.current)
+                    XCTAssertNotNil(written)
+                    if let written {
+                        XCTAssertEqual(try SharedHostStoreCodec.decode(written), desired)
+                    }
+                    XCTAssertEqual(store.load().state, desired)
+                }
+            }
+        }
+    }
+
+    func testConditionalSaveRejectsAnotherStoreChangingNaNObservation() throws {
+        for mutation in ["finite threshold", "endpoint", "selection"] {
+            try withDefaults { defaults in
+                let first = HostConfig(
+                    displayName: "Observed", address: "first.example",
+                    thresholds: LatencyThresholds(degradedMilliseconds: .nan, downAfterFailures: 4)
+                )
+                let second = HostConfig(displayName: "Second", address: "second.example")
+                let original = SharedHostStoreState(
+                    hosts: [first, second], primaryHostID: first.id, selectedHostID: first.id
+                )
+                defaults.set(try SharedHostStoreCodec.encode(original), forKey: SharedHostStoreKeys.current)
+                let recovery = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+                let observed = recovery.load()
+                var desired = original
+                desired.hosts[0].displayName = "Stale recovery"
+                desired.hosts[0].thresholds.degradedMilliseconds = 27
+                var latest = original
+                if mutation == "endpoint" { latest.hosts[0].address = "newer.example" }
+                if mutation == "selection" { latest.selectedHostID = second.id }
+                let writer = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+                // Even the threshold-only write is a real change: ordinary
+                // saving sanitizes NaN to 1, which must not compare equal to
+                // the earlier observation merely because both can sanitize.
+                try writer.save(latest)
+                let expected = try XCTUnwrap(writer.load().state)
+                XCTAssertEqual(expected.hosts[0].thresholds.degradedMilliseconds, 1)
+                let committedBytes = defaults.data(forKey: SharedHostStoreKeys.current)
+                let mirrorBytes = defaults.data(forKey: SharedHostStoreKeys.iOSHosts)
+
+                XCTAssertFalse(try recovery.save(desired, ifUnchangedSince: observed), mutation)
+
+                XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.current), committedBytes, mutation)
+                XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.iOSHosts), mirrorBytes, mutation)
+                XCTAssertEqual(recovery.load().state, expected, mutation)
+            }
+        }
+    }
+
     func testNonFiniteThresholdIsSanitizedOnSaveInsteadOfPartialFailure() throws {
         try withDefaults { defaults in
             let host = HostConfig(
