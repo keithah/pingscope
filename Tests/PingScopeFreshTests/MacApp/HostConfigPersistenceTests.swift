@@ -94,6 +94,49 @@ final class HostConfigPersistenceTests: XCTestCase {
         XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
     }
 
+    func testForeignMethodCloudflareShapeSurvivesMigrationSaveAndRelaunch() throws {
+        let legacy = HostConfig(
+            displayName: "Cloudflare DNS", address: "1.1.1.1", method: .tcp, port: 443
+        )
+        var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any])
+        encoded["method"] = "quic"
+        let foreign = try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: encoded))
+        XCTAssertFalse(foreign.hasSupportedMethod)
+        XCTAssertFalse(HostConfigMigrator().requiresMigration([foreign]))
+        XCTAssertEqual(HostConfigMigrator().migrate(foreign), foreign)
+
+        for saveBeforeFirstLoad in [false, true] {
+            let suite = "ForeignMethodMigration.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: "didSeedDefaultHosts")
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+            try store.save(SharedHostStoreState(hosts: saveBeforeFirstLoad ? [] : [foreign], primaryHostID: foreign.id))
+            let persistence = HostConfigPersistence(defaults: defaults)
+            XCTAssertFalse(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
+            if saveBeforeFirstLoad {
+                let saved = persistence.persist(
+                    RuntimeSnapshot(hosts: [foreign], primaryHostID: foreign.id, healthByHost: [:], samplesByHost: [:])
+                ) { _ in }
+                XCTAssertEqual(saved?.hosts, [foreign])
+                XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
+            }
+
+            let loaded = persistence.loadInitialConfiguration { _ in }
+            XCTAssertEqual(loaded.hosts, [foreign], "an unsupported stored method must not be treated as legacy TCP")
+            let saved = persistence.persist(
+                RuntimeSnapshot(hosts: loaded.hosts, primaryHostID: loaded.primaryHostID, healthByHost: [:], samplesByHost: [:])
+            ) { _ in }
+            XCTAssertEqual(saved?.hosts, [foreign])
+            XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
+            let reloaded = HostConfigPersistence(defaults: defaults).loadInitialConfiguration { _ in }
+            XCTAssertEqual(reloaded.hosts, [foreign])
+            let stored = try XCTUnwrap(store.load().state?.hosts.first)
+            let roundTrip = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(stored)) as? [String: Any])
+            XCTAssertEqual(roundTrip["method"] as? String, "quic")
+        }
+    }
+
     func testLegacyCloudflareHostMigratesOnceAndReAddedTCPStaysTCP() throws {
         let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

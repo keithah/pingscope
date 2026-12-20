@@ -6,6 +6,205 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testWholeHostDeletionHintDefersLaterPagesAndConcurrentCallers() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let sendGate = ManualCloudSleeper()
+        defer { sleeper.cancelAll(); sendGate.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        let ids = (0..<201).map { _ in UUID() }.sorted { $0.uuidString < $1.uuidString }
+        for id in ids { await service.markHostDeletion(id) }
+        await boundary.failWholeUploads(count: 1, error: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]))
+        await boundary.setNextDeletionUploadHook { try? await sendGate.sleep(for: .seconds(1)) }
+        let drained = expectation(description: "host drain returns after throttled send")
+        let owner = Task {
+            let result = await service.uploadSamples([])
+            drained.fulfill()
+            return result
+        }
+        registerCleanup(for: owner, service: service, gate: sendGate)
+        try await sendGate.waitForSleepStart()
+        let extraID = UUID()
+        await service.markHostDeletion(extraID)
+        let callersFinished = expectation(description: "concurrent host callers return without waiting for retry timer")
+        let callers = Task {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await service.deleteHost(id: ids[0]) }
+                group.addTask { await service.deleteHost(id: extraID) }
+                group.addTask { _ = await service.uploadSamples([]) }
+            }
+            callersFinished.fulfill()
+            return true
+        }
+        registerCleanup(for: callers, service: service, gate: sendGate)
+        XCTAssertTrue(sendGate.releaseNext())
+        try await waitForCloudCompletion([drained, callersFinished])
+        _ = await owner.value
+        _ = await callers.value
+        do { try await sleeper.waitForBackoffCount(1) } catch DrainHardeningWaitError.timedOut {}
+        let attemptsBeforeRetry = await boundary.deletionBatches()
+        XCTAssertEqual(attemptsBeforeRetry, [Array(ids.prefix(200))], "whole-send hint pauses later host pages and concurrent reoffers")
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(120)])
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 1)
+        guard sleeper.pendingBackoffCount() == 1 else { return }
+
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { await boundary.deletionBatches().count == 3 }
+        let retried = await boundary.deletionBatches().dropFirst().flatMap { $0 }
+        XCTAssertEqual(Set(retried), Set(ids + [extraID]))
+        XCTAssertEqual(retried.count, ids.count + 1, "fresh pending-order drain confirms every retained host once")
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testPartialHostDeletionHintDefersFailedIDsButPreservesOtherPageProgress() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        let ids = (0..<201).map { _ in UUID() }.sorted { $0.uuidString < $1.uuidString }
+        for id in ids { await service.markHostDeletion(id) }
+        let failedIDs = Array(ids.prefix(2))
+        let records = failedIDs.map { CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID) }
+        await boundary.setDeletionFailures([
+            records[0]: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]),
+            records[1]: CKError(.zoneBusy, userInfo: [CKErrorRetryAfterKey: 180.0])
+        ])
+        _ = await service.uploadSamples([])
+        do { try await sleeper.waitForBackoffCount(1) } catch DrainHardeningWaitError.timedOut {}
+        let firstPass = await boundary.deletionBatches()
+        XCTAssertEqual(firstPass, [Array(ids.prefix(200)), Array(ids.suffix(1))], "per-record hints do not imply a global throttle")
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(180)])
+        await service.deleteHost(id: failedIDs[0])
+        _ = await service.uploadSamples([])
+        let extraID = UUID()
+        await service.deleteHost(id: extraID)
+        let beforeRetry = await boundary.deletionBatches()
+        XCTAssertEqual(beforeRetry, firstPass + [[extraID]], "failed IDs wait, while an unrelated new deletion still progresses")
+        guard sleeper.pendingBackoffCount() == 1 else { return }
+
+        await boundary.setDeletionFailures([:])
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { await boundary.deletionBatches().count == 4 }
+        let final = await boundary.deletionBatches()
+        XCTAssertEqual(Set(final[3]), Set(failedIDs), "only unconfirmed host tombstones are retried")
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testHostDeletionCooldownSurvivesEnableUpdatesAndAccountRecovery() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        let firstID = UUID()
+        await boundary.failWholeUploads(count: 1, error: CKError(.zoneBusy, userInfo: [CKErrorRetryAfterKey: 120.0]))
+        await service.deleteHost(id: firstID)
+        do { try await sleeper.waitForBackoffCount(1) } catch DrainHardeningWaitError.timedOut {}
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(120)])
+        guard sleeper.pendingBackoffCount() == 1 else { return }
+
+        await service.setEnabled(true, hosts: [])
+        try await sleeper.waitForBackoffCount(2)
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 1, "redundant enable replaces the timer, not the server deadline")
+        await service.setEnabled(false, hosts: [])
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
+        XCTAssertFalse(sleeper.releaseNext(), "disable cancels the old timer")
+        let secondID = UUID()
+        await service.deleteHost(id: secondID)
+        await service.setEnabled(true, hosts: [])
+        try await sleeper.waitForBackoffCount(3)
+        let beforeRecovery = await boundary.deletionBatches()
+        XCTAssertEqual(beforeRecovery, [[firstID]], "reenabling returns promptly without bypassing the remaining cooldown")
+
+        await boundary.setAvailability(.unavailable)
+        await boundary.emitAccountChange()
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
+        await boundary.setAvailability(.privateAccount)
+        await boundary.emitAccountChange()
+        try await sleeper.waitForBackoffCount(4)
+        let beforeRelease = await boundary.deletionBatches()
+        XCTAssertEqual(beforeRelease, [[firstID]], "account recovery also preserves the same-session deadline")
+        let delays = sleeper.backoffDelays()
+        for delay in delays.dropFirst() {
+            XCTAssertGreaterThan(delay, .seconds(100))
+            XCTAssertLessThanOrEqual(delay, .seconds(120))
+        }
+        XCTAssertEqual(sleeper.pendingBackoffCount(), 1)
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { await boundary.deletionBatches().count == 2 }
+        let final = await boundary.deletionBatches()
+        XCTAssertEqual(Set(final[1]), [firstID, secondID])
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testHostDeletionRetryReadsNewerDeletionOrderBeforeRestoration() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        let host = HostConfig(displayName: "Restored host", address: "1.1.1.1")
+        let firstOrder = CloudSyncHostSnapshotOrder()
+        await boundary.failWholeUploads(count: 1, error: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]))
+        await service.deleteHost(id: host.id, snapshotOrder: firstOrder)
+        do { try await sleeper.waitForBackoffCount(1) } catch DrainHardeningWaitError.timedOut {}
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(120)])
+        guard sleeper.pendingBackoffCount() == 1 else { return }
+
+        // D2 supersedes the failed D1 while its server delay is pending.
+        // R2 then waits behind D2, so a timer replaying captured D1 cannot
+        // confirm D2 or unblock this legitimate later restoration.
+        let secondOrder = CloudSyncHostSnapshotOrder()
+        await service.markHostDeletion(host.id, snapshotOrder: secondOrder)
+        let restoreOrder = CloudSyncHostSnapshotOrder()
+        let restoredAt = Date()
+        await service.reserveHostEdits([host], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain {
+            _ = await service.uploadHosts([host], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+            return await boundary.hostConfigs() == [host]
+        }
+        let afterRetry = await boundary.deletionBatches()
+        XCTAssertEqual(afterRetry, [[host.id], [host.id]])
+        await service.deleteHost(id: host.id, snapshotOrder: firstOrder)
+        await service.deleteHost(id: host.id, snapshotOrder: secondOrder)
+        let afterRetiredCalls = await boundary.deletionBatches()
+        XCTAssertEqual(afterRetiredCalls, afterRetry, "retired D1 and D2 cannot delete the acknowledged R2")
+        await service.deleteHost(id: host.id, snapshotOrder: CloudSyncHostSnapshotOrder())
+        let afterFreshDelete = await boundary.deletionBatches()
+        XCTAssertEqual(afterFreshDelete, afterRetry + [[host.id]])
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testHostDeletionWithoutValidHintKeepsExistingImmediateDrainBehavior() async throws {
+        for error in [CKError(.unknownItem), CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: Double.nan])] {
+            let history = DrainHardeningOutbox()
+            let boundary = DrainHardeningBoundary()
+            let sleeper = GatedBackoffRecordingSleeper()
+            defer { sleeper.cancelAll() }
+            let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+            await service.setEnabled(true, hosts: [])
+            let ids = (0..<201).map { _ in UUID() }.sorted { $0.uuidString < $1.uuidString }
+            for id in ids { await service.markHostDeletion(id) }
+            await boundary.failWholeUploads(count: 1, error: error)
+            _ = await service.uploadSamples([])
+            let initial = await boundary.deletionBatches()
+            XCTAssertEqual(initial, [Array(ids.prefix(200)), Array(ids.suffix(1))])
+            XCTAssertTrue(sleeper.backoffDelays().isEmpty, "a missing or invalid hint does not create a new host retry policy")
+            _ = await service.uploadSamples([])
+            let retried = await boundary.deletionBatches()
+            XCTAssertEqual(retried.count, 3)
+            XCTAssertEqual(retried.last, Array(ids.prefix(200)))
+            await service.setEnabled(false, hosts: [])
+        }
+    }
+
     func testWholeSendDeferredSampleRetriesHonorServerDelayAndFallback() async throws {
         try await assertDeferredSampleRetryDelays(perRecord: false)
     }

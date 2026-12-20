@@ -660,6 +660,142 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testRepeatedManualGatewayDetectionsUpdateUnsavedDraftAndSaveLatestEndpoint() async throws {
+        for returnsToOriginal in [false, true] {
+            try await withDetectedHostFixture(isStarlink: false, includesConfiguredHost: false) { model, runtime, detected in
+                let initial = await runtime.currentSnapshot()
+                let configuredBeforeDetection = model.configuredHosts
+                model.liveDisplay.updateSnapshot(initial)
+                model.allowsLocalNetworkProbes = false
+                var first = detected
+                first.method = .tcp
+                first.port = 80
+                model.presentDetectedGatewayDraft(first)
+                model.draftHostName = "My unsaved router"
+                model.draftIntervalMilliseconds = 31_000
+                model.draftNotificationPolicy = .enabled
+                model.draftDisplayColor = HostDisplayColor(red: 0.3, green: 0.5, blue: 0.7)
+                var expected = model.draftHost
+                var intermediate = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+                intermediate.method = .udp
+                intermediate.port = 53
+                intermediate.tier = .upstream
+                XCTAssertNotEqual(intermediate.id, first.id)
+                model.draftTestResultText = "12ms"
+
+                model.presentDetectedGatewayDraft(intermediate)
+
+                expected.address = intermediate.address
+                expected.method = intermediate.method
+                expected.port = intermediate.port
+                expected.tier = intermediate.tier
+                XCTAssertEqual(model.draftHost, expected, "a new resolver UUID must refresh the same unsaved draft")
+                XCTAssertNil(model.draftTestResultText)
+                var latest = DefaultGatewayDetector.gatewayHost(
+                    address: returnsToOriginal ? first.address : "192.168.3.1"
+                )
+                latest.method = returnsToOriginal ? first.method : .https
+                latest.port = returnsToOriginal ? first.port : 443
+                latest.tier = returnsToOriginal ? first.tier : .ispEdge
+                XCTAssertNotEqual(latest.id, first.id)
+                XCTAssertNotEqual(latest.id, intermediate.id)
+                model.draftTestResultText = "18ms"
+
+                model.presentDetectedGatewayDraft(latest)
+
+                expected.address = latest.address
+                expected.method = latest.method
+                expected.port = latest.port
+                expected.tier = latest.tier
+                XCTAssertEqual(model.draftHost, expected)
+                XCTAssertEqual(model.editingHostID, first.id)
+                XCTAssertNil(model.draftTestResultText)
+                XCTAssertEqual(model.snapshot.hosts, initial.hosts, "manual detections remain draft-only")
+                XCTAssertEqual(model.configuredHosts, configuredBeforeDetection, "the unsaved draft must not become a cloud input")
+                let beforeSave = await runtime.currentSnapshot()
+                XCTAssertEqual(beforeSave.hosts, initial.hosts)
+                XCTAssertFalse(model.allowsLocalNetworkProbes)
+                XCTAssertTrue(model.gatewayDetectionText?.contains("review and save the host") == true)
+
+                model.addDraftHost()
+                await model.waitForHostMutationCommits()
+
+                let saved = await runtime.currentSnapshot()
+                XCTAssertEqual(saved.hosts, initial.hosts + [expected], "Save must use the first identity and latest untouched endpoint")
+                XCTAssertEqual(model.configuredHosts, saved.hosts)
+                XCTAssertTrue(model.allowsLocalNetworkProbes)
+            }
+        }
+    }
+
+    func testRepeatedUnsavedGatewayDetectionsPreservePartialUserEndpointEdits() async throws {
+        for editsAddress in [false, true] {
+            for changesOnlyPort in [false, true] {
+                try await withDetectedHostFixture(isStarlink: false, includesConfiguredHost: false) { model, runtime, detected in
+                    let initial = await runtime.currentSnapshot()
+                    let configuredBeforeDetection = model.configuredHosts
+                    model.liveDisplay.updateSnapshot(initial)
+                    model.allowsLocalNetworkProbes = false
+                    var first = detected
+                    first.method = .tcp
+                    first.port = 80
+                    model.presentDetectedGatewayDraft(first)
+                    model.draftHostName = "My edited router"
+                    if editsAddress {
+                        model.draftHostAddress = "192.168.9.1"
+                    } else {
+                        model.draftNetworkTier = nil
+                    }
+                    if changesOnlyPort {
+                        model.draftPort = 8443
+                    } else {
+                        model.draftMethod = .udp
+                    }
+                    var expected = model.draftHost
+                    var coinciding = DefaultGatewayDetector.gatewayHost(
+                        address: editsAddress ? expected.address : "192.168.2.1"
+                    )
+                    coinciding.method = expected.method
+                    coinciding.port = expected.port
+                    coinciding.tier = editsAddress ? .upstream : nil
+                    XCTAssertNotEqual(coinciding.id, first.id)
+                    model.draftTestResultText = "12ms"
+
+                    // A new detector result may coincide with intentional edits;
+                    // that coincidence must not transfer their ownership back.
+                    model.presentDetectedGatewayDraft(coinciding)
+
+                    if !editsAddress { expected.address = coinciding.address }
+                    if editsAddress { expected.tier = coinciding.tier }
+                    XCTAssertEqual(model.draftHost, expected)
+                    XCTAssertNil(model.draftTestResultText, "the untouched address or tier still changed")
+                    var latest = DefaultGatewayDetector.gatewayHost(address: "192.168.3.1")
+                    latest.method = .https
+                    latest.port = 443
+                    latest.tier = .ispEdge
+                    XCTAssertNotEqual(latest.id, first.id)
+                    XCTAssertNotEqual(latest.id, coinciding.id)
+                    model.draftTestResultText = "18ms"
+
+                    model.presentDetectedGatewayDraft(latest)
+
+                    if !editsAddress { expected.address = latest.address }
+                    if editsAddress { expected.tier = latest.tier }
+                    XCTAssertEqual(model.draftHost, expected, "method/port stay paired and user-owned address or tier survives")
+                    XCTAssertEqual(model.editingHostID, first.id)
+                    XCTAssertNil(model.draftTestResultText)
+                    XCTAssertEqual(model.snapshot.hosts, initial.hosts)
+                    XCTAssertEqual(model.configuredHosts, configuredBeforeDetection)
+                    XCTAssertFalse(model.allowsLocalNetworkProbes)
+                    XCTAssertTrue(model.gatewayDetectionText?.contains("review and save the host") == true)
+                    model.clearDraftHost()
+                    XCTAssertNil(model.pendingDetectedGatewayDraftBaseline)
+                    XCTAssertFalse(model.allowsLocalNetworkProbes)
+                }
+            }
+        }
+    }
+
     func testManualAndAutomaticGatewayDetectionsShareUntouchedDraftOwnership() async throws {
         try await withDetectedHostFixture(isStarlink: false) { model, runtime, configured in
             model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())

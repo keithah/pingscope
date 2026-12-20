@@ -6,6 +6,159 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testConfirmedDeletionRetiresConflictProtectionAcrossRegistryRecreation() async throws {
+        for remoteDeletion in [false, true] {
+            let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+            let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let host = localHost("Deleted incarnation")
+            let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+            let oldFloor = now.addingTimeInterval(3_600)
+            let originalOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([host], modifiedAt: oldFloor, snapshotOrder: originalOrder)
+            let originalVersions = await registry.changedVersions(for: [host], modifiedAt: oldFloor, snapshotOrder: originalOrder)
+            let originalVersion = try XCTUnwrap(originalVersions.first)
+            await registry.recordIfNotSuperseded(originalVersions)
+
+            if remoteDeletion {
+                await registry.applyBatch([], confirmingDeletions: [host.id])
+            } else {
+                let deletionOrder = CloudSyncHostSnapshotOrder()
+                await registry.markPendingDeletion(host.id, snapshotOrder: deletionOrder)
+                await registry.confirmDeletion(host.id, snapshotOrder: deletionOrder)
+            }
+            let deletedFloor = await registry.conflictModifiedAt(for: host.id)
+            XCTAssertNil(deletedFloor, "confirmed deletion retires conflict protection for its old incarnation")
+            let staleVersions = await registry.filterStillCurrent([originalVersion])
+            XCTAssertTrue(staleVersions.isEmpty, "retiring the conflict floor must not revive an old upload")
+
+            let recreated = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let restoredFloor = await recreated.conflictModifiedAt(for: host.id)
+            XCTAssertNil(restoredFloor, "retirement must survive service recreation")
+            var peer = host
+            peer.displayName = "Peer recreation"
+            let peerDate = now.addingTimeInterval(10)
+            await recreated.applyBatch([CloudSyncHostVersion(config: peer, modifiedAt: peerDate)], confirmingDeletions: [])
+            let peerFloor = await recreated.conflictModifiedAt(for: host.id)
+            XCTAssertEqual(peerFloor, peerDate, "the deleted incarnation must not outrank a recreated peer host")
+            let initial = await recreated.initialVersions(for: [peer], capturedAt: now.addingTimeInterval(20))
+            XCTAssertEqual(initial.map(\.modifiedAt), [peerDate], "recovery must reuse the accepted peer version")
+
+            var localEdit = peer
+            localEdit.displayName = "Fresh local intent after clock rollback"
+            let editOrder = CloudSyncHostSnapshotOrder()
+            await recreated.reserveHostEdits([localEdit], modifiedAt: now.addingTimeInterval(-120), snapshotOrder: editOrder)
+            let editedVersions = await recreated.changedVersions(for: [localEdit], modifiedAt: now, snapshotOrder: editOrder)
+            let edited = try XCTUnwrap(editedVersions.first)
+            XCTAssertGreaterThan(edited.modifiedAt, oldFloor, "fresh local versions still outrank the retained mint history")
+            let activeFloor = await recreated.conflictModifiedAt(for: host.id)
+            XCTAssertEqual(activeFloor, edited.modifiedAt, "fresh local intent reactivates conflict protection")
+            let restarted = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let restartedFloor = await restarted.conflictModifiedAt(for: host.id)
+            XCTAssertEqual(try XCTUnwrap(restartedFloor).timeIntervalSince1970, edited.modifiedAt.timeIntervalSince1970, accuracy: 0.000_001)
+        }
+    }
+
+    func testConfirmedLocalDeletionPreservesNewerRestoreConflictFloor() async throws {
+        let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let original = localHost("Before deletion")
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        await registry.recordIfNotSuperseded([CloudSyncHostVersion(config: original, modifiedAt: now)])
+        let deletionOrder = CloudSyncHostSnapshotOrder()
+        await registry.markPendingDeletion(original.id, snapshotOrder: deletionOrder)
+        var restored = original
+        restored.displayName = "Reserved restoration"
+        let restoreOrder = CloudSyncHostSnapshotOrder()
+        let restoreDate = now.addingTimeInterval(3_600)
+        await registry.reserveHostEdits([restored], modifiedAt: restoreDate, snapshotOrder: restoreOrder)
+        let waiting = await registry.changedVersions(for: [restored], modifiedAt: restoreDate, snapshotOrder: restoreOrder)
+        XCTAssertTrue(waiting.isEmpty, "a restore cannot overtake the pending deletion")
+
+        await registry.confirmDeletion(original.id, snapshotOrder: deletionOrder)
+
+        let conflictFloor = await registry.conflictModifiedAt(for: original.id)
+        XCTAssertEqual(conflictFloor, restoreDate, "D1 cannot retire a newer unconfirmed R1")
+        let restoredVersions = await registry.changedVersions(for: [restored], modifiedAt: now, snapshotOrder: restoreOrder)
+        XCTAssertEqual(restoredVersions.map(\.config), [restored])
+        XCTAssertEqual(restoredVersions.map(\.snapshotOrder), [restoreOrder])
+        let restarted = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let restartedFloor = await restarted.conflictModifiedAt(for: original.id)
+        XCTAssertEqual(restartedFloor, restoreDate, "the pending restoration remains protected after restart")
+        await registry.confirmDeletion(original.id, snapshotOrder: deletionOrder)
+        let afterDuplicateConfirmation = await registry.conflictModifiedAt(for: original.id)
+        XCTAssertEqual(afterDuplicateConfirmation, restoreDate)
+    }
+
+    func testDeletionConfirmationAfterRestartRetiresOnlyAcknowledgedConflictFloor() async throws {
+        for reserveRestoration in [false, true] {
+            let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+            let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let original = localHost("Before pending deletion")
+            let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+            let originalDate = now.addingTimeInterval(3_600)
+            let originalOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([original], modifiedAt: originalDate, snapshotOrder: originalOrder)
+            let originalVersions = await registry.changedVersions(for: [original], modifiedAt: originalDate, snapshotOrder: originalOrder)
+            await registry.recordIfNotSuperseded(originalVersions)
+            await registry.markPendingDeletion(original.id)
+            var restored = original
+            restored.displayName = "Unconfirmed restoration across restart"
+            let restoreDate = now.addingTimeInterval(7_200)
+            if reserveRestoration {
+                await registry.reserveHostEdits([restored], modifiedAt: restoreDate)
+            }
+
+            // Restart retains D1 and R1's timestamp but loses R1's process-local
+            // reservation identity. Startup drains D1 before uploading R1.
+            let restarted = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let pendingOrders = await restarted.pendingDeletionOrders()
+            let restoredDeletionOrder = try XCTUnwrap(pendingOrders[original.id])
+            await restarted.confirmDeletion(original.id, snapshotOrder: restoredDeletionOrder)
+            let conflictFloor = await restarted.conflictModifiedAt(for: original.id)
+            XCTAssertEqual(conflictFloor, reserveRestoration ? restoreDate : nil,
+                           "only an acknowledged floor can retire when restart lost the reservation's ordering")
+            let pending = await restarted.pendingDeletions()
+            XCTAssertTrue(pending.isEmpty)
+            let accepted = await restarted.modifiedAt(for: original.id)
+            XCTAssertNil(accepted, "preserving a reservation does not acknowledge it")
+
+            let afterConfirmationRestart = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let persistedFloor = await afterConfirmationRestart.conflictModifiedAt(for: original.id)
+            XCTAssertEqual(persistedFloor, reserveRestoration ? restoreDate : nil)
+            if reserveRestoration {
+                let recovery = await afterConfirmationRestart.initialVersions(
+                    for: [restored], capturedAt: now.addingTimeInterval(-120), now: now.addingTimeInterval(-120)
+                )
+                let recovered = try XCTUnwrap(recovery.first)
+                XCTAssertEqual(recovered.config, restored)
+                XCTAssertGreaterThan(recovered.modifiedAt, restoreDate,
+                                     "startup recovery still remints above the retained floor after clock rollback")
+            }
+        }
+    }
+
+    func testRetiredConflictFloorDoesNotHideNewerLegacyQueuedVersion() async throws {
+        let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let host = localHost()
+        let oldFloor = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)).addingTimeInterval(3_600)
+        await registry.reserveHostEdits([host], modifiedAt: oldFloor)
+        await registry.confirmDeletion(host.id)
+
+        // An older app knows only the existing queued-floor key. Its new
+        // reservation must not inherit retirement metadata left by this app.
+        let newerFloor = oldFloor.addingTimeInterval(1)
+        defaults.set([host.id.uuidString: newerFloor.timeIntervalSince1970], forKey: "PingScope.CloudSync.HostQueuedModifiedAt")
+        let restarted = CloudSyncHostVersionRegistry(suiteName: suiteName)
+        let conflictFloor = await restarted.conflictModifiedAt(for: host.id)
+        XCTAssertEqual(conflictFloor, newerFloor)
+    }
+
     func testIdenticalPendingReservationKeepsItsOriginalVersionWhenAnotherHostChanges() async throws {
         try await withRegistry { registry in
             let original = localHost("Original A")

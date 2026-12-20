@@ -9,6 +9,63 @@ import PingScopeObjCExceptionBoundary
 // live send/fetch, and subscription deletion require an on-device/Xcode smoke.
 
 final class CloudSyncCoordinatorTests: XCTestCase {
+    func testPeerRecreationCanAdvanceBelowDeletedIncarnationFloor() async throws {
+        for remoteDeletion in [false, true] {
+            for restart in [false, true] {
+                let original = HostConfig(displayName: "Original", address: "recreated.example")
+                let fixture = makeServiceFixture(hosts: [original])
+                addTeardownBlock {
+                    await fixture.service.setEnabled(false, hosts: [])
+                    fixture.cleanup()
+                }
+                await fixture.service.setEnabled(true, hosts: [original])
+                let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+                var priorEdit = original
+                priorEdit.displayName = "Acknowledged before deletion"
+                let priorOrder = CloudSyncHostSnapshotOrder()
+                let priorDate = now.addingTimeInterval(3_600)
+                try fixture.hostStore.save(SharedHostStoreState(hosts: [priorEdit]))
+                await fixture.service.reserveHostEdits([priorEdit], modifiedAt: priorDate, snapshotOrder: priorOrder)
+                let uploaded = await fixture.service.uploadHosts([priorEdit], modifiedAt: priorDate, snapshotOrder: priorOrder)
+                XCTAssertTrue(uploaded)
+
+                if remoteDeletion {
+                    let priorRecord = try MonitoredHostRecordMapper.record(from: priorEdit, modifiedAt: priorDate)
+                    let deletion = CloudSyncRemoteDeletion(recordID: priorRecord.recordID, recordType: priorRecord.recordType)
+                    let applied = await fixture.service.applyRemoteChanges(records: [], deletions: [deletion])
+                    XCTAssertTrue(applied)
+                } else {
+                    try fixture.hostStore.save(SharedHostStoreState(hosts: []))
+                    await fixture.service.deleteHost(id: original.id)
+                }
+                XCTAssertEqual(fixture.hostStore.load().state?.hosts, [])
+
+                let receiverService: PingScopeCloudSyncService
+                if restart {
+                    await fixture.service.setEnabled(false, hosts: [])
+                    let recreated = makeServiceFixture(hosts: [], hostStore: fixture.hostStore, suiteName: fixture.suiteName)
+                    addTeardownBlock { await recreated.service.setEnabled(false, hosts: []) }
+                    receiverService = recreated.service
+                } else {
+                    receiverService = fixture.service
+                }
+                var peer = priorEdit
+                peer.displayName = "Peer recreation"
+                let recreation = try MonitoredHostRecordMapper.record(from: peer, modifiedAt: now.addingTimeInterval(10))
+                let recreated = await receiverService.applyRemoteChanges(records: [recreation])
+                XCTAssertTrue(recreated)
+                XCTAssertEqual(fixture.hostStore.load().state?.hosts, [peer])
+                peer.displayName = "Newer peer edit"
+                let laterEdit = try MonitoredHostRecordMapper.record(from: peer, modifiedAt: now.addingTimeInterval(20))
+                let updated = await receiverService.applyRemoteChanges(records: [laterEdit])
+                XCTAssertTrue(updated)
+                XCTAssertEqual(fixture.hostStore.load().state?.hosts, [peer],
+                               "a deleted incarnation's reserved floor must not reject the recreated host's next peer edit")
+                await receiverService.setEnabled(false, hosts: [])
+            }
+        }
+    }
+
     func testUnrelatedHostEditDoesNotBlockIntermediatePeerVersionWithANewTimestamp() async throws {
         let original = HostConfig(displayName: "Original A", address: "a.example")
         let other = HostConfig(displayName: "Original B", address: "b.example")

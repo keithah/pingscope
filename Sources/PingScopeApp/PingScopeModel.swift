@@ -1098,10 +1098,13 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             self.gatewayDetectionText = "No default gateway found"
             return
         }
+        // Repeated detections have fresh UUIDs; the open detector-owned draft
+        // is also a match even before it appears in the saved host snapshot.
         let existingHost = snapshot.hosts.first { $0.displayName == host.displayName }
             ?? snapshot.hosts.first {
                 $0.address == host.address && $0.method == host.method && $0.port == host.port
             }
+            ?? pendingDetectedGatewayDraftBaseline
         var gatewayHost = existingHost ?? host
         gatewayHost.address = host.address
         gatewayHost.method = host.method

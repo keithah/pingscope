@@ -23,6 +23,7 @@ extension HostConfig {
     var isLegacyDefaultInternetTCPHost: Bool {
         displayName == "Cloudflare DNS"
             && address == "1.1.1.1"
+            && hasSupportedMethod
             && method == .tcp
             && port == 443
     }
