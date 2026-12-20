@@ -627,33 +627,33 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(model.snapshot.hosts, [admin])
     }
 
-    func testGatewayRefreshUpdatesUntouchedEndpointFieldsAndPreservesUserEdits() {
-        let previous = UserDefaults.standard.allowsLocalNetworkProbes
-        defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
-        let model = PingScopeModel()
-        let configured = DefaultGatewayDetector.gatewayHost(address: "192.168.1.1")
-        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: configured, latencyMilliseconds: 10))
-        model.loadDraft(from: configured)
-        model.draftHostName = "My router"
-        model.draftMethod = .tcp
-        model.draftPort = 8443
-        let detected = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
-        model.draftTestResultText = "12ms"
+    func testGatewayRefreshUpdatesUntouchedEndpointFieldsAndPreservesUserEdits() async throws {
+        try await withDetectedHostFixture(isStarlink: false) { model, _, configured in
+            model.loadDraft(from: configured)
+            model.draftHostName = "My router"
+            model.draftMethod = .tcp
+            model.draftPort = 8443
+            let detected = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+            model.draftTestResultText = "12ms"
 
-        model.syncDefaultGatewayHost(detected)
+            model.syncDefaultGatewayHost(detected)
+            await model.waitForHostMutationCommits()
 
-        XCTAssertEqual(model.draftHostName, "My router")
-        XCTAssertEqual(model.draftHostAddress, detected.address)
-        XCTAssertEqual(model.draftMethod, .tcp)
-        XCTAssertEqual(model.draftPort, 8443)
-        XCTAssertNil(model.draftTestResultText, "an endpoint change must invalidate the previous result")
+            XCTAssertEqual(model.draftHostName, "My router")
+            XCTAssertEqual(model.draftHostAddress, detected.address)
+            XCTAssertEqual(model.draftMethod, .tcp)
+            XCTAssertEqual(model.draftPort, 8443)
+            XCTAssertNil(model.draftTestResultText, "an endpoint change must invalidate the previous result")
 
-        model.loadDraft(from: configured)
-        model.draftHostAddress = "192.168.3.1"
-        model.draftNetworkTier = nil
-        model.syncDefaultGatewayHost(detected)
-        XCTAssertEqual(model.draftHostAddress, "192.168.3.1")
-        XCTAssertNil(model.draftNetworkTier)
+            model.loadDraft(from: configured)
+            model.draftHostAddress = "192.168.3.1"
+            model.draftNetworkTier = nil
+            let nextDetection = DefaultGatewayDetector.gatewayHost(address: "192.168.4.1")
+            model.syncDefaultGatewayHost(nextDetection)
+            await model.waitForHostMutationCommits()
+            XCTAssertEqual(model.draftHostAddress, "192.168.3.1")
+            XCTAssertNil(model.draftNetworkTier)
+        }
     }
 
     func testStarlinkDetectionEnablesLocalNetworkForDetectedDish() {
@@ -669,37 +669,135 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertTrue(model.allowsLocalNetworkProbes)
     }
 
-    func testStarlinkRedetectionPreservesEditedEndpointFields() {
-        let previous = UserDefaults.standard.allowsLocalNetworkProbes
-        defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
-        let model = PingScopeModel()
-        let dish = HostConfig.defaultStarlinkDish
-        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: dish, latencyMilliseconds: 10))
-        model.loadDraft(from: dish)
-        model.draftHostAddress = "192.168.100.2"
-        model.draftMethod = .tcp
-        model.draftPort = 8443
-        let edited = model.draftHost
-        model.draftTestResultText = "12ms"
+    func testStarlinkRedetectionPreservesEditedEndpointFields() async throws {
+        try await withDetectedHostFixture(isStarlink: true) { model, _, dish in
+            model.loadDraft(from: dish)
+            model.draftHostAddress = "192.168.100.2"
+            model.draftMethod = .tcp
+            model.draftPort = 8443
+            let edited = model.draftHost
+            model.draftTestResultText = "12ms"
+            var detected = dish
+            detected.address = "192.168.100.3"
 
-        model.syncStarlinkHost(dish)
+            model.syncStarlinkHost(detected)
+            await model.waitForHostMutationCommits()
 
-        XCTAssertEqual(model.draftHost, edited)
-        XCTAssertEqual(model.draftTestResultText, "12ms")
+            XCTAssertEqual(model.draftHost, edited)
+            XCTAssertEqual(model.draftTestResultText, "12ms")
+        }
     }
 
-    func testUnchangedStarlinkRedetectionPreservesDraftTestResult() {
+    func testUnchangedStarlinkRedetectionPreservesDraftTestResult() async throws {
+        try await withDetectedHostFixture(isStarlink: true) { model, _, dish in
+            model.loadDraft(from: dish)
+            model.draftTestResultText = "12ms"
+
+            model.syncStarlinkHost(dish)
+            await model.waitForHostMutationCommits()
+
+            XCTAssertEqual(model.draftTestResultText, "12ms")
+        }
+    }
+
+    func testQueuedDetectionsKeepUntouchedDraftAlignedWithCommittedEndpoint() async throws {
+        for isStarlink in [false, true] {
+            for returnsToOriginal in [false, true] {
+                try await withDetectedHostFixture(isStarlink: isStarlink) { model, runtime, configured in
+                    model.loadDraft(from: configured)
+                    model.draftHostName = "Unsaved name"
+                    model.draftIntervalMilliseconds = 31_000
+                    var first = configured
+                    first.address = "192.168.2.1"
+                    var latest = configured
+                    latest.address = returnsToOriginal ? configured.address : "192.168.3.1"
+
+                    // Both detections enqueue before the main actor yields, so
+                    // neither can observe the first runtime commit yet.
+                    if isStarlink {
+                        model.syncStarlinkHost(first)
+                        model.syncStarlinkHost(latest)
+                    } else {
+                        model.syncDefaultGatewayHost(first)
+                        model.syncDefaultGatewayHost(latest)
+                    }
+                    await model.waitForHostMutationCommits()
+
+                    let committed = await runtime.currentSnapshot()
+                    XCTAssertEqual(committed.hosts.map(\.id), [configured.id])
+                    XCTAssertEqual(committed.hosts.first?.address, latest.address)
+                    XCTAssertEqual(committed.hosts.first?.interval, configured.interval)
+                    XCTAssertEqual(model.draftHostAddress, latest.address)
+                    XCTAssertEqual(model.draftHostName, "Unsaved name")
+                    XCTAssertEqual(model.draftIntervalMilliseconds, 31_000)
+
+                    model.addDraftHost()
+                    await model.waitForHostMutationCommits()
+                    let saved = await runtime.currentSnapshot()
+                    XCTAssertEqual(saved.hosts.first?.address, latest.address, "Save must not restore an older detection")
+                }
+            }
+        }
+    }
+
+    func testQueuedDetectionsPreserveEndpointEditsMadeBeforeCommit() async throws {
+        for isStarlink in [false, true] {
+            try await withDetectedHostFixture(isStarlink: isStarlink) { model, runtime, configured in
+                model.loadDraft(from: configured)
+                var first = configured
+                first.address = "192.168.2.1"
+                var latest = configured
+                latest.address = "192.168.3.1"
+                if isStarlink {
+                    model.syncStarlinkHost(first)
+                    model.syncStarlinkHost(latest)
+                } else {
+                    model.syncDefaultGatewayHost(first)
+                    model.syncDefaultGatewayHost(latest)
+                }
+                model.draftHostAddress = "192.168.9.1"
+                model.draftMethod = .tcp
+                model.draftPort = 8443
+                await model.waitForHostMutationCommits()
+
+                let committed = await runtime.currentSnapshot()
+                XCTAssertEqual(committed.hosts.first?.address, latest.address)
+                XCTAssertEqual(model.draftHostAddress, "192.168.9.1")
+                XCTAssertEqual(model.draftMethod, .tcp)
+                XCTAssertEqual(model.draftPort, 8443)
+            }
+        }
+    }
+
+    private func withDetectedHostFixture(
+        isStarlink: Bool,
+        _ body: @MainActor (PingScopeModel, PingRuntime, HostConfig) async -> Void
+    ) async throws {
         let previous = UserDefaults.standard.allowsLocalNetworkProbes
         defer { UserDefaults.standard.allowsLocalNetworkProbes = previous }
-        let model = PingScopeModel()
-        let dish = HostConfig.defaultStarlinkDish
-        model.liveDisplay.updateSnapshot(runtimeSnapshot(host: dish, latencyMilliseconds: 10))
-        model.loadDraft(from: dish)
-        model.draftTestResultText = "12ms"
-
-        model.syncStarlinkHost(dish)
-
-        XCTAssertEqual(model.draftTestResultText, "12ms")
+        let suite = "QueuedDetectedHostTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var configured = isStarlink
+            ? HostConfig.defaultStarlinkDish
+            : DefaultGatewayDetector.gatewayHost(address: "192.168.1.1")
+        configured.interval = .seconds(23)
+        let sharedStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        try sharedStore.save(SharedHostStoreState(hosts: [configured], primaryHostID: configured.id))
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [configured], primaryHostID: configured.id),
+            scheduler: MeasurementScheduler(probeFactory: PresentationNoopProbeFactory())
+        )
+        let model = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            runtimeOverride: runtime,
+            historyDatabaseURL: directory.appendingPathComponent("History.sqlite")
+        )
+        await body(model, runtime, configured)
+        await runtime.stop()
     }
 
     private func runtimeSnapshot(

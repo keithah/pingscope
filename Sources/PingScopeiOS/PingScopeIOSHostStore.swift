@@ -217,29 +217,27 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         if loaded.source == .missing, let legacyState = currentLegacyState() {
             // The original suite may have newer usable data than an earlier
             // recovery backup. Retire the backup only after readback succeeds.
-            if persistMigratedState(legacyState) { clearLegacyBackup() }
-            if let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
-                defaults.set(legacyScope, forKey: hostScopeKey)
+            let migrated = persistMigratedState(legacyState, ifUnchangedSince: loaded)
+            if migrated {
+                clearLegacyBackup()
+            } else {
+                loaded = sharedStore.load()
             }
-            return (legacyState.hosts, legacyState.primaryHostID, legacyState.selectedHostID)
-        }
-        if let recovered = recoverLegacyBackupIfDecodable() {
+            // A failed write can still leave the shared suite empty. Keep
+            // those legacy hosts usable temporarily, but a concurrent shared
+            // edit owns both the returned hosts and the existing scope.
+            if migrated || loaded.source == .missing {
+                if let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
+                    defaults.set(legacyScope, forKey: hostScopeKey)
+                }
+                return (legacyState.hosts, legacyState.primaryHostID, legacyState.selectedHostID)
+            }
+        } else if let recovered = recoverLegacyBackupIfDecodable() {
             return recovered
         }
         // A concurrent shared edit can make recovery ineligible. Return that
         // current state instead of the seed observed before the attempt.
         loaded = sharedStore.load()
-        if let state = loaded.state {
-            // Mirror save(): duplicate IDs and invalid hosts must not flow into
-            // UI/coordinator keying. This does not rewrite stored bytes.
-            let hosts = HostConfig.sanitizedHosts(state.hosts)
-            if !hosts.isEmpty {
-                return (hosts, state.primaryHostID, state.selectedHostID)
-            }
-            NSLog("PingScope iOS host decode produced no hosts")
-        } else if loaded.source == .unreadable {
-            NSLog("PingScope iOS host decode failed")
-        }
         // First launch: persist the generated defaults immediately so their IDs
         // are stable across launches. History rows are keyed by host ID, so
         // handing out unsaved defaults would mint fresh IDs on every relaunch
@@ -253,7 +251,7 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             // An unreadable legacy blob must NOT be stranded by seeding
             // defaults into the shared host key: keep stable fallback IDs in a
             // separate cache and leave the legacy blob intact for recovery
-            // (mirrors the .unreadable handling above).
+            // (mirrors the shared .unreadable handling).
             let legacyResult = UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load()
             if migratesFromStandard, legacyResult.source == .unreadable {
                 let hosts = fallbackHosts(persistIfMissing: true)
@@ -269,13 +267,29 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             let seed = recordedLegacySeedState()
                 ?? SharedHostStoreState(hosts: defaultHosts, selectedHostID: defaultHosts.first?.id)
             do {
-                try sharedStore.save(seed)
+                if try sharedStore.save(seed, ifUnchangedSince: loaded) {
+                    return (seed.hosts, seed.primaryHostID, seed.selectedHostID)
+                }
             } catch {
                 hostStoreLogger.error(
                     "Host persistence failed operation=saveDefaults error=\(error.localizedDescription, privacy: .private)"
                 )
             }
-            return (seed.hosts, seed.primaryHostID, seed.selectedHostID)
+            loaded = sharedStore.load()
+            if loaded.source == .missing {
+                return (seed.hosts, seed.primaryHostID, seed.selectedHostID)
+            }
+        }
+        if let state = loaded.state {
+            // Mirror save(): duplicate IDs and invalid hosts must not flow into
+            // UI/coordinator keying. This does not rewrite stored bytes.
+            let hosts = HostConfig.sanitizedHosts(state.hosts)
+            if !hosts.isEmpty {
+                return (hosts, state.primaryHostID, state.selectedHostID)
+            }
+            NSLog("PingScope iOS host decode produced no hosts")
+        } else if loaded.source == .unreadable {
+            NSLog("PingScope iOS host decode failed")
         }
         let hosts = fallbackHosts(persistIfMissing: true)
         return (hosts, nil, nil)
@@ -357,14 +371,10 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
 
     private func persistMigratedState(
         _ state: SharedHostStoreState,
-        ifUnchangedSince observation: SharedHostStoreLoadResult? = nil
+        ifUnchangedSince observation: SharedHostStoreLoadResult
     ) -> Bool {
         do {
-            if let observation {
-                guard try sharedStore.save(state, ifUnchangedSince: observation) else { return false }
-            } else {
-                try sharedStore.save(state)
-            }
+            guard try sharedStore.save(state, ifUnchangedSince: observation) else { return false }
             guard let saved = sharedStore.load().state,
                   Self.sanitizedSharedState(saved) == Self.sanitizedSharedState(state) else {
                 hostStoreLogger.error("Host persistence failed operation=migrate error=readbackMismatch")

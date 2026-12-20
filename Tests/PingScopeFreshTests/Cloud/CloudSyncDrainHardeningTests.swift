@@ -481,6 +481,60 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         try await assertStartupFinishesBeforeSampleDeletion(recoveringAccount: true)
     }
 
+    func testActivationStartsPendingDeletionsBeforeNextSamplePage() async throws {
+        try await assertPendingDeletionsStartBeforeNextSamplePage(trigger: .activation)
+    }
+
+    func testAccountRecoveryStartsPendingDeletionsBeforeNextSamplePage() async throws {
+        try await assertPendingDeletionsStartBeforeNextSamplePage(trigger: .accountRecovery)
+    }
+
+    func testExplicitUploadStartsPendingDeletionsBeforeNextSamplePage() async throws {
+        try await assertPendingDeletionsStartBeforeNextSamplePage(trigger: .explicitUpload)
+    }
+
+    func testFilteredSamplePageStartsPendingDeletionsBeforeNextRead() async throws {
+        try await assertPendingDeletionsStartBeforeNextSamplePage(
+            trigger: .explicitUpload,
+            filteringFirstSnapshot: true
+        )
+    }
+
+    func testFailedSampleFlushStillStartsPendingDeletions() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let deletedID = UUID()
+        await service.markSampleDeletions([deletedID])
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        try await history.appendAndWait([sample])
+        await boundary.failWholeUploads(count: 1)
+
+        let finished = XCTestExpectation(description: "Failed sample flush returns")
+        let upload = Task {
+            defer { finished.fulfill() }
+            return await service.uploadSamples([])
+        }
+        registerCleanup(for: upload, service: service)
+        try await waitForCloudCompletion([finished])
+        let drained = await upload.value
+        XCTAssertFalse(drained)
+        do {
+            try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        } catch DrainHardeningWaitError.timedOut {
+            // Assert the missing deletion attempt below, after a bounded wait.
+        }
+
+        let deletions = await boundary.deletionBatches()
+        let pendingDeletions = try await history.pendingSampleDeletions()
+        let pendingSamples = await history.unsyncedIDs()
+        XCTAssertEqual(deletions, [[deletedID]], "a failed sample flush must still schedule pending deletions")
+        XCTAssertTrue(pendingDeletions.isEmpty, "confirmed deletions must leave the pending queue")
+        XCTAssertEqual(pendingSamples, [sample.id], "the failed sample must remain retryable")
+    }
+
     func testRedundantEnableCannotLeaveExpiredRetryBlockingNewSamples() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -1447,6 +1501,103 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    private enum PendingDeletionTrigger: Sendable {
+        case activation
+        case accountRecovery
+        case explicitUpload
+    }
+
+    private func assertPendingDeletionsStartBeforeNextSamplePage(
+        trigger: PendingDeletionTrigger,
+        filteringFirstSnapshot: Bool = false
+    ) async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let host = HostConfig(displayName: "Backlog host", address: "backlog.example")
+        let service = makeService(history: history, boundary: boundary, hosts: [host])
+        switch trigger {
+        case .activation:
+            break
+        case .accountRecovery:
+            await boundary.setAvailability(.unavailable)
+            await service.setEnabled(true, hosts: [host])
+            await boundary.setAvailability(.privateAccount)
+        case .explicitUpload:
+            await service.setEnabled(true, hosts: [host])
+            await service.drainPendingSampleDeletions()
+        }
+        let deletedID = UUID()
+        await history.markPendingSampleDeletions([deletedID])
+        let first = PingResult.success(hostID: host.id, latency: .milliseconds(1))
+        let replacement = PingResult.success(hostID: host.id, latency: .milliseconds(2))
+        try await history.appendAndWait([first])
+        let readGate = ManualCloudSleeper()
+        defer { readGate.cancelAll() }
+        if filteringFirstSnapshot {
+            await history.setNextUnsyncedReadHook {
+                try? await history.deleteSamples(ids: [first.id])
+                await history.append(replacement)
+                // The next read validates the earlier snapshot. Arm the gate
+                // there so only the following drain-page read is suspended.
+                await history.setNextUnsyncedReadHook {
+                    await history.setNextUnsyncedReadHook {
+                        try? await readGate.sleep(for: .seconds(1))
+                    }
+                }
+            }
+        } else {
+            await boundary.setNextSampleUploadHook {
+                await history.append(replacement)
+                // The coordinator has already validated this upload. The
+                // next read is outside its serialized upload queue.
+                await history.setNextUnsyncedReadHook {
+                    try? await readGate.sleep(for: .seconds(1))
+                }
+            }
+        }
+
+        let finished = XCTestExpectation(description: "Sample backlog operation finishes")
+        let operation = Task {
+            defer { finished.fulfill() }
+            switch trigger {
+            case .activation:
+                await service.setEnabled(true, hosts: [host])
+                return true
+            case .accountRecovery:
+                await boundary.emitAccountChange()
+                return true
+            case .explicitUpload:
+                return await service.uploadSamples([])
+            }
+        }
+        registerCleanup(for: operation, service: service, gate: readGate)
+        try await readGate.waitForSleepStart()
+        do {
+            try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        } catch DrainHardeningWaitError.timedOut {
+            // Leave the next page held while asserting the missing attempt.
+        }
+        let deletions = await boundary.deletionBatches()
+        let pendingDeletions = try await history.pendingSampleDeletions()
+        let acknowledged = await history.acknowledgedIDs()
+        let pendingSamples = await history.unsyncedIDs()
+        let sampleBatches = await boundary.sampleBatches()
+        XCTAssertEqual(deletions, [[deletedID]], "pending deletions must start before the sample backlog empties")
+        XCTAssertTrue(pendingDeletions.isEmpty, "deletion confirmation must not depend on the held sample read")
+        XCTAssertEqual(acknowledged, filteringFirstSnapshot ? [] : [first.id])
+        XCTAssertEqual(pendingSamples, [replacement.id])
+        XCTAssertEqual(sampleBatches, filteringFirstSnapshot ? [] : [[first.id]])
+
+        readGate.cancelAll()
+        try await waitForCloudCompletion([finished])
+        let drained = await operation.value
+        XCTAssertTrue(drained)
+        let finalAcknowledged = await history.acknowledgedIDs()
+        XCTAssertEqual(finalAcknowledged, filteringFirstSnapshot ? [replacement.id] : [first.id, replacement.id])
+        let remainingSamples = await history.unsyncedIDs()
+        XCTAssertTrue(remainingSamples.isEmpty, "scheduling deletions must preserve sample backlog progress")
+    }
+
     private func assertStartupFinishesBeforeSampleDeletion(recoveringAccount: Bool) async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -1543,6 +1694,25 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             let stopped = XCTestExpectation(description: "Cloud test service stops")
             let cleanup = Task {
                 await service.setEnabled(false, hosts: [])
+                stopped.fulfill()
+            }
+            defer { cleanup.cancel() }
+            try await waitForCloudCompletion([stopped])
+        }
+    }
+
+    private func registerCleanup(
+        for operation: Task<Bool, Never>,
+        service: PingScopeCloudSyncService,
+        gate: ManualCloudSleeper? = nil
+    ) {
+        addTeardownBlock {
+            gate?.cancelAll()
+            operation.cancel()
+            let stopped = XCTestExpectation(description: "Sample backlog operation stops")
+            let cleanup = Task {
+                await service.setEnabled(false, hosts: [])
+                _ = await operation.value
                 stopped.fulfill()
             }
             defer { cleanup.cancel() }

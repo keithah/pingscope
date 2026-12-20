@@ -39,6 +39,82 @@ final class AsyncProcessTests: XCTestCase {
 #endif
     }
 
+    func testCancelledPipeReaderDrainsShortBufferedOutputWithoutWaitingForEOF() async throws {
+#if os(macOS)
+        try await assertShortPipeReadCompletesBeforeEOF(cancelBeforeRead: true)
+#endif
+    }
+
+    func testPipeReaderCancellationAfterOrdinaryReadStartsDoesNotWaitForEOF() async throws {
+#if os(macOS)
+        try await assertShortPipeReadCompletesBeforeEOF(cancelBeforeRead: false)
+#endif
+    }
+
+#if os(macOS)
+    private func assertShortPipeReadCompletesBeforeEOF(
+        cancelBeforeRead: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let pipe = Pipe()
+        let writer = pipe.fileHandleForWriting
+        defer { try? writer.close() }
+        let expected = Data([65])
+        try writer.write(contentsOf: expected)
+        let operations = AsyncProcessPipeOperations(handle: pipe.fileHandleForReading)
+        let state = PipeReaderTestState()
+        let firstRead = ContinuationGate()
+        let readEntered = XCTestExpectation(description: "Production pipe read entered")
+        let finished = XCTestExpectation(description: "Reader finished while writer remains open")
+        let reader = AsyncProcessPipeReader(
+            maxBytes: 64,
+            operations: AsyncProcessPipeOperations(
+                read: { byteCount in
+                    state.beginRead()
+                    defer { state.endRead() }
+                    if firstRead.claim() { readEntered.fulfill() }
+                    return operations.read(byteCount)
+                },
+                close: {
+                    state.close()
+                    operations.close()
+                },
+                waitForReadable: operations.waitForReadable
+            ),
+            workerPool: AsyncProcessWorkerPool(maxConcurrentOperations: 1)
+        )
+        if cancelBeforeRead { reader.cancel() }
+        let task = Task {
+            let result = await reader.readWithTruncation()
+            finished.fulfill()
+            return result
+        }
+        addTeardownBlock {
+            reader.cancel()
+            try? writer.close()
+            _ = await task.value
+        }
+
+        let enteredResult = await XCTWaiter.fulfillment(of: [readEntered], timeout: 2)
+        // In the second case the loop entered an ordinary read before
+        // cancellation; changing only the post-cancel read path is insufficient.
+        if !cancelBeforeRead { reader.cancel() }
+        let completedBeforeEOF = await XCTWaiter.fulfillment(of: [finished], timeout: 2)
+        // Release the real writer and join even when completion times out,
+        // so a blocked read cannot escape this test.
+        try? writer.close()
+        let result = await task.value
+
+        XCTAssertEqual(enteredResult, .completed, file: file, line: line)
+        XCTAssertEqual(completedBeforeEOF, .completed, "A buffered byte must not require EOF to finish cancellation", file: file, line: line)
+        XCTAssertEqual(result.data, expected, file: file, line: line)
+        XCTAssertFalse(result.truncated, file: file, line: line)
+        XCTAssertEqual(state.closeCount, 1, file: file, line: line)
+        XCTAssertFalse(state.didCloseDuringRead, file: file, line: line)
+    }
+#endif
+
     func testRunCapturesOutputWithConfiguredCap() async throws {
         let result = try await AsyncProcess.run(
             executablePath: "/bin/sh",

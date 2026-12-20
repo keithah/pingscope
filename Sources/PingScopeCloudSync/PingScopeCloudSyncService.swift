@@ -1048,8 +1048,8 @@ public actor PingScopeCloudSyncService {
         let drained = await flushSampleDrain()
         if drained {
             await drainPendingHostDeletions()
-            schedulePendingSampleDeletionDrain()
         }
+        schedulePendingSampleDeletionDrain()
         return drained
     }
 
@@ -1191,9 +1191,9 @@ public actor PingScopeCloudSyncService {
         guard isSyncEnabled else { return false }
         requestSampleDrain()
         // Chase restarts spawned by fresh durable signals during the flush
-        // (they carry newer samples the caller expects included), but bound
-        // the chase: a producer faster than the drain must not keep
-        // setEnabled/uploadSamples waiting forever.
+        // (they carry newer samples the caller expects included), but join
+        // at most four owners. A running owner can still keep processing
+        // its live queue while new samples continue arriving.
         var generations = 0
         while let task = drainTask, generations < 4 {
             await task.value
@@ -1230,6 +1230,7 @@ public actor PingScopeCloudSyncService {
         var shouldStopDrain = false
         var deferredSampleCount = 0
         var wrappedScan = false
+        var scheduledPendingDeletions = false
         while isCurrentDrain(generation) {
             if !sampleIDsAwaitingLocalAcknowledgement.isEmpty {
                 guard await acknowledgeConfirmedSamples(generation: generation) else { break }
@@ -1275,6 +1276,13 @@ public actor PingScopeCloudSyncService {
                     }
                 }
             case let .confirmation(confirmation):
+                if !scheduledPendingDeletions {
+                    // Preserve initial sample priority, then let persisted
+                    // deletions progress even while the live queue stays busy.
+                    // An entirely filtered snapshot still reaches this point.
+                    scheduledPendingDeletions = true
+                    schedulePendingSampleDeletionDrain()
+                }
                 // The coordinator can intentionally omit deleted snapshots.
                 // Only records actually submitted need confirmation/retry.
                 let requestedIDs = Set(samples.map(\.id)).intersection(

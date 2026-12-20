@@ -2796,6 +2796,128 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         }
     }
 
+    func testIOSHostStoreMigrationRetainsSharedStateSavedDuringLegacyRead() throws {
+        for legacyEnvelope in [true, false] {
+            let sharedSuite = "MigrationInterleaving.shared.\(UUID().uuidString)"
+            let legacySuite = "MigrationInterleaving.legacy.\(UUID().uuidString)"
+            let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+            let legacy = try XCTUnwrap(BackupReadInterleavingDefaults(suiteName: legacySuite))
+            defer {
+                legacy.onRead = nil
+                shared.removePersistentDomain(forName: sharedSuite)
+                legacy.removePersistentDomain(forName: legacySuite)
+            }
+            let legacyHost = HostConfig(displayName: "Legacy host", address: "legacy.example")
+            let legacyState = SharedHostStoreState(hosts: [legacyHost], selectedHostID: legacyHost.id)
+            let legacyKey = legacyEnvelope ? SharedHostStoreKeys.current : SharedHostStoreKeys.iOSHosts
+            legacy.set(
+                legacyEnvelope ? try SharedHostStoreCodec.encode(legacyState) : try JSONEncoder().encode([legacyHost]),
+                forKey: legacyKey
+            )
+            legacy.set(legacyHost.id.uuidString, forKey: SharedHostStoreKeys.iOSSelectedHostID)
+            legacy.set(PingScopeIOSHostScope.focused.rawValue, forKey: "PingScope.iOS.hostScope")
+            let legacyBefore = NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:])
+
+            let backupHost = HostConfig(displayName: "Older backup", address: "backup.example")
+            let backupState = SharedHostStoreState(hosts: [backupHost], selectedHostID: backupHost.id)
+            let backupEnvelope = try SharedHostStoreCodec.encode(backupState)
+            let backupArray = try JSONEncoder().encode([backupHost])
+            shared.set(backupEnvelope, forKey: "PingScope.iOS.hostStore.legacyBackup.current")
+            shared.set(backupArray, forKey: "PingScope.iOS.hostStore.legacyBackup.hosts")
+            shared.set(backupEnvelope, forKey: "PingScope.iOS.hostStore.legacyBackup.seed")
+            shared.set(backupHost.id.uuidString, forKey: "PingScope.iOS.hostStore.legacyBackup.selectedHostID")
+
+            var edited = legacyHost
+            edited.address = "newer-edit.example"
+            let added = HostConfig(displayName: "New shared host", address: "new.example")
+            let latest = SharedHostStoreState(hosts: [edited, added], primaryHostID: added.id, selectedHostID: added.id)
+            let latestEnvelope = try SharedHostStoreCodec.encode(latest)
+            let latestArray = try JSONEncoder().encode(latest.hosts)
+            var interleavings = 0
+            legacy.interleavingKey = legacyKey
+            legacy.onRead = {
+                interleavings += 1
+                // The legacy reader holds the global shared-store lock here.
+                // Install an intervening writer's bytes directly: calling a
+                // second shared-store save from this hook would deadlock.
+                shared.set(latestEnvelope, forKey: SharedHostStoreKeys.current)
+                shared.set(latestArray, forKey: SharedHostStoreKeys.iOSHosts)
+                shared.set(added.id.uuidString, forKey: SharedHostStoreKeys.iOSSelectedHostID)
+                shared.set(PingScopeIOSHostScope.allHosts.rawValue, forKey: "PingScope.iOS.hostScope")
+            }
+            let store = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: [backupHost], migratesFromStandard: true, legacyDefaults: legacy
+            )
+
+            let loaded = store.load()
+
+            XCTAssertEqual(interleavings, 1)
+            XCTAssertEqual(loaded.hosts, latest.hosts)
+            XCTAssertEqual(loaded.selectedHost.id, added.id)
+            XCTAssertEqual(loaded.hostScope, .allHosts, "a rejected migration must not copy the legacy scope")
+            XCTAssertEqual(UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS).load().state, latest)
+            XCTAssertEqual(shared.data(forKey: "PingScope.iOS.hostStore.legacyBackup.current"), backupEnvelope)
+            XCTAssertEqual(shared.data(forKey: "PingScope.iOS.hostStore.legacyBackup.hosts"), backupArray)
+            XCTAssertEqual(shared.data(forKey: "PingScope.iOS.hostStore.legacyBackup.seed"), backupEnvelope)
+            XCTAssertEqual(shared.string(forKey: "PingScope.iOS.hostStore.legacyBackup.selectedHostID"), backupHost.id.uuidString)
+            XCTAssertEqual(NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:]), legacyBefore)
+        }
+    }
+
+    func testIOSHostStoreDefaultSeedingRetainsConcurrentSharedState() throws {
+        for hasRecordedSeed in [true, false] {
+            let sharedSuite = "SeedInterleaving.shared.\(UUID().uuidString)"
+            let legacySuite = "SeedInterleaving.legacy.\(UUID().uuidString)"
+            let shared = try XCTUnwrap(BackupReadInterleavingDefaults(suiteName: sharedSuite))
+            let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+            defer {
+                shared.onRead = nil
+                shared.removePersistentDomain(forName: sharedSuite)
+                legacy.removePersistentDomain(forName: legacySuite)
+            }
+            let defaults = [
+                HostConfig(displayName: "First default", address: "first.example"),
+                HostConfig(displayName: "Second default", address: "second.example")
+            ]
+            let seedKey = "PingScope.iOS.hostStore.legacyBackup.seed"
+            let seedData = hasRecordedSeed
+                ? try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: defaults, selectedHostID: defaults[1].id))
+                : nil
+            shared.set(seedData, forKey: seedKey)
+            let unreadableBackup = Data("future backup format".utf8)
+            shared.set(unreadableBackup, forKey: "PingScope.iOS.hostStore.legacyBackup.current")
+            let currentHost = HostConfig(displayName: "Current shared host", address: "current.example")
+            let latest = SharedHostStoreState(hosts: [currentHost], primaryHostID: currentHost.id, selectedHostID: currentHost.id)
+            let writer = UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS)
+            var interleavings = 0
+            shared.interleavingKey = seedKey
+            shared.onRead = {
+                interleavings += 1
+                // Seed lookup is outside the shared-store lock, so a second
+                // real store can commit after the missing-state observation.
+                do {
+                    try writer.save(latest)
+                    shared.set(PingScopeIOSHostScope.allHosts.rawValue, forKey: "PingScope.iOS.hostScope")
+                } catch {
+                    XCTFail("Interleaved shared-state write failed: \(error)")
+                }
+            }
+            let store = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: defaults, migratesFromStandard: true, legacyDefaults: legacy
+            )
+
+            let loaded = store.load()
+
+            XCTAssertEqual(interleavings, 1)
+            XCTAssertEqual(loaded.hosts, latest.hosts)
+            XCTAssertEqual(loaded.selectedHost.id, currentHost.id)
+            XCTAssertEqual(loaded.hostScope, .allHosts)
+            XCTAssertEqual(writer.load().state, latest)
+            XCTAssertEqual(shared.data(forKey: "PingScope.iOS.hostStore.legacyBackup.current"), unreadableBackup)
+            XCTAssertEqual(shared.data(forKey: seedKey), seedData)
+        }
+    }
+
     func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
         let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
         let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"

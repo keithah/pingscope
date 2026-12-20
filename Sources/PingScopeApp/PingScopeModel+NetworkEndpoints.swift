@@ -98,37 +98,35 @@ extension PingScopeModel {
     }
 
     func syncStarlinkHost(_ host: HostConfig) {
-        // Start from the existing host so user customisations (interval,
-        // timeout, thresholds, colour, tier, name) survive re-detection:
-        // only the dish identity fields follow the detector's preset.
-        var starlinkHost = host
-        if let existing = snapshot.hosts.first(where: {
-            $0.method == .starlink || $0.displayName == host.displayName || ($0.address == host.address && $0.port == host.port)
-        }) {
-            starlinkHost = existing
-            starlinkHost.address = host.address
-            starlinkHost.method = host.method
-            starlinkHost.port = host.port
-        }
-
         if !allowsLocalNetworkProbes {
             allowsLocalNetworkProbes = true
         }
 
-        let isExisting = snapshot.hosts.contains { $0.id == starlinkHost.id }
-        DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
-        // Deliberately no loadDraft for an in-progress edit of this host:
-        // reloading would silently discard the user's unsaved draft. The
-        // detected endpoint fields (address, method, port) follow the
-        // detector only while untouched, preserving intentional edits too.
-        if let existing = snapshot.hosts.first(where: { $0.id == starlinkHost.id }) {
-            updateDetectedHostDraftEndpoint(from: starlinkHost, replacing: existing)
-        }
-        if let existing = snapshot.hosts.first(where: { $0.id == starlinkHost.id }), existing == starlinkHost {
-            return
-        }
-        performAutomaticHostMutation { runtime in
+        performAutomaticHostMutation { [weak self] runtime in
+            guard let self else { return }
+            let previousSnapshot = await runtime.currentSnapshot()
+            // Start from the existing host so user customisations (interval,
+            // timeout, thresholds, colour, tier, name) survive re-detection:
+            // only the dish identity fields follow the detector's preset.
+            let existing = previousSnapshot.hosts.first {
+                $0.method == .starlink || $0.displayName == host.displayName || ($0.address == host.address && $0.port == host.port)
+            }
+            var starlinkHost = existing ?? host
+            starlinkHost.address = host.address
+            starlinkHost.method = host.method
+            starlinkHost.port = host.port
+
+            let isExisting = existing != nil
+            DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
+            if existing == starlinkHost { return }
             await runtime.upsertHost(starlinkHost)
+            // Deliberately no loadDraft for an in-progress edit of this host:
+            // reloading would silently discard the user's unsaved draft. The
+            // detected endpoint fields (address, method, port) follow the
+            // detector only while untouched, preserving intentional edits too.
+            if let existing {
+                self.updateDetectedHostDraftEndpoint(from: starlinkHost, replacing: existing)
+            }
             // Compute the primary from the committed snapshot inside the
             // queued mutation, not at enqueue time: a user explicitly
             // choosing a primary in between must not be overridden.
@@ -170,38 +168,40 @@ extension PingScopeModel {
     }
 
     func syncDefaultGatewayHost(_ resolvedHost: HostConfig) {
-        let existing = snapshot.hosts.first { $0.displayName == "Default Gateway" }
         if !allowsLocalNetworkProbes {
             allowsLocalNetworkProbes = true
         }
 
-        var updated = existing ?? resolvedHost
-        updated.address = resolvedHost.address
-        updated.tier = resolvedHost.tier
-        updated.method = resolvedHost.method
-        updated.port = resolvedHost.port
-        if let existing, existing == updated {
-            return
-        }
+        performAutomaticHostMutation { [weak self] runtime in
+            guard let self else { return }
+            let previousSnapshot = await runtime.currentSnapshot()
+            let existing = previousSnapshot.hosts.first { $0.displayName == "Default Gateway" }
+            var updated = existing ?? resolvedHost
+            updated.address = resolvedHost.address
+            updated.tier = resolvedHost.tier
+            updated.method = resolvedHost.method
+            updated.port = resolvedHost.port
+            if let existing, existing == updated {
+                return
+            }
 
-        if let existing {
-            DebugLog.write("default gateway host updated from \(DebugLog.redacted(existing.address)) to \(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
-        } else {
-            DebugLog.write("default gateway host added address=\(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
-        }
-        // Deliberately no loadDraft for an in-progress edit of this host:
-        // reloading would discard the user's unsaved draft. The detected
-        // endpoint fields (address, method, port, tier) follow the resolver
-        // only while untouched, preserving intentional endpoint edits too.
-        if let existing {
-            updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
-        }
-        performAutomaticHostMutation { runtime in
+            if let existing {
+                DebugLog.write("default gateway host updated from \(DebugLog.redacted(existing.address)) to \(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
+            } else {
+                DebugLog.write("default gateway host added address=\(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
+            }
             // Decide inside the queued mutation: capturing isPrimary at
             // enqueue time would steal the primary back from a user who
             // explicitly selected another host while this was queued.
             let wasPrimary = await runtime.currentSnapshot().primaryHost?.id == updated.id
             await runtime.upsertHost(updated)
+            // Deliberately no loadDraft for an in-progress edit of this host:
+            // reloading would discard the user's unsaved draft. The detected
+            // endpoint fields (address, method, port, tier) follow the resolver
+            // only while untouched, preserving intentional endpoint edits too.
+            if let existing {
+                self.updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
+            }
             if wasPrimary {
                 await runtime.selectPrimaryHost(updated.id)
             }

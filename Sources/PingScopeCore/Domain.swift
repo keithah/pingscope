@@ -142,10 +142,11 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         displayName = try container.decode(String.self, forKey: .displayName)
         address = try container.decode(String.self, forKey: .address)
         // Foreign enum values from a newer build are kept verbatim so they
-        // survive a re-save/sync; everything else is strict when present (a
-        // malformed value rejects the host instead of quietly rewriting it to
-        // a default and syncing that back over the original). Absent or null
-        // keys keep the backward-compatible defaults.
+        // survive a re-save/sync. Other fields below are strict when present,
+        // except optional displayColor, which keeps its lenient fallback to
+        // Automatic. A malformed value otherwise rejects the host instead of
+        // quietly rewriting it to a default and syncing that back over the
+        // original. Absent or null keys keep the backward-compatible defaults.
         let encodedTier = try container.decodeIfPresent(String.self, forKey: .tier)
         if let encodedTier, let knownTier = NetworkTier(rawValue: encodedTier) {
             tier = knownTier

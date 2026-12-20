@@ -615,7 +615,19 @@ struct AsyncProcessPipeOperations: @unchecked Sendable {
 
     init(handle: FileHandle) {
         read = { byteCount in
-            try? handle.read(upToCount: byteCount) ?? Data()
+            // One POSIX read returns the available bytes. Foundation's
+            // read(upToCount:) can wait to fill the chunk while a writer stays open.
+            var data = Data(count: byteCount)
+            let count = data.withUnsafeMutableBytes { buffer in
+                var count: Int
+                repeat {
+                    count = Darwin.read(handle.fileDescriptor, buffer.baseAddress, buffer.count)
+                } while count < 0 && errno == EINTR
+                return count
+            }
+            guard count >= 0 else { return nil }
+            data.count = count
+            return data
         }
         close = {
             try? handle.close()
@@ -641,7 +653,7 @@ struct AsyncProcessPipeOperations: @unchecked Sendable {
 
 /// Owns a pipe's read handle for its entire lifetime. Cancellation is a flag;
 /// only the dispatch-queue reader closes the handle, after any active read has
-/// returned, so FileHandle is never closed concurrently with read(upToCount:).
+/// returned, so FileHandle is never closed concurrently with a read.
 final class AsyncProcessPipeReader: @unchecked Sendable {
     private static let defaultWorkerPool = AsyncProcessWorkerPool(
         // Two readers are used per subprocess. This remains well above the
