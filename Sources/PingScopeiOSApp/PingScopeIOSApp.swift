@@ -2108,9 +2108,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
         // app-group snapshot freezes at the moment of the scope switch.
         // Install the session captured with these rows before publishing. The
         // queued writer revalidates their run and controller identities.
-        guard hostScope == .allHosts else { return }
         if let session = widgetInput.session {
-            guard hostScope == .allHosts else { return }
             let latestResult = snapshots.compactMap(\.health.latestResult).max { lhs, rhs in
                 lhs.timestamp < rhs.timestamp
             }
@@ -2126,7 +2124,6 @@ private final class PingScopeIOSAppModel: ObservableObject {
         } else {
             allHostsSession = nil
         }
-        guard hostScope == .allHosts else { return }
         await publishWidgetSnapshot(allHostsInput: widgetInput)
     }
 
