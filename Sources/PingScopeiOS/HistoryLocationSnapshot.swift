@@ -63,10 +63,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     }
 
     public func updateFix(_ fix: SampleLocation?) {
-        lock.withLock {
-            value.fix = fix
-            if fix == nil { value.fixTimestamp = nil }
-        }
+        updateFix(fix, timestamp: nil)
     }
 
     public func updateFix(_ fix: SampleLocation?, timestamp: Date?) {
