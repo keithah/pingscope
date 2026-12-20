@@ -8,11 +8,15 @@ final class DebugLogTests: XCTestCase {
     override func setUpWithError() throws {
         previousLogURLOverride = getenv("PINGSCOPE_DEBUG_LOG_URL").map { String(cString: $0) }
         try super.setUpWithError()
+        #if DEBUG
         // Isolate: never truncate/write the developer's real debug log.
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("PingScopeDebugLogTests-\(UUID().uuidString)", isDirectory: true)
         logDirectory = directory
         setenv("PINGSCOPE_DEBUG_LOG_URL", directory.appendingPathComponent("pingscope-debug.log").path, 1)
+        #else
+        throw XCTSkip("DebugLog file isolation requires a Debug build; the Release log must remain untouched.")
+        #endif
     }
 
     override func tearDownWithError() throws {

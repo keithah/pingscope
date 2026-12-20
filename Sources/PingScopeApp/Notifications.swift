@@ -177,10 +177,6 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         }
     }
 
-    func hasAuthorization() async -> Bool {
-        await authorizationForDelivery(waitForPendingAuthorization: true).allowed
-    }
-
     private func authorizationForDelivery(waitForPendingAuthorization: Bool) async -> (allowed: Bool, waited: Bool) {
         // Capture before the settings await: that read may return an old
         // notDetermined value after the shared request has already completed.

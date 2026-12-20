@@ -62,14 +62,10 @@ public enum DebugLog {
     /// Defaults to ~/Library/Caches/PingScope/pingscope-debug.log. The
     /// PINGSCOPE_DEBUG_LOG_URL environment override exists so tests can
     /// isolate the log instead of truncating the developer's real file.
+    /// The override is available only in Debug builds.
     public static var fileURL: URL {
-        // getenv avoids copying the whole ProcessInfo environment dictionary
-        // on every log write; the parsed URL is cached by value.
-        if let overridePointer = getenv("PINGSCOPE_DEBUG_LOG_URL") {
-            let override = String(cString: overridePointer)
-            if !override.isEmpty {
-                return cachedOverrideURL(for: override)
-            }
+        if let override = overridePath {
+            return cachedOverrideURL(for: override)
         }
         let baseURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
@@ -77,6 +73,19 @@ public enum DebugLog {
             .appendingPathComponent("PingScope", isDirectory: true)
             .appendingPathComponent("pingscope-debug.log")
     }
+
+    private static var overridePath: String? {
+        #if DEBUG
+        // getenv avoids copying the whole ProcessInfo environment dictionary
+        // on every log write; the parsed URL is cached by value.
+        guard let overridePointer = getenv("PINGSCOPE_DEBUG_LOG_URL") else { return nil }
+        let override = String(cString: overridePointer)
+        return override.isEmpty ? nil : override
+        #else
+        return nil
+        #endif
+    }
+
     private static let overrideCacheLock = NSLock()
     private nonisolated(unsafe) static var cachedOverrideValue: String?
     private nonisolated(unsafe) static var cachedOverride: URL?
@@ -101,8 +110,7 @@ public enum DebugLog {
     private static let drainBatchSize = 64
     private static let maxMessageCharacters = 16_384
     private static var usesOverridePath: Bool {
-        guard let overridePointer = getenv("PINGSCOPE_DEBUG_LOG_URL") else { return false }
-        return !String(cString: overridePointer).isEmpty
+        overridePath != nil
     }
 
     private static var rotatedFileURL: URL {
