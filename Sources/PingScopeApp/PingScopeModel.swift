@@ -152,6 +152,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     // A completed automatic observation can advance an untouched endpoint
     // after Save captures the draft, even when its saved values did not change.
     var completedAutomaticGatewayObservation: (id: UUID, hostID: UUID)?
+    // Retain each matched host's evidence when later observations match a
+    // different row. Recording prunes IDs outside the observed runtime hosts.
+    var completedAutomaticStarlinkObservations: [UUID: UUID] = [:]
     @Published var showsAdvancedHostFields = false
     @Published private(set) var gatewayDetectionText: String?
     @Published var notificationRules: NotificationRuleSet {
@@ -807,6 +810,14 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         let gatewayDraft = pendingDetectedGatewayDraftBaseline
         let gatewayEndpointBaseline = managedGatewayDraftEndpointBaseline
         let gatewayObservationID = completedAutomaticGatewayObservation?.id
+        // Starlink can match a loaded non-Starlink row by name or endpoint.
+        // The completed observation's host ID, not the draft method, qualifies it.
+        let starlinkEndpointBaseline: HostConfig? = detectedDraftEndpointBaseline.flatMap { baseline in
+            baseline.id == savedHost.id && baseline.id == editingHostID ? baseline : nil
+        }
+        let starlinkObservationID = starlinkEndpointBaseline.flatMap {
+            completedAutomaticStarlinkObservations[$0.id]
+        }
         if pendingDraftEnablesLocalNetworkProbes && savedHost.requiresLocalNetworkPermission {
             allowsLocalNetworkProbes = true
         }
@@ -842,6 +853,21 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                     if savedHost.tier == gatewayEndpointBaseline.tier {
                         committedHost.tier = gateway.tier
                     }
+                }
+            }
+            if let starlinkEndpointBaseline,
+               committedHost.id == starlinkEndpointBaseline.id,
+               let observationID = self?.completedAutomaticStarlinkObservations[starlinkEndpointBaseline.id],
+               observationID != starlinkObservationID,
+               let current = await runtime.currentSnapshot().hosts.first(where: { $0.id == starlinkEndpointBaseline.id }) {
+                if savedHost.address == starlinkEndpointBaseline.address {
+                    committedHost.address = current.address
+                }
+                if savedHost.method == starlinkEndpointBaseline.method,
+                   (savedHost.port ?? savedHost.method.defaultPort ?? 0)
+                    == (starlinkEndpointBaseline.port ?? starlinkEndpointBaseline.method.defaultPort ?? 0) {
+                    committedHost.method = current.method
+                    committedHost.port = current.port
                 }
             }
             await runtime.upsertHost(committedHost)

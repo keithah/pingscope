@@ -1383,6 +1383,240 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testStarlinkSaveKeepsLatestQueuedDetection() async throws {
+        for observationCount in [1, 2] {
+            try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+                model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+                var expected = self.prepareStarlinkDraftForQueuedSave(model, host: configured)
+                var detected = configured
+                detected.address = "192.168.1.1"
+                detected.port = 9000
+                var observations = [detected]
+                if observationCount == 2 {
+                    detected.port = 9200
+                    observations.append(detected)
+                }
+                expected.address = "192.168.1.1"
+                expected.port = observationCount == 1 ? 9000 : 9200
+
+                await self.commitStarlinkDraftBehindHeldMutation(model, observations: observations)
+
+                let committed = await runtime.currentSnapshot()
+                XCTAssertEqual(committed.hosts, [expected])
+                XCTAssertEqual(model.configuredHosts, [expected])
+            }
+        }
+    }
+
+    func testStarlinkSavePreservesIntentionalEndpointFields() async throws {
+        for editedField in ["address", "method", "port"] {
+            try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+                model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+                var expected = self.prepareStarlinkDraftForQueuedSave(model, host: configured)
+                var detected = configured
+                detected.address = "192.168.1.1"
+                detected.port = 9000
+                switch editedField {
+                case "address":
+                    model.draftHostAddress = "192.168.9.1"
+                    expected.address = "192.168.9.1"
+                    expected.port = 9000
+                case "method":
+                    model.draftMethod = .tcp
+                    expected.address = "192.168.1.1"
+                    expected.method = .tcp
+                    expected.port = 9200
+                default:
+                    model.draftPort = 8443
+                    expected.address = "192.168.1.1"
+                    expected.port = 8443
+                }
+
+                await self.commitStarlinkDraftBehindHeldMutation(model, observations: [detected])
+
+                let committed = await runtime.currentSnapshot()
+                XCTAssertEqual(committed.hosts, [expected], "method and port are one user-owned endpoint pair")
+                XCTAssertEqual(model.configuredHosts, [expected])
+            }
+        }
+    }
+
+    func testStarlinkSaveReconcilesHostsMatchedByNameOrAddress() async throws {
+        for matchesName in [false, true] {
+            try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+                var loaded = configured
+                loaded.method = .tcp
+                if !matchesName {
+                    loaded.displayName = "Router status"
+                    loaded.address = "192.168.1.1"
+                    loaded.port = 9000
+                }
+                await runtime.upsertHost(loaded)
+                model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+                var expected = self.prepareStarlinkDraftForQueuedSave(model, host: loaded)
+                var detected = HostConfig.defaultStarlinkDish
+                detected.address = "192.168.1.1"
+                detected.port = 9000
+                expected.address = "192.168.1.1"
+                expected.method = .starlink
+                expected.port = 9000
+
+                await self.commitStarlinkDraftBehindHeldMutation(model, observations: [detected])
+
+                let committed = await runtime.currentSnapshot()
+                XCTAssertEqual(committed.hosts, [expected], "the detector's actual matched identity owns the observation")
+                XCTAssertEqual(model.configuredHosts, [expected])
+            }
+        }
+    }
+
+    func testStarlinkSaveRecognizesEqualObservationAfterRuntimeChanged() async throws {
+        try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+            model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+            var expected = self.prepareStarlinkDraftForQueuedSave(model, host: configured)
+            var current = configured
+            current.address = "192.168.1.1"
+            current.port = 9000
+            expected.address = "192.168.1.1"
+            expected.port = 9000
+
+            // The earlier mutation updates runtime before its publication.
+            // The queued detector then sees an equal endpoint; Save still
+            // holds the editor's previous snapshot and must see that observation.
+            await self.commitStarlinkDraftBehindHeldMutation(
+                model,
+                precedingHostUpdate: current,
+                observations: [current]
+            )
+
+            let committed = await runtime.currentSnapshot()
+            XCTAssertEqual(committed.hosts, [expected])
+            XCTAssertEqual(model.configuredHosts, [expected])
+        }
+    }
+
+    func testStarlinkSaveWithoutNewObservationPreservesCapturedEndpoint() async throws {
+        for completesPriorObservation in [false, true] {
+            try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+                if completesPriorObservation {
+                    model.syncStarlinkHost(configured)
+                    await self.waitForPresentationHostMutations(model)
+                }
+                model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+                let expected = self.prepareStarlinkDraftForQueuedSave(model, host: configured)
+                var current = configured
+                current.address = "192.168.1.1"
+                current.port = 9000
+
+                await self.commitStarlinkDraftBehindHeldMutation(
+                    model,
+                    precedingHostUpdate: current,
+                    observations: []
+                )
+
+                let committed = await runtime.currentSnapshot()
+                XCTAssertEqual(committed.hosts, [expected], "only a new completed detection may adopt the current endpoint")
+                XCTAssertEqual(model.configuredHosts, [expected])
+            }
+        }
+    }
+
+    func testStarlinkSaveRetainsObservationWhenAnotherHostMatchesLater() async throws {
+        try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+            var loaded = configured
+            loaded.address = "192.168.1.1"
+            let earlier = HostConfig(displayName: "Router status", address: "192.168.1.1", method: .tcp, port: 9000)
+            let initial = SharedHostStoreState(hosts: [earlier, loaded], primaryHostID: loaded.id)
+            _ = await runtime.reconcileAcceptedHostState(initial)
+            model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+            var expectedSaved = self.prepareStarlinkDraftForQueuedSave(model, host: loaded)
+            let first = HostConfig.defaultStarlinkDish
+            var second = HostConfig.defaultStarlinkDish
+            second.address = "192.168.1.1"
+            second.port = 9000
+            expectedSaved.address = "192.168.100.1"
+            var expectedEarlier = earlier
+            expectedEarlier.method = .starlink
+
+            await self.commitStarlinkDraftBehindHeldMutation(model, observations: [first, second])
+
+            let committed = await runtime.currentSnapshot()
+            XCTAssertEqual(committed.hosts, [expectedEarlier, expectedSaved])
+            XCTAssertEqual(model.configuredHosts, [expectedEarlier, expectedSaved])
+        }
+    }
+
+    func testStarlinkSaveIgnoresObservationForDifferentHost() async throws {
+        try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+            let unrelated = HostConfig(displayName: "Web server", address: "example.net", method: .tcp, port: 443)
+            await runtime.upsertHost(unrelated)
+            model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+            let expectedSaved = self.prepareStarlinkDraftForQueuedSave(model, host: unrelated)
+            var detected = configured
+            detected.address = "192.168.1.1"
+            detected.port = 9000
+
+            await self.commitStarlinkDraftBehindHeldMutation(model, observations: [detected])
+
+            let committed = await runtime.currentSnapshot()
+            XCTAssertEqual(committed.hosts, [detected, expectedSaved])
+            XCTAssertEqual(model.configuredHosts, [detected, expectedSaved])
+        }
+    }
+
+    private func prepareStarlinkDraftForQueuedSave(_ model: PingScopeModel, host: HostConfig) -> HostConfig {
+        model.loadDraft(from: host)
+        model.draftHostName = "My saved endpoint"
+        model.draftNetworkTier = .upstream
+        model.draftIntervalMilliseconds = 31_000
+        model.draftTimeoutMilliseconds = 1_500
+        model.draftDegradedThresholdMilliseconds = 250
+        model.draftDownAfterFailures = 5
+        model.draftNotificationPolicy = .enabled
+        model.draftDisplayColor = HostDisplayColor(red: 0.3, green: 0.5, blue: 0.7)
+        model.draftTestResultText = "12ms"
+        return model.draftHost
+    }
+
+    private func commitStarlinkDraftBehindHeldMutation(
+        _ model: PingScopeModel,
+        precedingHostUpdate: HostConfig? = nil,
+        observations: [HostConfig]
+    ) async {
+        let gate = PresentationHostMutationGate()
+        let entered = XCTestExpectation(description: "earlier Starlink mutation is held")
+        model.performAutomaticHostMutation { runtime in
+            if let precedingHostUpdate {
+                await runtime.upsertHost(precedingHostUpdate)
+            }
+            entered.fulfill()
+            await gate.wait()
+        }
+        let entryResult = await XCTWaiter.fulfillment(of: [entered], timeout: 2)
+        XCTAssertEqual(entryResult, .completed)
+        for observed in observations {
+            model.syncStarlinkHost(observed)
+        }
+        model.addDraftHost()
+        XCTAssertNil(model.editingHostID)
+        XCTAssertNil(model.draftTestResultText)
+        // Nonthrowing assertions cannot bypass release, including on timeout
+        // before the held operation enters the gate.
+        await gate.release()
+        await waitForPresentationHostMutations(model)
+    }
+
+    private func waitForPresentationHostMutations(_ model: PingScopeModel) async {
+        let completed = XCTestExpectation(description: "owned host mutations finish")
+        let completion = Task { @MainActor in
+            await model.waitForHostMutationCommits()
+            completed.fulfill()
+        }
+        let result = await XCTWaiter.fulfillment(of: [completed], timeout: 2)
+        completion.cancel()
+        XCTAssertEqual(result, .completed)
+    }
+
     func testQueuedDetectionsKeepUntouchedDraftAlignedWithCommittedEndpoint() async throws {
         for isStarlink in [false, true] {
             for returnsToOriginal in [false, true] {

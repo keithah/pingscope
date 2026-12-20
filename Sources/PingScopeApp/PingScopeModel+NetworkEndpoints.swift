@@ -118,8 +118,12 @@ extension PingScopeModel {
 
             let isExisting = existing != nil
             DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
-            if existing == starlinkHost { return }
+            if existing == starlinkHost {
+                self.recordCompletedStarlinkObservation(for: starlinkHost.id, observedHosts: previousSnapshot.hosts)
+                return
+            }
             await runtime.upsertHost(starlinkHost)
+            self.recordCompletedStarlinkObservation(for: starlinkHost.id, observedHosts: previousSnapshot.hosts)
             // Deliberately no loadDraft for an in-progress edit of this host:
             // reloading would silently discard the user's unsaved draft. The
             // detected endpoint fields (address, method, port) follow the
@@ -136,6 +140,16 @@ extension PingScopeModel {
             }
             DebugLog.write("starlink host upsert requested address=\(DebugLog.redacted(starlinkHost.address))")
         }
+    }
+
+    private func recordCompletedStarlinkObservation(for hostID: UUID, observedHosts: [HostConfig]) {
+        // Keep evidence for other matched hosts until their queued Saves run,
+        // without retaining IDs beyond the latest observed topology plus an insertion.
+        let retainedIDs = Set(observedHosts.map(\.id)).union([hostID])
+        completedAutomaticStarlinkObservations = completedAutomaticStarlinkObservations.filter {
+            retainedIDs.contains($0.key)
+        }
+        completedAutomaticStarlinkObservations[hostID] = UUID()
     }
 
     static func preferredPrimaryAfterStarlinkSync(_ starlinkHost: HostConfig, in snapshot: RuntimeSnapshot) -> UUID? {
