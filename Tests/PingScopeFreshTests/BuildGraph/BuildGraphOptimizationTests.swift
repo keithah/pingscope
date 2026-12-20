@@ -5,6 +5,52 @@ import FoundationXML
 import XCTest
 
 final class BuildGraphOptimizationTests: XCTestCase {
+    func testIOSExplicitHostSaveQueuesOnlyItsPersistedHostThroughTheReservationChain() throws {
+        let source = try String(
+            contentsOf: try repositoryRoot().appendingPathComponent("Sources/PingScopeiOSApp/PingScopeIOSApp.swift"),
+            encoding: .utf8
+        )
+        let saveStart = try XCTUnwrap(source.range(of: "func saveHost(_ host: HostConfig)"))
+        let saveEnd = try XCTUnwrap(source.range(of: "func deleteHost(_ hostID:", range: saveStart.upperBound..<source.endIndex))
+        let save = source[saveStart.lowerBound..<saveEnd.lowerBound]
+        XCTAssertTrue(save.contains("enqueueCloudHostEdit(savedHost)"), "only the resolved saved host is a new edit")
+        XCTAssertFalse(save.contains("reserveHostEdits("), "saveHost must not re-reserve its complete hosts snapshot")
+        XCTAssertFalse(save.contains("uploadHosts("))
+
+        let helperStart = try XCTUnwrap(source.range(of: "private func enqueueCloudHostEdit("))
+        let helperEnd = try XCTUnwrap(source.range(of: "private func enqueueCloudUpload(", range: helperStart.upperBound..<source.endIndex))
+        let helper = source[helperStart.lowerBound..<helperEnd.lowerBound]
+        XCTAssertNotNil(helper.range(of: #"reserveHostEdits\(\s*\[savedHost\], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder"#, options: .regularExpression))
+        XCTAssertNotNil(helper.range(of: #"uploadHosts\(\s*\[savedHost\], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder"#, options: .regularExpression))
+        XCTAssertTrue(helper.contains("await previousReservation?.value"))
+        XCTAssertTrue(helper.contains("cloudHostReservationTask = reservation"))
+        XCTAssertTrue(helper.contains("await reservation.value"))
+        XCTAssertTrue(source.contains("cloudHostReservationTask = tombstone"), "delete-before-restore ordering remains in the same chain")
+    }
+
+    func testIOSAutomaticGatewayPersistenceQueuesOnlyTheResolvedUpdatedOrCreatedHost() throws {
+        let source = try String(
+            contentsOf: try repositoryRoot().appendingPathComponent("Sources/PingScopeiOSApp/PingScopeIOSApp.swift"),
+            encoding: .utf8
+        )
+        let start = try XCTUnwrap(source.range(of: "private func refreshDefaultGatewayHost("))
+        let end = try XCTUnwrap(source.range(of: "private var defaultGatewayHostIndex:", range: start.upperBound..<source.endIndex))
+        let gateway = source[start.lowerBound..<end.lowerBound]
+        let updatedStart = try XCTUnwrap(gateway.range(of: "case let .updated(index, previousAddress):"))
+        let createdStart = try XCTUnwrap(gateway.range(of: "case .created:"))
+        let updated = gateway[updatedStart.lowerBound..<createdStart.lowerBound]
+        let created = gateway[createdStart.lowerBound..<gateway.endIndex]
+        XCTAssertNotNil(updated.range(of: #"let persisted = persistHostSelection\(selectedHostID: update\.selectedHostID\)\s*if let savedHost = persisted\.hosts\.first\(where: \{ \$0\.id == updatedHost\.id \}\) \{\s*enqueueCloudHostEdit\(savedHost\)"#, options: .regularExpression), "reserve the persisted gateway before awaiting its lifecycle reconciliation")
+        XCTAssertEqual(created.components(separatedBy: "enqueueCloudHostEdit(savedHost)").count - 1, 2,
+                       "both all-host and focused creation paths need the reservation/upload hook")
+        XCTAssertEqual(created.components(separatedBy: "persisted.hosts.first(where: { $0.id == createdHost.id })").count - 1, 2,
+                       "never reserve a proposed host that was dropped or replaced during shared-store persistence")
+        XCTAssertTrue(created.contains("let persisted = persistHostSelection(selectedHostID: update.selectedHostID)"))
+        XCTAssertTrue(created.contains("let persisted = persistLocalHostState(hosts: hosts, selectedHostID: createdHost.id, hostScope: .focused)"))
+        let nonmutating = gateway[gateway.startIndex..<updatedStart.lowerBound]
+        XCTAssertFalse(nonmutating.contains("enqueueCloudHostEdit("), "unchanged/unavailable detection is not a local edit")
+    }
+
     func testMediumAndLargeWidgetsShipFiveHostKeyAndIndependentIdentityColoredSeries() throws {
         let root = try repositoryRoot()
         let components = try String(

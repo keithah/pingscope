@@ -293,6 +293,20 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             guard !pendingDeletionIDs.contains(host.id) || recreatesPendingDeletion else { return nil }
             guard recreatesPendingDeletion || configByID[host.id] != host
                     || hasUnconfirmedVersion(for: host.id) else { return nil }
+            // A complete saved snapshot may include another host's pending
+            // edit. Identical current intent keeps its original wire version
+            // and capture order rather than acquiring that unrelated edit's time.
+            // A restore can still wait behind its older deletion; a newer delete
+            // or remote acceptance makes it a new intent instead of a retry.
+            if reservingEdits,
+               let reservation = hostEditReservationsByID[host.id],
+               !reservation.isSuperseded,
+               reservation.version.config == host,
+               let reservedOrder = reservation.version.snapshotOrder,
+               remoteAcceptedOrderByID[host.id].map({ !reservedOrder.precedes($0) }) ?? true,
+               pendingDeletionOrdersByID[host.id].map({ $0.precedes(reservedOrder) }) ?? true {
+                return nil
+            }
             if !reservingEdits, let reservation = hostEditReservationsByID[host.id] {
                 guard reservation.version.config == host,
                       isNotSuperseded(reservation.version) else { return nil }

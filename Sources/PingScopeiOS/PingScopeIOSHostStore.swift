@@ -348,25 +348,30 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         if let existing = shared.state, !isUntouchedDefaultSeed(existing) {
             return nil
         }
+        let backup: SharedHostStoreState
         if let data = defaults.data(forKey: Self.legacyBackupCurrentKey),
            let state = try? SharedHostStoreCodec.decode(data) {
             let hosts = HostConfig.sanitizedHosts(state.hosts)
             guard !hosts.isEmpty else { return nil }
-            return (SharedHostStoreState(
+            backup = SharedHostStoreState(
                 hosts: hosts,
                 primaryHostID: state.primaryHostID,
                 selectedHostID: state.selectedHostID
-            ), shared)
-        }
-        if let data = defaults.data(forKey: Self.legacyBackupHostsKey),
-           let decoded = try? JSONDecoder().decode([HostConfig].self, from: data) {
+            )
+        } else if let data = defaults.data(forKey: Self.legacyBackupHostsKey),
+                  let decoded = try? JSONDecoder().decode([HostConfig].self, from: data) {
             let hosts = HostConfig.sanitizedHosts(decoded)
             guard !hosts.isEmpty else { return nil }
             let selected = defaults.string(forKey: Self.legacyBackupSelectedKey)
                 .flatMap(UUID.init(uuidString:))
-            return (SharedHostStoreState(hosts: hosts, selectedHostID: selected), shared)
+            backup = SharedHostStoreState(hosts: hosts, selectedHostID: selected)
+        } else {
+            return nil
         }
-        return nil
+        // An eligible backup authorizes recovery, but the original suite may
+        // have advanced since it was stashed. Keep the shared observation from
+        // before either legacy read so a concurrent edit rejects the save.
+        return (currentLegacyState() ?? backup, shared)
     }
 
     private func persistMigratedState(

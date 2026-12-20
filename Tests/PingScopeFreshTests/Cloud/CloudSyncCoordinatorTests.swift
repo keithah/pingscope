@@ -9,6 +9,75 @@ import PingScopeObjCExceptionBoundary
 // live send/fetch, and subscription deletion require an on-device/Xcode smoke.
 
 final class CloudSyncCoordinatorTests: XCTestCase {
+    func testUnrelatedHostEditDoesNotBlockIntermediatePeerVersionWithANewTimestamp() async throws {
+        let original = HostConfig(displayName: "Original A", address: "a.example")
+        let other = HostConfig(displayName: "Original B", address: "b.example")
+        let fixture = makeServiceFixture(hosts: [original, other])
+        defer { fixture.cleanup() }
+        await fixture.service.setEnabled(true, hosts: [original, other])
+        await fixture.boundary.resetUploads()
+        let now = Date()
+        var edit = original
+        edit.displayName = "Pending A"
+        var otherEdit = other
+        otherEdit.displayName = "Changed B"
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [edit, other]))
+        await fixture.service.reserveHostEdits([edit], modifiedAt: now.addingTimeInterval(10))
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [edit, otherEdit]))
+        await fixture.service.reserveHostEdits([edit, otherEdit], modifiedAt: now.addingTimeInterval(30))
+
+        var peer = original
+        peer.displayName = "Intermediate peer A"
+        let record = try MonitoredHostRecordMapper.record(from: peer, modifiedAt: now.addingTimeInterval(20))
+        let applied = await fixture.service.applyRemoteChanges(records: [record])
+        XCTAssertTrue(applied)
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [peer, otherEdit],
+                       "B's save must not give older pending A a timestamp above the peer")
+        let uploaded = await fixture.service.uploadHosts([edit, otherEdit], modifiedAt: now.addingTimeInterval(30))
+        XCTAssertTrue(uploaded)
+        let sent = await fixture.boundary.uploadedHostVersions()
+        XCTAssertEqual(sent.map(\.config), [otherEdit], "the stale A capture must not reach the wire after peer acceptance")
+        await fixture.service.setEnabled(false, hosts: [])
+    }
+
+    func testReservedAutomaticGatewayUpdateUploadsAfterReenableWithoutRevivingOlderCapture() async throws {
+        let original = HostConfig(displayName: "Default Gateway", address: "192.168.10.1", tier: .localGateway)
+        let fixture = makeServiceFixture(hosts: [original])
+        defer { fixture.cleanup() }
+        await fixture.service.setEnabled(true, hosts: [original])
+        let now = Date()
+        var explicitEdit = original
+        explicitEdit.interval = .seconds(7)
+        let explicitOrder = CloudSyncHostSnapshotOrder()
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [explicitEdit]))
+        await fixture.service.reserveHostEdits([explicitEdit], modifiedAt: now.addingTimeInterval(10), snapshotOrder: explicitOrder)
+        let explicitUploaded = await fixture.service.uploadHosts([explicitEdit], modifiedAt: now.addingTimeInterval(10), snapshotOrder: explicitOrder)
+        XCTAssertTrue(explicitUploaded)
+        await fixture.service.setEnabled(false, hosts: [])
+        await fixture.boundary.resetUploads()
+
+        var detected = explicitEdit
+        detected.address = "192.168.20.1"
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [detected]))
+        let gatewayOrder = CloudSyncHostSnapshotOrder()
+        let gatewayTime = now.addingTimeInterval(20)
+        // The iOS gateway persistence hook must make this reservation even
+        // while disabled; its network send cannot acknowledge the change yet.
+        await fixture.service.reserveHostEdits([detected], modifiedAt: gatewayTime, snapshotOrder: gatewayOrder)
+        let disabledUpload = await fixture.service.uploadHosts([detected], modifiedAt: gatewayTime, snapshotOrder: gatewayOrder)
+        XCTAssertFalse(disabledUpload)
+        await fixture.service.setEnabled(true, hosts: [detected])
+        let recovered = await fixture.boundary.uploadedHostVersions()
+        XCTAssertEqual(recovered.map(\.config), [detected])
+        XCTAssertEqual(recovered.first?.modifiedAt, gatewayTime)
+        let attemptsBeforeStale = await fixture.boundary.uploadAttemptCount()
+        let staleSkipped = await fixture.service.uploadHosts([explicitEdit], modifiedAt: now.addingTimeInterval(10), snapshotOrder: explicitOrder)
+        XCTAssertTrue(staleSkipped)
+        let attemptsAfterStale = await fixture.boundary.uploadAttemptCount()
+        XCTAssertEqual(attemptsAfterStale, attemptsBeforeStale, "reenabling must not reopen the older explicit gateway snapshot")
+        await fixture.service.setEnabled(false, hosts: [])
+    }
+
     func testDeletionValidatorRechecksOwnershipInsideQueuedWorkerBeforeWireSubmission() async throws {
         let suite = "CloudDeletionValidation.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }

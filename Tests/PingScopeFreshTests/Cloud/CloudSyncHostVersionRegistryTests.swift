@@ -6,6 +6,101 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testIdenticalPendingReservationKeepsItsOriginalVersionWhenAnotherHostChanges() async throws {
+        try await withRegistry { registry in
+            let original = localHost("Original A")
+            let other = localHost("Original B")
+            let acceptedAt = Date()
+            await registry.recordIfNotSuperseded([
+                CloudSyncHostVersion(config: original, modifiedAt: acceptedAt),
+                CloudSyncHostVersion(config: other, modifiedAt: acceptedAt)
+            ])
+            var edit = original
+            edit.displayName = "Pending A"
+            var otherEdit = other
+            otherEdit.displayName = "Changed B"
+            let firstOrder = CloudSyncHostSnapshotOrder()
+            let firstTime = acceptedAt.addingTimeInterval(10)
+            await registry.reserveHostEdits([edit], modifiedAt: firstTime, snapshotOrder: firstOrder)
+            let firstVersions = await registry.changedVersions(for: [edit], modifiedAt: firstTime, snapshotOrder: firstOrder)
+            let first = try XCTUnwrap(firstVersions.first)
+
+            // The Mac persistence path reserves complete queued snapshots.
+            // Including pending A while editing B is a retry, not another A edit.
+            let secondOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits(
+                [edit, otherEdit], modifiedAt: acceptedAt.addingTimeInterval(30), snapshotOrder: secondOrder
+            )
+            let afterOtherEdit = await registry.changedVersions(for: [edit], modifiedAt: Date())
+            XCTAssertEqual(afterOtherEdit, [first], "unchanged A retains its timestamp, queue time and order")
+            let stillCurrent = await registry.filterStillCurrent([first])
+            XCTAssertEqual(stillCurrent, [first], "an unrelated B edit must not retire A's already queued send")
+            let acknowledged = await registry.config(for: original.id)
+            XCTAssertEqual(acknowledged, original, "idempotent reservation is not upload acknowledgement")
+            let otherVersions = await registry.changedVersions(for: [otherEdit], modifiedAt: Date())
+            XCTAssertEqual(otherVersions.map(\.config), [otherEdit])
+
+            await registry.reserveHostEdits([edit], modifiedAt: acceptedAt.addingTimeInterval(40))
+            let repeated = await registry.changedVersions(for: [edit], modifiedAt: Date())
+            XCTAssertEqual(repeated, [first], "an explicit retry of the same current intent also keeps its version")
+            await registry.recordIfNotSuperseded([first])
+            let finalConfig = await registry.config(for: original.id)
+            let finalTimestamp = await registry.modifiedAt(for: original.id)
+            XCTAssertEqual(finalConfig, edit)
+            XCTAssertEqual(finalTimestamp, first.modifiedAt)
+        }
+    }
+
+    func testIdenticalRecreationReservationPreservesD1OrderButRemintsAfterD2OrRemoteAcceptance() async throws {
+        try await withRegistry { registry in
+            let host = localHost()
+            let now = Date()
+            await registry.recordIfNotSuperseded([CloudSyncHostVersion(config: host, modifiedAt: now)])
+            let firstDeletion = CloudSyncHostSnapshotOrder()
+            await registry.markPendingDeletion(host.id, snapshotOrder: firstDeletion)
+            let firstRestore = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([host], modifiedAt: now.addingTimeInterval(10), snapshotOrder: firstRestore)
+            let firstFloorValue = await registry.conflictModifiedAt(for: host.id)
+            let firstFloor = try XCTUnwrap(firstFloorValue)
+            await registry.reserveHostEdits([host], modifiedAt: now.addingTimeInterval(20))
+            let repeatedFloor = await registry.conflictModifiedAt(for: host.id)
+            XCTAssertEqual(repeatedFloor, firstFloor, "retrying R1 behind D1 must retain its first reservation")
+            await registry.confirmDeletion(host.id, snapshotOrder: firstDeletion)
+            let restoredVersions = await registry.changedVersions(for: [host], modifiedAt: Date())
+            let restored = try XCTUnwrap(restoredVersions.first)
+            XCTAssertEqual(restored.snapshotOrder, firstRestore)
+            XCTAssertEqual(restored.modifiedAt, firstFloor)
+
+            let secondDeletion = CloudSyncHostSnapshotOrder()
+            await registry.markPendingDeletion(host.id, snapshotOrder: secondDeletion)
+            let secondRestore = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([host], modifiedAt: now, snapshotOrder: secondRestore)
+            await registry.confirmDeletion(host.id, snapshotOrder: secondDeletion)
+            let recreatedVersions = await registry.changedVersions(for: [host], modifiedAt: Date())
+            let recreated = try XCTUnwrap(recreatedVersions.first)
+            XCTAssertEqual(recreated.snapshotOrder, secondRestore, "R2 is a new intent even with identical configuration")
+            XCTAssertGreaterThan(recreated.modifiedAt, restored.modifiedAt)
+            let staleRestore = await registry.filterStillCurrent([restored])
+            XCTAssertTrue(staleRestore.isEmpty)
+
+            var peer = host
+            peer.displayName = "Newer accepted peer"
+            let peerTime = recreated.modifiedAt.addingTimeInterval(1)
+            await registry.applyBatch([CloudSyncHostVersion(config: peer, modifiedAt: peerTime)], confirmingDeletions: [])
+            await registry.reserveHostEdits([host], modifiedAt: now.addingTimeInterval(60), snapshotOrder: secondRestore)
+            let staleAfterPeer = await registry.changedVersions(for: [host], modifiedAt: Date(), snapshotOrder: secondRestore)
+            XCTAssertTrue(staleAfterPeer.isEmpty, "a repeated pre-peer snapshot cannot overwrite its newer acceptance")
+            let accepted = await registry.config(for: host.id)
+            XCTAssertEqual(accepted, peer)
+            let freshOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([host], modifiedAt: now, snapshotOrder: freshOrder)
+            let freshVersions = await registry.changedVersions(for: [host], modifiedAt: Date(), snapshotOrder: freshOrder)
+            let fresh = try XCTUnwrap(freshVersions.first)
+            XCTAssertGreaterThan(fresh.modifiedAt, peerTime, "a genuinely later explicit reversion must mint above the peer")
+            XCTAssertEqual(fresh.snapshotOrder, freshOrder)
+        }
+    }
+
     func testAcceptedRemoteHostRetiresOlderPendingDeletionButReservationDoesNot() async throws {
         try await withRegistry { registry in
             let host = localHost()

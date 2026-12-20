@@ -52,9 +52,9 @@ public enum TimeoutRace {
             // the child was being created, so no child misses cancellation.
             race.onFinish { operationTask.task.cancel() }
             let timeoutTask = BoundedTaskLifetime {
-                // Unconditional finish: it is a no-op once the race has a winner,
-                // and it still resolves the race if the caller's cancellation
-                // tears down this sleep before anyone else finishes.
+                // A winning outcome cancels this sleeper through onFinish.
+                // Sleep cancellation therefore means the race is already decided;
+                // the unconditional finish below is then a no-op.
                 try? await Task.sleep(for: duration)
                 race.finish(.timeout)
             }

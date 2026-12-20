@@ -862,33 +862,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
         )
         hosts = persisted.hosts
         guard let savedHost = hosts.first(where: { $0.id == normalizedHost.id }) else { return }
-        if let cloudSyncService {
-            let hosts = hosts
-            // Captured at queue time: a queued upload must not mint a fresh
-            // timestamp that beats a remote edit accepted while it waited.
-            let uploadModifiedAt = Date()
-            let uploadSnapshotOrder = CloudSyncHostSnapshotOrder()
-            // Reserve the durable edit before waiting for earlier network
-            // work; startup fetches must see its floor after a quit. This
-            // reservation is separate from upload acknowledgement. Keep
-            // sends serialized and off the local settings save path.
-            let previousReservation = cloudHostReservationTask
-            let reservation = Task {
-                // Separate actor hops are not FIFO; preserve local save order
-                // without waiting for any earlier network upload.
-                await previousReservation?.value
-                await cloudSyncService.reserveHostEdits(
-                    hosts, modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
-                )
-            }
-            cloudHostReservationTask = reservation
-            enqueueCloudUpload {
-                await reservation.value
-                await cloudSyncService.uploadHosts(
-                    hosts, modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
-                )
-            }
-        }
+        enqueueCloudHostEdit(savedHost)
         guard hostScope == .allHosts else {
             if !savedHost.isEnabled {
                 // Disabling the focused host stops monitoring instead of
@@ -1632,7 +1606,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
             hosts = update.hosts
             let updatedHost = hosts[index]
             applyAllHostsGatewaySelection(update)
-            persistHostSelection(selectedHostID: update.selectedHostID)
+            let persisted = persistHostSelection(selectedHostID: update.selectedHostID)
+            if let savedHost = persisted.hosts.first(where: { $0.id == updatedHost.id }) {
+                enqueueCloudHostEdit(savedHost)
+            }
 
             if hostScope == .allHosts {
                 guard await reconcileAllHostsAndRestorePostconditions(context: context) else {
@@ -1655,12 +1632,18 @@ private final class PingScopeIOSAppModel: ObservableObject {
             guard let createdHost = update.affectedHost else { return false }
             if hostScope == .allHosts {
                 applyAllHostsGatewaySelection(update)
-                persistHostSelection(selectedHostID: update.selectedHostID)
+                let persisted = persistHostSelection(selectedHostID: update.selectedHostID)
+                if let savedHost = persisted.hosts.first(where: { $0.id == createdHost.id }) {
+                    enqueueCloudHostEdit(savedHost)
+                }
                 guard await reconcileAllHostsAndRestorePostconditions(context: context) else {
                     return false
                 }
             } else {
-                persistLocalHostState(hosts: hosts, selectedHostID: createdHost.id, hostScope: .focused)
+                let persisted = persistLocalHostState(hosts: hosts, selectedHostID: createdHost.id, hostScope: .focused)
+                if let savedHost = persisted.hosts.first(where: { $0.id == createdHost.id }) {
+                    enqueueCloudHostEdit(savedHost)
+                }
                 await switchToHostAsync(
                     createdHost,
                     restartDuration: activeRestartDuration,
@@ -1906,6 +1889,34 @@ private final class PingScopeIOSAppModel: ObservableObject {
             selectedHostID: selectedHostID ?? snapshot.host.id,
             hostScope: hostScope
         )
+    }
+
+    private func enqueueCloudHostEdit(_ savedHost: HostConfig) {
+        guard let cloudSyncService else { return }
+        // Captured at queue time: a queued upload must not mint a fresh
+        // timestamp that beats a remote edit accepted while it waited.
+        let uploadModifiedAt = Date()
+        let uploadSnapshotOrder = CloudSyncHostSnapshotOrder()
+        // Reserve the durable edit before waiting for earlier network
+        // work; startup fetches must see its floor after a quit. This
+        // reservation is separate from upload acknowledgement. Keep
+        // sends serialized and off the local settings save path.
+        let previousReservation = cloudHostReservationTask
+        let reservation = Task {
+            // Separate actor hops are not FIFO; preserve local save order
+            // without waiting for any earlier network upload.
+            await previousReservation?.value
+            await cloudSyncService.reserveHostEdits(
+                [savedHost], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
+            )
+        }
+        cloudHostReservationTask = reservation
+        enqueueCloudUpload {
+            await reservation.value
+            await cloudSyncService.uploadHosts(
+                [savedHost], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
+            )
+        }
     }
 
     /// Serializes CloudKit host uploads/deletes: unordered unstructured
