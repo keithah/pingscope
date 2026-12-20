@@ -120,6 +120,7 @@ extension SettingsRootView {
                 }
 
                 Button {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
                     model.showsAdvancedHostFields.toggle()
                 } label: {
                     Label(model.showsAdvancedHostFields ? "Hide Advanced" : "Show Advanced", systemImage: model.showsAdvancedHostFields ? "chevron.down" : "chevron.right")

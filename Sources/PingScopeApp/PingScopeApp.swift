@@ -607,6 +607,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow,
+           window === settingsWindowController?.window {
+            window.makeFirstResponder(nil)
+        }
         DispatchQueue.main.async { [weak self] in
             self?.updatePowerMonitorUIVisibility()
         }

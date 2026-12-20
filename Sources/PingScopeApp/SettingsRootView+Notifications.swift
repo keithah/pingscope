@@ -1,3 +1,4 @@
+import AppKit
 import PingScopeCore
 import SwiftUI
 
@@ -100,7 +101,13 @@ extension SettingsRootView {
             }
 
             SettingsSection("Advanced") {
-                DisclosureGroup(isExpanded: $showsAdvancedNotificationThresholds) {
+                DisclosureGroup(isExpanded: Binding(
+                    get: { showsAdvancedNotificationThresholds },
+                    set: { isExpanded in
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        showsAdvancedNotificationThresholds = isExpanded
+                    }
+                )) {
                     VStack(alignment: .leading, spacing: 8) {
                         notificationThresholdRows
                     }

@@ -114,6 +114,11 @@ final class HistoryLocationService {
     private func handle(_ event: PingScopeIOSHistoryLocationEvent) {
         let previousAuthorization = authorization
         let commands = stateMachine.handle(event)
+        // An empty freshness tick changes no policy or authorization.
+        // Avoid republishing the same tagging and status state every minute.
+        if case .refreshFixIfNeeded = event, commands.isEmpty {
+            return
+        }
         let authorization = stateMachine.authorization
         self.authorization = authorization
         snapshotStore.updateTagging(

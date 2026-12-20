@@ -110,6 +110,7 @@ struct SettingsRootView: View {
 
     private func settingsSidebarButton(_ tab: SettingsTab) -> some View {
         Button {
+            NSApp.keyWindow?.makeFirstResponder(nil)
             selectedSettingsTab = tab.id
         } label: {
             HStack(spacing: 12) {
