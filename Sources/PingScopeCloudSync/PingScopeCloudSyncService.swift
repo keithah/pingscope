@@ -11,6 +11,31 @@ public enum PingScopeCloudSyncPreference {
     }
 }
 
+/// Process-local ordering for a captured host snapshot. Unlike its wire Date,
+/// this order cannot move backward when the system clock is corrected.
+public struct CloudSyncHostSnapshotOrder: Equatable, Sendable {
+    private static let sequence = Sequence()
+    private let value: UInt64
+
+    public init() {
+        value = Self.sequence.next()
+    }
+
+    func precedes(_ other: Self) -> Bool { value < other.value }
+
+    private final class Sequence: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+
+        func next() -> UInt64 {
+            lock.withLock {
+                value += 1
+                return value
+            }
+        }
+    }
+}
+
 public typealias PingScopeCloudSyncAcceptedHostStateHandler = @Sendable (
     SharedHostStoreState
 ) async -> Void
@@ -62,15 +87,10 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     }
     private var hostEditReservationsByID: [UUID: HostEditReservation] = [:]
     private var configByID: [UUID: HostConfig]
-    /// Our-clock instant at which a REMOTE version was last accepted for a
-    /// host. Queued-upload guards compare against this instead of the
-    /// remote's `modifiedAt`: a peer's clock can be up to one day ahead, and a
-    /// stored future timestamp would then make a local edit queued *after*
-    /// the acceptance look stale. Both sides of that comparison are our own
-    /// clock, so skew cannot order them. Not persisted: a queued upload
-    /// cannot survive a relaunch. Local uploads record their own queued
-    /// `modifiedAt`, which is also our clock.
-    private var remoteAcceptedAtByID: [UUID: Date]
+    /// Snapshot and acceptance ordering must not depend on either device's
+    /// wall clock. This process-local order survives clock corrections but
+    /// is not persisted: queued app snapshots cannot survive a relaunch.
+    private var remoteAcceptedOrderByID: [UUID: CloudSyncHostSnapshotOrder]
     private var pendingDeletionIDs: Set<UUID>
     // Nonpersistent history stores use this in-memory fallback. Production
     // SQLite stores keep their deletion outbox beside the history rows.
@@ -111,7 +131,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             let stored = Date(timeIntervalSince1970: value)
             return (id, stored > latestRestorable ? loadedAt : stored)
         })
-        self.remoteAcceptedAtByID = [:]
+        self.remoteAcceptedOrderByID = [:]
         let persistedConfigs: [String: HostConfig]
         if let data = defaults.data(forKey: Self.configDefaultsKey) {
             let decoder = JSONDecoder()
@@ -236,13 +256,18 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
 
     func changedVersions(
         for hosts: [HostConfig],
-        modifiedAt: Date
+        modifiedAt: Date,
+        snapshotOrder: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder()
     ) -> [CloudSyncHostVersion] {
-        changedVersions(for: hosts, modifiedAt: modifiedAt, reservingEdits: false)
+        changedVersions(for: hosts, modifiedAt: modifiedAt, snapshotOrder: snapshotOrder, reservingEdits: false)
     }
 
-    func reserveHostEdits(_ hosts: [HostConfig], modifiedAt: Date) {
-        let versions = changedVersions(for: hosts, modifiedAt: modifiedAt, reservingEdits: true)
+    func reserveHostEdits(
+        _ hosts: [HostConfig],
+        modifiedAt: Date,
+        snapshotOrder: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder()
+    ) {
+        let versions = changedVersions(for: hosts, modifiedAt: modifiedAt, snapshotOrder: snapshotOrder, reservingEdits: true)
         for version in versions {
             hostEditReservationsByID[version.config.id] = HostEditReservation(version: version)
         }
@@ -251,6 +276,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     private func changedVersions(
         for hosts: [HostConfig],
         modifiedAt: Date,
+        snapshotOrder: CloudSyncHostSnapshotOrder,
         reservingEdits: Bool
     ) -> [CloudSyncHostVersion] {
         let versions: [CloudSyncHostVersion] = hosts.compactMap { host in
@@ -263,19 +289,17 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                 // config still uses its original wire version and queue time.
                 return reservation.version
             }
-            // A queued upload captured before a newer REMOTE edit was
-            // accepted must not overwrite it. Compare accept times, both on
-            // our clock: comparing the remote's `modifiedAt` instead would
-            // drop local edits made *after* the acceptance whenever the
-            // peer's clock runs ahead (its timestamp sits in our future, so
-            // it out-ranks every edit we queue).
-            if let remoteAcceptedAt = remoteAcceptedAtByID[host.id], remoteAcceptedAt > modifiedAt {
+            // A delayed task keeps its snapshot's order even if the local
+            // wall clock moved backward or the peer's wire clock runs ahead.
+            if let acceptedOrder = remoteAcceptedOrderByID[host.id], snapshotOrder.precedes(acceptedOrder) {
                 return nil
             }
             // A later local edit must outrank accepted and queued versions on
             // every peer, even before an earlier upload is acknowledged.
             let uploadModifiedAt = reserveModifiedAt(for: host.id, at: modifiedAt)
-            return CloudSyncHostVersion(config: host, modifiedAt: uploadModifiedAt, queuedAt: modifiedAt)
+            return CloudSyncHostVersion(
+                config: host, modifiedAt: uploadModifiedAt, queuedAt: modifiedAt, snapshotOrder: snapshotOrder
+            )
         }
         if !versions.isEmpty { persist() }
         return versions
@@ -284,6 +308,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     func initialVersions(
         for hosts: [HostConfig],
         capturedAt: Date,
+        snapshotOrder: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder(),
         now: Date = Date()
     ) -> [CloudSyncHostVersion] {
         var versions: [CloudSyncHostVersion] = []
@@ -293,7 +318,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             guard !pendingDeletionIDs.contains(host.id) else { continue }
             // A remote accept after the host snapshot makes that snapshot
             // stale; uploading it with the newer timestamp would regress it.
-            if let acceptedAt = remoteAcceptedAtByID[host.id], acceptedAt > capturedAt {
+            if let acceptedOrder = remoteAcceptedOrderByID[host.id], snapshotOrder.precedes(acceptedOrder) {
                 continue
             }
             if let reservation = hostEditReservationsByID[host.id] {
@@ -302,7 +327,9 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                     // The invalidated reservation must not revive an older
                     // config or reserve a new timestamp for this snapshot.
                     guard configByID[host.id] == host, let stored = modifiedAtByID[host.id] else { continue }
-                    versions.append(CloudSyncHostVersion(config: host, modifiedAt: stored, queuedAt: capturedAt))
+                    versions.append(CloudSyncHostVersion(
+                        config: host, modifiedAt: stored, queuedAt: capturedAt, snapshotOrder: snapshotOrder
+                    ))
                 } else {
                     guard reservation.version.config == host,
                           isNotSuperseded(reservation.version) else { continue }
@@ -318,7 +345,9 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                 modifiedAt = reserveModifiedAt(for: host.id, at: now)
                 reservedVersion = true
             }
-            versions.append(CloudSyncHostVersion(config: host, modifiedAt: modifiedAt, queuedAt: capturedAt))
+            versions.append(CloudSyncHostVersion(
+                config: host, modifiedAt: modifiedAt, queuedAt: capturedAt, snapshotOrder: snapshotOrder
+            ))
         }
         if reservedVersion { persist() }
         return versions
@@ -368,10 +397,6 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         persist()
     }
 
-    private func queuedAt(for version: CloudSyncHostVersion) -> Date {
-        version.queuedAt ?? version.modifiedAt
-    }
-
     private func isNotSuperseded(_ version: CloudSyncHostVersion) -> Bool {
         guard !pendingDeletionIDs.contains(version.config.id) else { return false }
         if let reservation = hostEditReservationsByID[version.config.id] {
@@ -382,8 +407,9 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                 guard reservation.version == version else { return false }
             }
         }
-        guard let remoteAcceptedAt = remoteAcceptedAtByID[version.config.id] else { return true }
-        return remoteAcceptedAt <= queuedAt(for: version)
+        guard let acceptedOrder = remoteAcceptedOrderByID[version.config.id] else { return true }
+        guard let snapshotOrder = version.snapshotOrder else { return false }
+        return !snapshotOrder.precedes(acceptedOrder)
     }
 
     /// Re-checks supersession inside a queued upload worker, just before it
@@ -397,9 +423,8 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     /// acceptance while this upload was in flight, recording the survivors
     /// in one isolated step. Comparing and writing as separate actor calls would let a
     /// remote update land between them and be overwritten by a comparison
-    /// made against stale state. The comparison uses the remote's accept
-    /// time (our clock), never its `modifiedAt`, so a peer running ahead
-    /// cannot make a later local edit look superseded.
+    /// made against stale state. Process-local capture ordering keeps clock
+    /// corrections and peer wire timestamps out of this comparison.
     func recordIfNotSuperseded(_ versions: [CloudSyncHostVersion]) {
         let accepted = versions.filter(isNotSuperseded)
         guard !accepted.isEmpty else { return }
@@ -416,6 +441,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     ) async {
         guard !versions.isEmpty || !deletionIDs.isEmpty else { return }
         let acceptedAt = Date()
+        let acceptedOrder = CloudSyncHostSnapshotOrder()
         let latestAcceptable = acceptedAt.addingTimeInterval(Self.maximumClockSkew)
         for version in versions {
             // Keep the original queue time for in-flight uploads: a remote
@@ -426,7 +452,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                 latestAcceptable: latestAcceptable
             )
             configByID[version.config.id] = version.config
-            remoteAcceptedAtByID[version.config.id] = acceptedAt
+            remoteAcceptedOrderByID[version.config.id] = acceptedOrder
             hostEditReservationsByID[version.config.id]?.isSuperseded = true
         }
         for id in deletionIDs {
@@ -435,7 +461,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             configByID[id] = nil
             // A confirmed deletion supersedes saves queued before it, just
             // like an accepted edit. A later explicit recreation remains valid.
-            remoteAcceptedAtByID[id] = acceptedAt
+            remoteAcceptedOrderByID[id] = acceptedOrder
             hostEditReservationsByID[id]?.isSuperseded = true
             farFutureAnchorsByID[id] = nil
         }
@@ -447,7 +473,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         pendingDeletionIDs.remove(id)
         modifiedAtByID[id] = nil
         configByID[id] = nil
-        remoteAcceptedAtByID[id] = Date()
+        remoteAcceptedOrderByID[id] = CloudSyncHostSnapshotOrder()
         hostEditReservationsByID[id]?.isSuperseded = true
         farFutureAnchorsByID[id] = nil
         persist()
@@ -812,6 +838,11 @@ public actor PingScopeCloudSyncService {
     private var sampleDeletionRetryGeneration: UInt = 0
     private var sampleDeletionConsecutiveRetryCount = 0
 
+    /// A scan is settled only after both its worker and any continuation end.
+    var isSampleDrainIdle: Bool {
+        drainTask == nil && retryTask == nil && accumulationTask == nil
+    }
+
     public init(
         historyStore: any PingHistoryStore,
         hostStore: any SharedHostStoring
@@ -957,10 +988,11 @@ public actor PingScopeCloudSyncService {
         let pendingDeletionIDs = await versions.pendingDeletions()
         guard isCurrentLifecycle(transition) else { return }
         let snapshotAt = Date()
+        let snapshotOrder = CloudSyncHostSnapshotOrder()
         let reconciledHosts = (hostStore.load().state?.hosts ?? hosts).filter {
             !pendingDeletionIDs.contains($0.id)
         }
-        await uploadInitialHosts(reconciledHosts, capturedAt: snapshotAt)
+        await uploadInitialHosts(reconciledHosts, capturedAt: snapshotAt, snapshotOrder: snapshotOrder)
         guard isCurrentLifecycle(transition) else { return }
         _ = await flushSampleDrain()
         guard isCurrentLifecycle(transition) else { return }
@@ -978,10 +1010,11 @@ public actor PingScopeCloudSyncService {
         let pendingDeletionIDs = await versions.pendingDeletions()
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
         let snapshotAt = Date()
+        let snapshotOrder = CloudSyncHostSnapshotOrder()
         let hosts = (hostStore.load().state?.hosts ?? requestedHosts).filter {
             !pendingDeletionIDs.contains($0.id)
         }
-        await uploadInitialHosts(hosts, capturedAt: snapshotAt)
+        await uploadInitialHosts(hosts, capturedAt: snapshotAt, snapshotOrder: snapshotOrder)
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
         _ = await flushSampleDrain()
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
@@ -1047,14 +1080,25 @@ public actor PingScopeCloudSyncService {
 
     /// Persist local edit timestamp floors before waiting for an earlier upload.
     /// Uploading rechecks the current versions; reservation neither sends nor
-    /// acknowledges records.
-    public func reserveHostEdits(_ hosts: [HostConfig], modifiedAt: Date) async {
-        await versions.reserveHostEdits(hosts, modifiedAt: modifiedAt)
+    /// acknowledges records. Capture snapshotOrder with the hosts, before
+    /// queuing asynchronous work, and reuse it for the corresponding upload.
+    public func reserveHostEdits(
+        _ hosts: [HostConfig],
+        modifiedAt: Date,
+        snapshotOrder: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder()
+    ) async {
+        await versions.reserveHostEdits(hosts, modifiedAt: modifiedAt, snapshotOrder: snapshotOrder)
     }
 
     @discardableResult
-    public func uploadHosts(_ hosts: [HostConfig], modifiedAt: Date = Date()) async -> Bool {
-        let changedVersions = await versions.changedVersions(for: hosts, modifiedAt: modifiedAt)
+    public func uploadHosts(
+        _ hosts: [HostConfig],
+        modifiedAt: Date = Date(),
+        snapshotOrder: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder()
+    ) async -> Bool {
+        let changedVersions = await versions.changedVersions(
+            for: hosts, modifiedAt: modifiedAt, snapshotOrder: snapshotOrder
+        )
         guard !changedVersions.isEmpty else { return true }
         let confirmation = try? await coordinator.uploadWithConfirmation(
             samples: [],
@@ -1068,8 +1112,12 @@ public actor PingScopeCloudSyncService {
         return confirmation.allRecordsConfirmed
     }
 
-    private func uploadInitialHosts(_ hosts: [HostConfig], capturedAt: Date) async {
-        let initialVersions = await versions.initialVersions(for: hosts, capturedAt: capturedAt)
+    private func uploadInitialHosts(
+        _ hosts: [HostConfig], capturedAt: Date, snapshotOrder: CloudSyncHostSnapshotOrder
+    ) async {
+        let initialVersions = await versions.initialVersions(
+            for: hosts, capturedAt: capturedAt, snapshotOrder: snapshotOrder
+        )
         guard !initialVersions.isEmpty else { return }
         let confirmation = try? await coordinator.uploadWithConfirmation(
             samples: [],
@@ -1812,8 +1860,8 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
         }
     }
 
-    public func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] {
-        await destination.sampleIDs(olderThan: cutoff, limit: limit)
+    public func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] {
+        try await destination.sampleIDs(olderThan: cutoff, limit: limit)
     }
 
     public func unsyncedSamples(limit: Int) async throws -> [PingResult] {
@@ -1883,10 +1931,10 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
         var previousIDs: [UUID]?
         var mirrorFailed = false
         while true {
-            let ids = await destination.sampleIDs(olderThan: cutoff, limit: 1_000)
-            guard !ids.isEmpty, ids != previousIDs else { break }
-            previousIDs = ids
             do {
+                let ids = try await destination.sampleIDs(olderThan: cutoff, limit: 1_000)
+                guard !ids.isEmpty, ids != previousIDs else { break }
+                previousIDs = ids
                 try await deleteLocallyAndQueue(ids: ids)
             } catch {
                 mirrorFailed = true
@@ -1894,7 +1942,7 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
             }
         }
         // Do not delete locally through the fallback when the mirrored
-        // delete failed: those rows still need their CloudKit tombstones.
+        // read or delete failed: those rows still need their CloudKit tombstones.
         if !mirrorFailed {
             await destination.prune(olderThan: cutoff)
         }

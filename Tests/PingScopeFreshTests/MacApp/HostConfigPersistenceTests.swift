@@ -3,6 +3,49 @@ import XCTest
 import PingScopeCore
 
 final class HostConfigPersistenceTests: XCTestCase {
+    @MainActor
+    func testDeletingLastHostAfterFailedUploadStillQueuesEmptySnapshot() async throws {
+        let suite = "MacFailedUploadLastDeletion.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = HostConfig(id: UUID(), displayName: "Edge", address: "edge.example")
+        let sharedStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        try sharedStore.save(SharedHostStoreState(hosts: [host], primaryHostID: host.id))
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host], primaryHostID: host.id),
+            scheduler: MeasurementScheduler(probeFactory: DefaultProbeFactory())
+        )
+        let uploads = MacHostUploadRecorder()
+        let model = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            runtimeOverride: runtime,
+            historyDatabaseURL: directory.appendingPathComponent("History.sqlite"),
+            cloudHostUploadObserver: uploads.record
+        )
+
+        model.loadDraft(from: host)
+        model.draftNotificationPolicy = .muted
+        model.addDraftHost()
+        await model.waitForHostMutationCommits()
+        // Sync is disabled in this isolated suite, so this completes the
+        // failed upload and its cache invalidation without a cloud request.
+        await model.waitForCloudHostUploads()
+        var edited = host
+        edited.notifications = .muted
+        XCTAssertEqual(uploads.values(), [[edited]])
+
+        model.deleteHost(host.id)
+        await model.waitForHostMutationCommits()
+        await model.waitForCloudHostUploads()
+
+        XCTAssertEqual(model.snapshot.hosts, [])
+        XCTAssertEqual(sharedStore.load().state?.hosts, [])
+        XCTAssertEqual(uploads.values(), [[edited], []], "The deletion must reach the tombstone/upload queue")
+    }
+
     func testMacPersistenceMigratesLegacyHostsToSharedStoreOnSuccessfulPersist() throws {
         let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

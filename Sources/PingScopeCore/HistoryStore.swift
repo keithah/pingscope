@@ -131,7 +131,9 @@ public protocol PingHistoryStore: Sendable {
     /// Sync layers use this to propagate prune to CloudKit (deleteAll is
     /// intentionally local-only — see CloudSyncingHistoryStore); the
     /// default implementation returns [] for stores that cannot enumerate.
-    func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID]
+    /// Supported enumeration throws on failure so a mirrored prune can retain
+    /// rows instead of treating a failed read as the end of its deletion set.
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID]
     func prune(olderThan cutoff: Date) async
     func deleteAll() async
 }
@@ -163,7 +165,7 @@ public extension PingHistoryStore {
 
     func deleteSamples(ids: [UUID]) async throws {}
 
-    func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] { [] }
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] { [] }
 
     func unsyncedSamples(limit: Int) async throws -> [PingResult] { [] }
 
@@ -414,8 +416,8 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
         try await worker.exportSamples(host: host, since: since, format: format, to: url)
     }
 
-    public func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] {
-        await worker.sampleIDs(olderThan: cutoff, limit: limit)
+    public func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] {
+        try await worker.sampleIDs(olderThan: cutoff, limit: limit)
     }
 
     /// Installs the handler fired after append-driven retention pruning
@@ -831,7 +833,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] {
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] {
         guard limit > 0 else { return [] }
         do {
             return try await performWithSQLiteRetry {
@@ -857,7 +859,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             }
         } catch {
             logger?("history sampleID query failed: \(error)")
-            return []
+            throw error
         }
     }
 

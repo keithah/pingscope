@@ -4813,6 +4813,119 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(currentSession?.endReason)
     }
 
+    func testIOSAllHostsCoordinatorEndsRunWhenCommittedReconciliationHasNoMeasurableHosts() async throws {
+        let host = HostConfig(displayName: "Only host", address: "only.example")
+        var disabled = host
+        disabled.isEnabled = false
+        var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        encoded["method"] = "future-datagram-v2"
+        let unsupported = try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: encoded))
+        let scenarios: [(String, [HostConfig])] = [
+            ("removed", []), ("disabled", [disabled]), ("unsupported", [unsupported])
+        ]
+        for (name, hostsAfterEdit) in scenarios {
+            let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 45_000))
+            let factory = RecordingIOSAllHostsControllerFactory(includesSessionState: true)
+            let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+            addTeardownBlock { await coordinator.stop() }
+            await coordinator.reconcile(hosts: [host])
+            await coordinator.start(duration: .continuous)
+            let queuedInputValue = await coordinator.widgetSnapshotInput()
+            let queuedInput = try XCTUnwrap(queuedInputValue)
+            clock.advance(by: .seconds(12))
+            await coordinator.reconcile(hosts: hostsAfterEdit)
+
+            let session = await coordinator.session()
+            let widgetInputValue = await coordinator.widgetSnapshotInput(reusing: queuedInput)
+            let widgetInput = try XCTUnwrap(widgetInputValue)
+            let stopped = await factory.stoppedAndFlushedHostIDs
+            XCTAssertEqual(stopped, [host.id], name)
+            XCTAssertEqual(session?.endReason, .completed, name)
+            XCTAssertEqual(session?.endedAt, clock.currentDate, name)
+            XCTAssertEqual(session?.isActive(at: clock.currentDate), false, name)
+            XCTAssertEqual(widgetInput.session, session, name)
+            XCTAssertTrue(widgetInput.snapshots.isEmpty, name)
+
+            await coordinator.reconcile(hosts: [host])
+            let startsAfterReadd = await factory.startCount
+            let sessionAfterReadd = await coordinator.session()
+            XCTAssertEqual(startsAfterReadd, 1, "re-adding after a committed empty topology needs an explicit Start: \(name)")
+            XCTAssertEqual(sessionAfterReadd, session, name)
+            clock.advance(by: .seconds(1))
+            await coordinator.start(duration: .continuous)
+            let startsAfterExplicitStart = await factory.startCount
+            let restartedSession = await coordinator.session()
+            XCTAssertEqual(startsAfterExplicitStart, 2, name)
+            XCTAssertEqual(restartedSession?.startedAt, clock.currentDate, name)
+            XCTAssertEqual(restartedSession?.isActive(at: clock.currentDate), true, name)
+        }
+    }
+
+    func testIOSAllHostsCoordinatorEmptyReconciliationPreservesIdleAndEndedStates() async {
+        let host = HostConfig(displayName: "Only host", address: "only.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 45_100))
+        let factory = RecordingIOSAllHostsControllerFactory()
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        await coordinator.reconcile(hosts: [])
+        let idle = await coordinator.session()
+        XCTAssertNil(idle)
+        await coordinator.start(duration: .continuous)
+        let emptyStart = await coordinator.session()
+        XCTAssertEqual(emptyStart?.endReason, .completed)
+        XCTAssertEqual(emptyStart?.endedAt, clock.currentDate)
+
+        await coordinator.reconcile(hosts: [host])
+        let startsAfterAdding = await factory.startCount
+        XCTAssertEqual(startsAfterAdding, 0, "adding a host cannot revive a completed zero-host Start")
+        await coordinator.start(duration: .continuous)
+        await coordinator.stop(reason: .backgroundRuntimeExpired)
+        let explicitlyEnded = await coordinator.session()
+        clock.advance(by: .seconds(10))
+        await coordinator.reconcile(hosts: [])
+        let afterEmptyCommit = await coordinator.session()
+        XCTAssertEqual(afterEmptyCommit, explicitlyEnded, "an empty topology must preserve an existing end reason and time")
+    }
+
+    @MainActor
+    func testIOSAllHostsCoordinatorSupersededEmptyReconciliationPreservesActiveRun() async throws {
+        let host = HostConfig(displayName: "Only host", address: "only.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 45_200))
+        let gate = IOSAllHostsStopGate()
+        let factory = RecordingIOSAllHostsControllerFactory(stopGate: gate, includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let originalSession = await coordinator.session()
+        var isCurrent = true
+        let finished = XCTestExpectation(description: "Superseded empty reconciliation finishes")
+        let cleanupFinished = XCTestExpectation(description: "Empty reconciliation finishes after cleanup")
+        let reconciliation = Task { @MainActor in
+            let committed = await coordinator.reconcileIfCurrent(hosts: [], isCurrent: { isCurrent })
+            XCTAssertFalse(committed)
+            finished.fulfill()
+            cleanupFinished.fulfill()
+        }
+        defer { reconciliation.cancel() }
+        addTeardownBlock {
+            await gate.release()
+            let completion = await XCTWaiter.fulfillment(of: [cleanupFinished], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+            if completion == .completed { await coordinator.stop() }
+        }
+        try await gate.waitForStop(timeout: .seconds(1))
+        isCurrent = false
+        await gate.release()
+        let completion = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+        XCTAssertEqual(completion, .completed)
+        let session = await coordinator.session()
+        let snapshots = await coordinator.orderedSnapshots()
+        let isRunning = await factory.isRunning(controllerToken: 1)
+        XCTAssertEqual(session, originalSession)
+        XCTAssertEqual(session?.isActive(at: clock.currentDate), true)
+        XCTAssertEqual(snapshots.map(\.host.id), [host.id])
+        XCTAssertTrue(isRunning)
+    }
+
     func testIOSAllHostsCoordinatorStopsEveryActiveControllerWithOneReason() async {
         let hostA = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
         let hostB = HostConfig(id: UUID(), displayName: "Google", address: "8.8.8.8")
@@ -5069,16 +5182,23 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory)
 
         await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let originalSession = await coordinator.session()
         await coordinator.reconcile(hosts: [editedHost])
 
         let createdControllerTokens = await factory.createdControllerTokens
         let stoppedControllerTokens = await factory.stoppedControllerTokens
         let stoppedHostIDs = await factory.stoppedAndFlushedHostIDs
         let orderedSnapshots = await coordinator.orderedSnapshots()
+        let replacementSession = await coordinator.session()
+        let starts = await factory.startedHostIDs
         XCTAssertEqual(createdControllerTokens, [1, 2])
         XCTAssertEqual(stoppedControllerTokens, [1])
         XCTAssertEqual(stoppedHostIDs, [host.id])
         XCTAssertEqual(orderedSnapshots.first?.host.address, editedHost.address)
+        XCTAssertEqual(replacementSession, originalSession, "an internal empty controller set during replacement is not a committed empty topology")
+        XCTAssertEqual(starts, [host.id, host.id])
+        await coordinator.stop()
     }
 
     func testIOSAllHostsCoordinatorFansOutSameHistoryEnricherToInitialAndReplacementControllers() async throws {
@@ -5226,11 +5346,12 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
 
     func testIOSAllHostsWidgetInputRefreshesQueuedRowsAfterControllerReadd() async throws {
         let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let peer = HostConfig(displayName: "Surviving host", address: "peer.example")
         let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 60_200))
         let factory = RecordingIOSAllHostsControllerFactory(includesSessionState: true)
         let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
         addTeardownBlock { await coordinator.stop() }
-        await coordinator.reconcile(hosts: [host])
+        await coordinator.reconcile(hosts: [host, peer])
         await coordinator.start(duration: .continuous)
         let oldSample = PingResult.success(
             hostID: host.id, latency: .milliseconds(90), timestamp: clock.currentDate
@@ -5241,8 +5362,8 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
 
         // The aggregate run and endpoint stay the same, but the controller's
         // lifetime changed while the widget write waited in the app queue.
-        await coordinator.reconcile(hosts: [])
-        await coordinator.reconcile(hosts: [host])
+        await coordinator.reconcile(hosts: [peer])
+        await coordinator.reconcile(hosts: [host, peer])
         let currentSample = PingResult.success(
             hostID: host.id, latency: .milliseconds(25), timestamp: clock.currentDate
         ).withHostMetadata(from: host)
@@ -5252,7 +5373,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         let refreshed = try XCTUnwrap(refreshedInput)
         let readsAfterRefresh = await factory.snapshotCount
         let controllerTokens = await factory.createdControllerTokens
-        XCTAssertEqual(controllerTokens, [1, 2])
+        XCTAssertEqual(controllerTokens, [1, 2, 3])
         XCTAssertEqual(refreshed.session, queued.session)
         XCTAssertGreaterThan(readsAfterRefresh, readsBeforeRefresh)
         XCTAssertEqual(refreshed.snapshots.first?.series.samples.map(\.id), [currentSample.id])
@@ -6092,6 +6213,15 @@ private actor IOSAllHostsStopGate {
             await withCheckedContinuation { continuation in
                 stopWaiters.append(continuation)
             }
+        }
+    }
+
+    func waitForStop(timeout: Duration) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while !stopRecorded {
+            guard clock.now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 

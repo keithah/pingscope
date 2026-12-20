@@ -521,6 +521,76 @@ final class IOSNotificationEngineTests: XCTestCase {
         }
     }
 
+    func testDistinctCompletedLatencyStreakSurvivesPendingDeliveryWithoutDuplicates() async throws {
+        for cooldown in [Duration.zero, .seconds(300)] {
+            let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+            let host = makeHost()
+            let engine = PingScopeIOSNotificationEngine(
+                center: center,
+                rules: NotificationRuleSet(
+                    cooldown: cooldown, alertTypes: [.highLatency],
+                    latencyThreshold: .milliseconds(100), highLatencyConsecutiveSamples: 3
+                ),
+                hosts: [host]
+            )
+            let start = Date(timeIntervalSince1970: 4_175)
+            func result(_ offset: TimeInterval, slow: Bool = true) -> PingResult {
+                .success(
+                    hostID: host.id, latency: .milliseconds(slow ? 500 : 10),
+                    timestamp: start.addingTimeInterval(offset)
+                )
+            }
+            await engine.ingest(result(0), previousStatus: .healthy, currentStatus: .degraded)
+            await engine.ingest(result(1), previousStatus: .degraded, currentStatus: .degraded)
+            let candidateResult = result(2)
+            let finished = XCTestExpectation(description: "First streak delivery finishes")
+            let cleanupFinished = XCTestExpectation(description: "First streak delivery finishes after cleanup")
+            let first = Task {
+                await engine.ingest(candidateResult, previousStatus: .degraded, currentStatus: .degraded)
+                finished.fulfill()
+                cleanupFinished.fulfill()
+            }
+            defer { first.cancel() }
+            addTeardownBlock {
+                await center.releaseSchedule()
+                let completion = await XCTWaiter.fulfillment(of: [cleanupFinished], timeout: 1)
+                XCTAssertEqual(completion, .completed)
+            }
+            try await center.waitForScheduleStart()
+            await engine.ingest(result(3), previousStatus: .degraded, currentStatus: .degraded)
+            await engine.ingest(result(4), previousStatus: .degraded, currentStatus: .degraded)
+            let sameStreakAttempts = await center.scheduleAttemptCount()
+            XCTAssertEqual(sameStreakAttempts, 1, "extra samples from the pending streak are duplicates")
+
+            await engine.ingest(result(5, slow: false), previousStatus: .degraded, currentStatus: .healthy)
+            for offset in [6.0, 7.0, 8.0] {
+                await engine.ingest(result(offset), previousStatus: .healthy, currentStatus: .degraded)
+            }
+            // Finish the new streak before the first schedule returns. No later
+            // slow sample can reconstruct this already-qualified transition.
+            await engine.ingest(result(9, slow: false), previousStatus: .degraded, currentStatus: .healthy)
+            await center.releaseSchedule()
+            guard await XCTWaiter.fulfillment(of: [finished], timeout: 1) == .completed else {
+                throw ControlledNotificationError.scheduleStartTimedOut
+            }
+            let delivered = await center.recordedRequests()
+            XCTAssertEqual(delivered.map(\.title), ["High latency on Test Host", "High latency on Test Host"])
+
+            if cooldown > .zero {
+                // The second delivery completed first at t=8. The older t=2
+                // completion must not rewind that committed cooldown.
+                for offset in [303.0, 304.0, 305.0] {
+                    await engine.ingest(result(offset), previousStatus: .healthy, currentStatus: .degraded)
+                }
+                let beforeCurrentCooldown = await center.recordedRequests()
+                XCTAssertEqual(beforeCurrentCooldown.count, 2)
+                await engine.ingest(result(308), previousStatus: .degraded, currentStatus: .degraded)
+                let atCurrentCooldown = await center.recordedRequests()
+                XCTAssertEqual(atCurrentCooldown.count, 3)
+            }
+        }
+    }
+
     func testRemovedAndReaddedHostDoesNotInheritInflightScheduleCooldown() async throws {
         let scenarios: [(name: String, removesHost: Bool, startsWithPeer: Bool, endsWithPeer: Bool, includesAllHosts: Bool)] = [
             ("removed and readded host", true, false, false, false),

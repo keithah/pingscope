@@ -44,11 +44,14 @@ extension PingScopeModel {
         return names
     }
 
-    private final class WiFiLocationAuthorizationDelegate: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
-        var onAuthorized: (@Sendable () -> Void)?
+    @MainActor
+    private final class WiFiLocationAuthorizationDelegate: NSObject, CLLocationManagerDelegate {
+        var onAuthorizationChange: (@Sendable () -> Void)?
 
         nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-            onAuthorized?()
+            Task { @MainActor [weak self] in
+                self?.onAuthorizationChange?()
+            }
         }
     }
 
@@ -67,7 +70,7 @@ extension PingScopeModel {
     }()
 
     static func installWiFiAuthorizationHandler(_ handler: @escaping @Sendable () -> Void) {
-        wifiLocationDelegate.onAuthorized = handler
+        wifiLocationDelegate.onAuthorizationChange = handler
     }
 
     static func wifiNameAccessStatus() -> WiFiNameAccessStatus {

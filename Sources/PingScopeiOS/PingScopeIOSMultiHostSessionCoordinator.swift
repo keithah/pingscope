@@ -662,6 +662,11 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
 
         guard await isStillCurrent() else { return await rollbackIfNeeded() }
         orderedHostIDs = enabledHosts.map(\.id)
+        if orderedHostIDs.isEmpty, let session = aggregateSession, session.endedAt == nil {
+            // Only a committed empty topology ends the run. Replacement and
+            // rollback may temporarily remove controllers before restoring them.
+            aggregateSession = session.ending(at: reconciledAt, reason: .completed)
+        }
         publishVisibleTopology()
         return true
     }

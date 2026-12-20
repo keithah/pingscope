@@ -223,8 +223,8 @@ public struct NetworkCapturedHistoryStore: PingHistoryStore {
         try await destination.exportSamples(host: host, since: since, format: format, to: url)
     }
 
-    public func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] {
-        await destination.sampleIDs(olderThan: cutoff, limit: limit)
+    public func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] {
+        try await destination.sampleIDs(olderThan: cutoff, limit: limit)
     }
 
     public func prune(olderThan cutoff: Date) async {

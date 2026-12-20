@@ -1,5 +1,6 @@
 import CloudKit
 import Foundation
+import SQLite3
 import XCTest
 import PingScopeCore
 @testable import PingScopeCloudSync
@@ -142,7 +143,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             XCTAssertTrue(sleeper.releaseNext())
         }
         try await waitForDrain { await history.acknowledgedIDs().contains(healthy.id) }
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitForDrain { await service.isSampleDrainIdle }
 
         let batches = await boundary.sampleBatches()
         let pending = await history.unsyncedIDs()
@@ -170,7 +171,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             try await waitForDrain { sleeper.backoffDelays().count == count }
             XCTAssertTrue(sleeper.releaseNext())
         }
-        try await Task.sleep(for: .milliseconds(20))
+        try await waitForDrain { await service.isSampleDrainIdle }
 
         let batches = await boundary.sampleBatches()
         let pending = await history.unsyncedIDs()
@@ -577,6 +578,60 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         let recoveredBatches = await boundary.deletionBatches()
         XCTAssertEqual(recoveredBatches.dropFirst().map(\.count), [200, 200, 101])
         XCTAssertEqual(Set(recoveredBatches.dropFirst().flatMap { $0 }), Set(ids))
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testMirroredPruneRetainsSQLiteRowsWhenEnumerationFailsThenStorageRecovers() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("History.sqlite")
+        let recovery = PruneEnumerationRecovery(url: url)
+        let history = SQLiteHistoryStore(url: url, logger: { recovery.record($0) })
+        let now = Date()
+        let expired = PingResult.success(
+            hostID: UUID(), latency: .milliseconds(1), timestamp: now.addingTimeInterval(-100)
+        )
+        let recent = PingResult.success(hostID: expired.hostID, latency: .milliseconds(2), timestamp: now)
+        try await history.appendAndWait([expired, recent])
+        let suite = "CloudSyncPruneReadFailure.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
+        let service = PingScopeCloudSyncService(
+            historyStore: history, hostStore: DrainHardeningHostStore(hosts: []),
+            boundary: DrainHardeningBoundary(), recordBuilder: DefaultCloudSyncRecordBuilder(),
+            registrySuiteName: suite
+        )
+        registerCleanup(for: service)
+        let wrapper = CloudSyncingHistoryStore(destination: history, service: service)
+        // Exercise the supported wrapper composition without a separate
+        // retention handler. The logger repairs the failed SQLite read before
+        // an unmirrored fallback could successfully delete the remaining rows.
+        try executeDrainHistorySQL("ALTER TABLE ping_samples RENAME TO hidden_ping_samples;", at: url)
+        await wrapper.prune(olderThan: now.addingTimeInterval(-10))
+
+        XCTAssertEqual(recovery.failureCount, 1)
+        XCTAssertNil(recovery.repairError)
+        let retained = await history.samples(hostID: expired.hostID, since: .distantPast, limit: 10)
+        let pendingAfterFailure = try await history.pendingSampleDeletions()
+        XCTAssertEqual(Set(retained.map(\.id)), [expired.id, recent.id])
+        XCTAssertTrue(pendingAfterFailure.isEmpty, "failed enumeration must leave the local rows retryable")
+
+        await wrapper.prune(olderThan: now.addingTimeInterval(-10))
+        let afterRetry = await history.samples(hostID: expired.hostID, since: .distantPast, limit: 10)
+        let pendingAfterRetry = try await history.pendingSampleDeletions()
+        XCTAssertEqual(afterRetry.map(\.id), [recent.id])
+        XCTAssertEqual(pendingAfterRetry, [expired.id], "the recovered read must queue the exact deletion")
+    }
+
+    func testMirroredPruneKeepsFallbackForStoresWithoutEnumeration() async throws {
+        let history = DrainHardeningOutbox()
+        let service = makeService(history: history, boundary: DrainHardeningBoundary())
+        await service.setEnabled(true, hosts: [])
+        // This lightweight store uses PingHistoryStore's default sampleIDs.
+        await CloudSyncingHistoryStore(destination: history, service: service).prune(olderThan: Date())
+        let pruneCount = await history.pruneCount()
+        XCTAssertEqual(pruneCount, 1)
         await service.setEnabled(false, hosts: [])
     }
 
@@ -1499,6 +1554,7 @@ private actor DrainHardeningOutbox: PingHistoryStore, PendingSampleDeletionStori
     private var insertionOrder: [UUID] = []
     private var deletionIDs: Set<UUID> = []
     private var remainingDeletionConfirmationFailures = 0
+    private var fallbackPrunes = 0
 
     func pendingSampleDeletions() async throws -> Set<UUID> { deletionIDs }
     func markPendingSampleDeletions(_ ids: [UUID]) async { deletionIDs.formUnion(ids) }
@@ -1545,11 +1601,12 @@ private actor DrainHardeningOutbox: PingHistoryStore, PendingSampleDeletionStori
     }
     func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
     func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
-    func prune(olderThan cutoff: Date) async {}
+    func prune(olderThan cutoff: Date) async { fallbackPrunes += 1 }
     func deleteAll() async {}
 
     func unsyncedIDs() -> [UUID] { order }
     func acknowledgedIDs() -> [UUID] { acknowledged }
+    func pruneCount() -> Int { fallbackPrunes }
     func failNextMarkAttempts(_ count: Int) { remainingMarkFailures = count }
     func markAttemptCount() -> Int { markAttempts }
     func setNextUnsyncedReadHook(_ hook: @escaping @Sendable () async -> Void) { nextUnsyncedReadHook = hook }
@@ -1943,4 +2000,44 @@ private func waitForCloudCompletion(_ expectations: [XCTestExpectation]) async t
 
 private enum DrainHardeningWaitError: Error {
     case timedOut
+}
+
+private final class PruneEnumerationRecovery: @unchecked Sendable {
+    private let lock = NSLock()
+    private let url: URL
+    private var failures = 0
+    private var error: String?
+
+    init(url: URL) { self.url = url }
+
+    func record(_ message: String) {
+        guard message.hasPrefix("history sampleID query failed:") else { return }
+        lock.withLock {
+            failures += 1
+            do {
+                try executeDrainHistorySQL("ALTER TABLE hidden_ping_samples RENAME TO ping_samples;", at: url)
+            } catch {
+                self.error = String(describing: error)
+            }
+        }
+    }
+
+    var failureCount: Int { lock.withLock { failures } }
+    var repairError: String? { lock.withLock { error } }
+}
+
+private func executeDrainHistorySQL(_ sql: String, at url: URL) throws {
+    var database: OpaquePointer?
+    let opened = sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READWRITE, nil)
+    defer { if let database { sqlite3_close(database) } }
+    guard opened == SQLITE_OK, let database else {
+        throw DrainHistorySQLError.failed("opening SQLite history: \(opened)")
+    }
+    guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else {
+        throw DrainHistorySQLError.failed(String(cString: sqlite3_errmsg(database)))
+    }
+}
+
+private enum DrainHistorySQLError: Error {
+    case failed(String)
 }

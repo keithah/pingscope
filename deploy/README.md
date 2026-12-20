@@ -68,7 +68,7 @@ scripts/appcast.sh \
 scripts/release-github.sh --version 0.1.2 --release-notes RELEASE_NOTES.md
 ```
 
-The release driver checks GitHub auth, the notary profile, the Developer ID Application certificate, and the Sparkle private key before publishing. It uploads the DMG and checksums to GitHub Releases, then publishes the Sparkle appcast, DMG, and release notes to GitHub Pages so non-App-Store updates stay reachable if the source repo is later made private.
+The release driver checks GitHub auth, the notary profile, the Developer ID Application certificate, and the Sparkle private key before publishing. It uploads the DMG and checksums to GitHub Releases, then publishes the Sparkle appcast, DMG, release notes, and a plain-text copy of the canonical `PRIVACY.md` to GitHub Pages so non-App-Store updates and the privacy policy stay reachable if the source repo is later made private.
 
 ## Notes
 

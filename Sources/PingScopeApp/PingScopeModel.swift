@@ -333,6 +333,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     init(
         cloudSyncDefaultsSuiteName: String?,
         runtimeOverride: PingRuntime? = nil,
+        historyDatabaseURL: URL? = nil,
         acceptedHostReconciliationGate: @escaping @Sendable () async -> Void = {},
         cloudHostUploadObserver: @escaping @Sendable ([HostConfig]) -> Void = { _ in }
     ) {
@@ -357,7 +358,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         let cloudSyncService: PingScopeCloudSyncService?
         do {
             let sqliteHistoryStore = try SQLiteHistoryStore(
-                url: UITestingEnvironment.historyDatabaseURL(),
+                url: historyDatabaseURL ?? UITestingEnvironment.historyDatabaseURL(),
                 retention: Self.historyRetention,
                 logger: { message in
                     DebugLog.write(message)
@@ -1247,8 +1248,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         guard let cloudSyncService else { return }
         let persistedHosts = persistedState.hosts
         let hostsByID = Dictionary(uniqueKeysWithValues: persistedHosts.map { ($0.id, $0) })
-        guard hostsByID != lastCloudSyncHostsByID else { return }
         let currentIDs = Set(persistedHosts.map(\.id))
+        guard hostsByID != lastCloudSyncHostsByID || currentIDs != lastCloudSyncHostIDs else { return }
         let deletedIDs = lastCloudSyncHostIDs.subtracting(currentIDs)
         cloudHostUploadObserver(persistedHosts)
         // Advance caches synchronously at queue time (the dedupe guard must
@@ -1266,6 +1267,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // upload must not mint a fresh timestamp that beats a remote edit
         // accepted while it waited (the registry also guards on this).
         let uploadModifiedAt = Date()
+        let uploadSnapshotOrder = CloudSyncHostSnapshotOrder()
         let previousReservationTask = cloudHostReservationTask
         let reservation = Task { @MainActor in
             // Separate actor hops are not FIFO; preserve local save order
@@ -1273,7 +1275,11 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             await previousReservationTask?.value
             // Reserve the durable edit before waiting for earlier network
             // work; startup fetches must see its floor after a quit.
-            await cloudSyncService.reserveHostEdits(persistedHosts, modifiedAt: uploadModifiedAt)
+            await cloudSyncService.reserveHostEdits(
+                persistedHosts,
+                modifiedAt: uploadModifiedAt,
+                snapshotOrder: uploadSnapshotOrder
+            )
         }
         cloudHostReservationTask = reservation
         cloudHostUploadTask = Task { @MainActor in
@@ -1286,7 +1292,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             await previousUploadTask?.value
             let uploaded = await cloudSyncService.uploadHosts(
                 persistedHosts,
-                modifiedAt: uploadModifiedAt
+                modifiedAt: uploadModifiedAt,
+                snapshotOrder: uploadSnapshotOrder
             )
             if !uploaded,
                lastCloudSyncHostIDs == currentIDs,
@@ -1353,6 +1360,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     func waitForHostMutationCommits() async {
         await hostMutationCommits.waitForIdle()
+    }
+
+    func waitForCloudHostUploads() async {
+        await cloudHostUploadTask?.value
     }
 
     func performAutomaticHostMutation(

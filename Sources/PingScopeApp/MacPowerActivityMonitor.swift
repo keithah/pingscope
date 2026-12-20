@@ -24,7 +24,6 @@ final class MacPowerActivityMonitor {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
-        seedInitialScreenState()
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(screenDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(screenDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
@@ -32,6 +31,8 @@ final class MacPowerActivityMonitor {
         let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(self, selector: #selector(screenDidLock), name: .init("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(screenDidUnlock), name: .init("com.apple.screenIsUnlocked"), object: nil)
+
+        seedInitialScreenState()
 
         NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged), name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
@@ -67,7 +68,7 @@ final class MacPowerActivityMonitor {
         report()
     }
 
-    /// Seed from current state before listening: a menu-bar agent launched
+    /// Seed current state after registering observers: a menu-bar agent launched
     /// via LoginItem while the screen is already locked/asleep otherwise
     /// reports UI-obscured=false (full cadence) until the next transition.
     private func seedInitialScreenState() {

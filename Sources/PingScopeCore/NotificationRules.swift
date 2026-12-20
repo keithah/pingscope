@@ -313,7 +313,8 @@ public struct AlertDecisionEngine: Sendable {
         public let type: AlertType
         public let hostID: UUID
         public let date: Date
-        fileprivate let highLatencyStreakID: UUID?
+        /// Distinguishes qualifying streaks while an earlier delivery is pending.
+        public let highLatencyStreakID: UUID?
         fileprivate let highLatencySampleCount: Int
     }
 
@@ -384,7 +385,10 @@ public struct AlertDecisionEngine: Sendable {
     /// cooldown for a suppressed alert silently swallows the next real one
     /// inside the window.
     public mutating func commit(_ candidate: TransitionAlertCandidate) {
-        lastSentAt[CooldownKey(type: candidate.type, hostID: candidate.hostID)] = candidate.date
+        let key = CooldownKey(type: candidate.type, hostID: candidate.hostID)
+        // Async deliveries can finish out of order. An older completion must
+        // not shorten the cooldown established by a newer delivered alert.
+        lastSentAt[key] = max(lastSentAt[key] ?? candidate.date, candidate.date)
         if candidate.type == .highLatency,
            var streak = highLatencyStreaks[candidate.hostID],
            streak.id == candidate.highLatencyStreakID {

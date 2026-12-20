@@ -92,6 +92,12 @@ public enum PingScopeIOSNotificationRuleSource {
 /// Converts the same result/status transitions used by the live monitor UI into
 /// Core alert decisions, then schedules only decisions allowed by iOS consent.
 public actor PingScopeIOSNotificationEngine {
+    private struct PendingScheduleKey: Hashable, Sendable {
+        let hostLifetime: UUID
+        let type: AlertType
+        let highLatencyStreakID: UUID?
+    }
+
     private let center: any PingScopeIOSNotificationScheduling
     private var decisionEngine: AlertDecisionEngine
     private var hosts: [HostConfig]
@@ -103,7 +109,7 @@ public actor PingScopeIOSNotificationEngine {
     /// Decisions with a schedule currently in flight. Commit happens after
     /// scheduling, so an overlapping ingest could otherwise generate and
     /// schedule the same transition twice before the first commits.
-    private var pendingScheduleKeys: Set<String> = []
+    private var pendingScheduleKeys: Set<PendingScheduleKey> = []
 
     public init(
         center: any PingScopeIOSNotificationScheduling,
@@ -183,7 +189,12 @@ public actor PingScopeIOSNotificationEngine {
 
         if let transitionCandidate {
             guard let hostLifetime = hostLifetimeByID[result.hostID] else { return }
-            let pendingKey = "\(hostLifetime):\(String(describing: transitionCandidate.decision))"
+            let pendingKey = PendingScheduleKey(
+                hostLifetime: hostLifetime,
+                type: transitionCandidate.type,
+                highLatencyStreakID: transitionCandidate.type == .highLatency
+                    ? transitionCandidate.highLatencyStreakID : nil
+            )
             guard !pendingScheduleKeys.contains(pendingKey) else { return }
             pendingScheduleKeys.insert(pendingKey)
             defer { pendingScheduleKeys.remove(pendingKey) }

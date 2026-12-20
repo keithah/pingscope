@@ -271,7 +271,7 @@ private final class ProcessBox: @unchecked Sendable {
 
     func markLaunchFinished(processID: pid_t?) {
         if let processID, processID > 0 {
-            lifetime.markLaunched(processID: processID)
+            lifetime.markLaunched(processID: processID, identity: currentProcessIdentity(processID))
         }
         lock.lock()
         launchFinished = true
@@ -331,8 +331,9 @@ private final class ProcessBox: @unchecked Sendable {
             Thread.sleep(forTimeInterval: 0.001)
         }
 
-        guard let parentProcessID = lifetime.unreapedProcessID,
-              let rootIdentity = currentProcessIdentity(parentProcessID) else { return }
+        guard let root = lifetime.captureUnreapedProcess(currentIdentity: currentProcessIdentity) else { return }
+        let parentProcessID = root.identity.processID
+        let rootIdentity = root.identity
         // Capture the complete tree before TERM. Once the parent exits its
         // children are reparented, so a later parent-PID lookup can no longer
         // find the survivors that still require escalation.
@@ -340,8 +341,8 @@ private final class ProcessBox: @unchecked Sendable {
         descendants.reversed().forEach { descendant in
             descendant.performIfCurrent { signalProcess($0, signal: SIGTERM) }
         }
-        _ = lifetime.signalIfUnreaped { processID in
-            signalProcess(processID, signal: SIGTERM)
+        _ = lifetime.signalIfUnreaped { _ in
+            root.performIfCurrent { signalProcess($0, signal: SIGTERM) }
         }
 
         // During the grace period, keep re-capturing: a child forked after
@@ -377,8 +378,8 @@ private final class ProcessBox: @unchecked Sendable {
         allDescendants.reversed().forEach { descendant in
             descendant.performIfCurrent { signalProcess($0, signal: SIGKILL) }
         }
-        _ = lifetime.signalIfUnreaped { processID in
-            signalProcess(processID, signal: SIGKILL)
+        _ = lifetime.signalIfUnreaped { _ in
+            root.performIfCurrent { signalProcess($0, signal: SIGKILL) }
         }
         // KILL cannot be ignored, but death/reaping is not instantaneous —
         // under load it can exceed the 200ms TERM grace, which made
@@ -550,22 +551,32 @@ enum AsyncProcessBlockingExecutor {
     }
 }
 
-/// Tracks whether the PID assigned to this Process instance is still safe to
-/// signal. Holding the lock across the signal closes the check/signal race with
-/// the termination handler that records Foundation's reap notification.
+/// Tracks the launched process identity and Foundation's reap notification.
+/// Holding the lock across the signal closes the check/signal race with the
+/// notification; the captured kernel identity also rejects PID reuse before
+/// that notification reaches the lifetime owner.
 final class AsyncProcessLifetimeState: @unchecked Sendable {
     private let lock = NSLock()
     private var processID: pid_t?
+    private var launchIdentity: AsyncProcessInstanceIdentity?
     private var isReaped = false
 
-    var unreapedProcessID: pid_t? {
-        lock.withLock { isReaped ? nil : processID }
-    }
-
-    func markLaunched(processID: pid_t) {
+    func markLaunched(processID: pid_t, identity: AsyncProcessInstanceIdentity? = nil) {
         lock.withLock {
             self.processID = processID
+            launchIdentity = identity
             isReaped = false
+        }
+    }
+
+    func captureUnreapedProcess(
+        currentIdentity: @escaping @Sendable (pid_t) -> AsyncProcessInstanceIdentity?
+    ) -> AsyncProcessCapturedProcess? {
+        lock.withLock {
+            guard !isReaped, let processID, let identity = launchIdentity,
+                  identity.processID == processID,
+                  currentIdentity(processID) == identity else { return nil }
+            return AsyncProcessCapturedProcess(identity: identity, currentIdentity: currentIdentity)
         }
     }
 
@@ -728,7 +739,7 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
             let remaining = maxBytes - data.count
             if remaining > 0 {
                 data.append(chunk.prefix(remaining))
-                if chunk.count > remaining { truncated = true }
+                if chunk.count >= remaining { truncated = true }
             } else {
                 truncated = true
             }

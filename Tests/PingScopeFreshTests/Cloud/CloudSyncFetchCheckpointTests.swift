@@ -216,7 +216,7 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
         let original = PingScopeCKSyncEngineDelegate(
             stateKey: stateKey,
             onRemoteChanges: { _, _ in throw CloudSyncBoundaryError.remoteApplyFailed },
-            onAccountChange: {}
+            onAccountChange: { _, _ in }
         )
         await original.handleFetchCheckpointEvent(.willFetchChanges)
         UserDefaults.standard.set(savedState, forKey: stateKey)
@@ -226,7 +226,7 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
         XCTAssertEqual(original.restoredStateData(), checkpoint)
 
         let replay = PingScopeCKSyncEngineDelegate(
-            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: {}
+            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: { _, _ in }
         )
         await replay.handleFetchCheckpointEvent(.willFetchChanges)
         await replay.handleFetchCheckpointEvent(.didFetchRecordZoneChanges(error: CKError(.networkFailure)))
@@ -235,7 +235,7 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
         await replay.handleFetchCheckpointEvent(.didFetchChanges)
 
         let relaunched = PingScopeCKSyncEngineDelegate(
-            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: {}
+            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: { _, _ in }
         )
         XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
         XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
@@ -250,7 +250,7 @@ final class CloudSyncFetchCheckpointTests: XCTestCase {
         let savedState = Data("latest saved state".utf8)
         UserDefaults.standard.set(checkpoint, forKey: stateKey)
         let delegate = PingScopeCKSyncEngineDelegate(
-            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: {}
+            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: { _, _ in }
         )
         await delegate.handleFetchCheckpointEvent(.willFetchChanges)
         UserDefaults.standard.set(savedState, forKey: stateKey)

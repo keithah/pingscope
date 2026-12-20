@@ -471,11 +471,11 @@ final class HistoryStoreTests: XCTestCase {
         await store.append([old1, old2, recent])
 
         let cutoff = base.addingTimeInterval(50)
-        let allOlder = await store.sampleIDs(olderThan: cutoff, limit: 10)
+        let allOlder = try await store.sampleIDs(olderThan: cutoff, limit: 10)
         XCTAssertEqual(allOlder, [old1.id, old2.id])
-        let firstOnly = await store.sampleIDs(olderThan: cutoff, limit: 1)
+        let firstOnly = try await store.sampleIDs(olderThan: cutoff, limit: 1)
         XCTAssertEqual(firstOnly, [old1.id])
-        let none = await store.sampleIDs(olderThan: cutoff, limit: 0)
+        let none = try await store.sampleIDs(olderThan: cutoff, limit: 0)
         XCTAssertEqual(none, [])
     }
 

@@ -20,14 +20,22 @@ public enum PingScopeCloudSyncStatus: Equatable, Sendable {
 public struct CloudSyncHostVersion: Equatable, Sendable {
     public let config: HostConfig
     public let modifiedAt: Date
-    /// Our-clock time when this upload snapshot was queued. Carried with the
-    /// candidate so a later edit or remote accept cannot rewrite its age.
+    /// Original wall-clock capture, kept separate from snapshot ordering and
+    /// the reserved wire timestamp.
     public let queuedAt: Date?
+    /// Local snapshot ordering is never encoded into the CloudKit record.
+    public let snapshotOrder: CloudSyncHostSnapshotOrder?
 
-    public init(config: HostConfig, modifiedAt: Date, queuedAt: Date? = nil) {
+    public init(
+        config: HostConfig,
+        modifiedAt: Date,
+        queuedAt: Date? = nil,
+        snapshotOrder: CloudSyncHostSnapshotOrder? = nil
+    ) {
         self.config = config
         self.modifiedAt = modifiedAt
         self.queuedAt = queuedAt
+        self.snapshotOrder = snapshotOrder
     }
 
 }

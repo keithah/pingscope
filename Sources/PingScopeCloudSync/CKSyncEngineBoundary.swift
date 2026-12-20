@@ -477,8 +477,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
 
     public func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?) async {
         accountChangeHandler = handler
-        // Keep observing after opt-out so an account switch cannot leave the
-        // previous account's serialized CKSyncEngine state on disk.
+        // CKAccountChanged reports availability, not an identity transition.
+        // Typed engine events decide whether saved state belongs to an old account.
         engineHost.setAccountChangeHandler { [weak self] in
             await self?.accountDidChange()
         }
@@ -527,7 +527,9 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             guard !(await delegate.hasRemoteApplyFailure()) else {
                 throw CloudSyncBoundaryError.remoteApplyFailed
             }
-            guard self.engineHandle == engineHandle, await delegate.isActive() else {
+            let isActiveAfterSend = await delegate.isActive()
+            guard isActiveAfterSend, self.engineHandle == engineHandle,
+                  self.delegate === delegate else {
                 // Account change or a fetched apply failure can retire the
                 // delegate after the failure read above. Reuse failure
                 // cleanup; an aborted startup must never report success.
@@ -538,7 +540,9 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             guard !(await delegate.hasRemoteApplyFailure()) else {
                 throw CloudSyncBoundaryError.remoteApplyFailed
             }
-            guard self.engineHandle == engineHandle, await delegate.isActive() else {
+            let isActiveAfterFetch = await delegate.isActive()
+            guard isActiveAfterFetch, self.engineHandle == engineHandle,
+                  self.delegate === delegate else {
                 throw CloudSyncBoundaryError.inactive
             }
             try startupState.complete()
@@ -677,8 +681,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         let delegate = PingScopeCKSyncEngineDelegate(
             stateKey: stateKey,
             onRemoteChanges: onRemoteChanges,
-            onAccountChange: { [weak self] in
-                Task.detached { await self?.accountDidChange() }
+            onAccountChange: { [weak self] source, changeType in
+                Task.detached { await self?.handleAccountChange(from: source, changeType: changeType) }
             },
             onRemoteApplyFailure: { [weak self] source in
                 Task.detached { await self?.handleRemoteApplyFailure(from: source) }
@@ -705,10 +709,27 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private func recoverAfterRemoteApplyFailure(from source: PingScopeCKSyncEngineDelegate) async {
         guard delegate === source, !Task.isCancelled else { return }
         remoteApplyRecoveryTask = nil
-        // Reuse the coordinator's authorized stop/revalidate/start sequence,
-        // but do not call accountDidChange(): this is the same account and its
-        // pre-fetch checkpoint must survive for replay.
+        // Reuse the coordinator's authorized stop/revalidate/start sequence
+        // for same-account replay without discarding its pre-fetch checkpoint.
         await accountChangeHandler?()
+    }
+
+    func handleAccountChange(
+        from source: PingScopeCKSyncEngineDelegate,
+        changeType: CKSyncEngine.Event.AccountChange.ChangeType
+    ) async {
+        guard delegate === source else { return }
+        switch changeType {
+        case .signOut, .switchAccounts:
+            // A confirmed identity transition invalidates the old account's
+            // tokens, including when availability recovery is already running.
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+        case .signIn:
+            break
+        @unknown default:
+            break
+        }
+        await accountDidChange()
     }
 
     private func accountDidChange() async {
@@ -718,7 +739,6 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         defer { isHandlingAccountChange = false }
         while hasPendingAccountChange {
             hasPendingAccountChange = false
-            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
             await accountChangeHandler?()
         }
     }
@@ -956,14 +976,14 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     private let state = PingScopeCKSyncEngineDelegateState()
     private let stateKey: String
     private let onRemoteChanges: CKSyncEngineBoundary.RemoteChangeHandler
-    private let onAccountChange: @Sendable () -> Void
+    private let onAccountChange: @Sendable (PingScopeCKSyncEngineDelegate, CKSyncEngine.Event.AccountChange.ChangeType) -> Void
     private let onRemoteApplyFailure: @Sendable (PingScopeCKSyncEngineDelegate) -> Void
     private let cancelSyncEngine: CKSyncEngineBoundary.SyncEngineCancellation
 
     init(
         stateKey: String,
         onRemoteChanges: @escaping CKSyncEngineBoundary.RemoteChangeHandler,
-        onAccountChange: @escaping @Sendable () -> Void,
+        onAccountChange: @escaping @Sendable (PingScopeCKSyncEngineDelegate, CKSyncEngine.Event.AccountChange.ChangeType) -> Void,
         onRemoteApplyFailure: @escaping @Sendable (PingScopeCKSyncEngineDelegate) -> Void = { _ in },
         cancelSyncEngine: @escaping CKSyncEngineBoundary.SyncEngineCancellation = {
             await $0.cancelOperations()
@@ -1100,7 +1120,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
                     await cancelSyncEngine(syncEngine)
                 })
             }
-            onAccountChange()
+            onAccountChange(self, change.changeType)
             return
         }
         guard await state.isActive() else { return }

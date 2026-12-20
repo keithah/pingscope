@@ -5,6 +5,40 @@ import Darwin
 #endif
 
 final class AsyncProcessTests: XCTestCase {
+    func testPipeReaderStopsAtExactCapAndClosesWithoutAnotherRead() async {
+#if os(macOS)
+        let state = PipeChunkTestState(chunks: [Data(repeating: 65, count: 64), Data()])
+        let reader = AsyncProcessPipeReader(
+            maxBytes: 64,
+            operations: AsyncProcessPipeOperations(read: state.read, close: state.close)
+        )
+
+        let result = await reader.readWithTruncation()
+
+        XCTAssertEqual(result.data, Data(repeating: 65, count: 64))
+        XCTAssertTrue(result.truncated)
+        XCTAssertEqual(state.readCount, 1, "Reaching the cap must not wait for another byte or EOF")
+        XCTAssertEqual(state.closeCount, 1)
+#endif
+    }
+
+    func testPipeReaderBelowCapReadsEOFWithoutTruncation() async {
+#if os(macOS)
+        let state = PipeChunkTestState(chunks: [Data(repeating: 65, count: 63), Data()])
+        let reader = AsyncProcessPipeReader(
+            maxBytes: 64,
+            operations: AsyncProcessPipeOperations(read: state.read, close: state.close)
+        )
+
+        let result = await reader.readWithTruncation()
+
+        XCTAssertEqual(result.data.count, 63)
+        XCTAssertFalse(result.truncated)
+        XCTAssertEqual(state.readCount, 2)
+        XCTAssertEqual(state.closeCount, 1)
+#endif
+    }
+
     func testRunCapturesOutputWithConfiguredCap() async throws {
         let result = try await AsyncProcess.run(
             executablePath: "/bin/sh",
@@ -404,6 +438,37 @@ final class AsyncProcessTests: XCTestCase {
 #endif
     }
 
+    func testRootCleanupRejectsPIDReusedBeforeInitialTreeCapture() {
+#if os(macOS)
+        let original = AsyncProcessInstanceIdentity(processID: 42, startSeconds: 100, startMicroseconds: 200)
+        let replacement = AsyncProcessInstanceIdentity(processID: 42, startSeconds: 101, startMicroseconds: 300)
+        let state = ProcessIdentityTestState(current: original)
+        let lifetime = AsyncProcessLifetimeState()
+        lifetime.markLaunched(processID: 42, identity: original)
+        XCTAssertEqual(lifetime.captureUnreapedProcess(currentIdentity: state.identity)?.identity, original)
+
+        // Foundation can reap the root before its termination callback updates
+        // the lifetime flag. A reused PID must not authorize another tree.
+        state.setCurrent(replacement)
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
+        state.setCurrent(nil)
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
+        state.setCurrent(original)
+        lifetime.markReaped()
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
+#endif
+    }
+
+    func testRootCleanupRequiresIdentityCapturedAtLaunch() {
+#if os(macOS)
+        let identity = AsyncProcessInstanceIdentity(processID: 42, startSeconds: 100, startMicroseconds: 200)
+        let state = ProcessIdentityTestState(current: identity)
+        let lifetime = AsyncProcessLifetimeState()
+        lifetime.markLaunched(processID: 42, identity: nil)
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
+#endif
+    }
+
     func testCapturedDescendantRejectsKillWhenPIDIdentityChangesDuringGrace() {
 #if os(macOS)
         let originalIdentity = AsyncProcessInstanceIdentity(
@@ -650,6 +715,27 @@ private func processIsAlive(_ processID: pid_t) -> Bool {
 }
 
 private struct AsyncProcessTestTimeout: Error {}
+
+private final class PipeChunkTestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [Data]
+    private var storedReadCount = 0
+    private var storedCloseCount = 0
+
+    init(chunks: [Data]) { self.chunks = chunks }
+
+    var readCount: Int { lock.withLock { storedReadCount } }
+    var closeCount: Int { lock.withLock { storedCloseCount } }
+
+    func read(_ byteCount: Int) -> Data? {
+        lock.withLock {
+            storedReadCount += 1
+            return chunks.isEmpty ? Data() : chunks.removeFirst()
+        }
+    }
+
+    func close() { lock.withLock { storedCloseCount += 1 } }
+}
 
 private final class PipeReaderTestState: @unchecked Sendable {
     private let lock = NSLock()

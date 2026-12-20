@@ -126,6 +126,9 @@ publish_pages_updates() {
     ditto "${PAGES_SITE_DIR}" "${pages_dir}"
     stamp_site_release_fallbacks "${pages_dir}" "${version}"
   fi
+  # Keep the canonical policy readable alongside public release assets even
+  # when the source repository requires authentication.
+  ditto "${SCRIPT_DIR}/../PRIVACY.md" "${pages_dir}/privacy.txt"
 
   git -C "${pages_dir}" add .
   if git -C "${pages_dir}" diff --cached --quiet; then

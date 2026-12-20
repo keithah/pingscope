@@ -149,7 +149,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
             XCTAssertEqual(error as? CloudSyncBoundaryError, .remoteApplyFailed)
         }
         let reloaded = PingScopeCKSyncEngineDelegate(
-            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: {}
+            stateKey: stateKey, onRemoteChanges: { _, _ in }, onAccountChange: { _, _ in }
         )
         XCTAssertEqual(reloaded.restoredStateData(), checkpoint, "relaunch must replay the pre-fetch token")
 
@@ -247,7 +247,11 @@ final class CloudSyncCoordinatorTests: XCTestCase {
             await coordinator.setEnabled(false)
             return XCTFail("runtime failure should receive one automatic retry")
         }
-        try await Task.sleep(for: .milliseconds(1_100))
+        try await waitUntil {
+            let status = await coordinator.status
+            let activeHandles = await fixture.host.activeHandleCount()
+            return status == .failed("remoteApplyFailed") && activeHandles == 0
+        }
         let status = await coordinator.status
         XCTAssertEqual(status, .failed("remoteApplyFailed"))
         XCTAssertEqual(attempts.value(), 2, "persistent storage failure must not spin engine restarts")
@@ -1606,15 +1610,187 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         )
     }
 
-    func testAccountSwitchRetiresEngineAndClearsStaleSerializedStateBeforeRestart() async {
+    func testAccountAvailabilityChangesPreserveFailedApplyCheckpointUntilReplay() async throws {
+        let stateKey = "CloudSyncAccountAvailabilityReplay-\(UUID().uuidString)"
+        let attempts = LockedCounter()
+        let deletion = CloudSyncRemoteDeletion(
+            recordID: CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID),
+            recordType: PingScopeCloudKitModel.RecordType.pingSample
+        )
+        let fixture = makeRealBoundaryFixture(stateKey: stateKey, onRemoteChanges: { _, deletions in
+            XCTAssertEqual(deletions, [deletion])
+            attempts.increment()
+            if attempts.value() == 1 { throw CloudSyncBoundaryError.remoteApplyFailed }
+        })
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
+        addTeardownBlock {
+            let stopped = await TimeoutRace.run(.seconds(3)) { await coordinator.setEnabled(false) }
+            guard case .success = stopped else { return XCTFail("coordinator cleanup must finish") }
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+        let checkpoint = Data("token before the failed deletion".utf8)
+        let advanced = Data("token after the failed deletion".utf8)
+        UserDefaults.standard.set(checkpoint, forKey: stateKey)
+        fixture.host.setFetchHook { delegate in
+            XCTAssertEqual(delegate.restoredStateData(), checkpoint)
+            await delegate.handleFetchCheckpointEvent(.willFetchChanges)
+            UserDefaults.standard.set(advanced, forKey: stateKey)
+            await delegate.handleFetchedRecordZoneChanges(records: [], deletions: [deletion], cancelOperations: {})
+            await delegate.handleFetchCheckpointEvent(.didFetchChanges)
+        }
+        await coordinator.setEnabled(true)
+        let failedStatus = await coordinator.status
+        XCTAssertEqual(failedStatus, .failed("remoteApplyFailed"))
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+
+        // The observer reports availability, not an account-identity transition.
+        // Temporary unavailability and return must retain the failed batch's token.
+        await fixture.host.emitAccountChange(availability: .unavailable)
+        let unavailableStatus = await coordinator.status
+        XCTAssertEqual(unavailableStatus, .accountUnavailable)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+
+        await fixture.host.emitAccountChange(availability: .privateAccount)
+
+        let recoveredStatus = await coordinator.status
+        let creationCount = await fixture.host.engineCreationCount()
+        XCTAssertEqual(recoveredStatus, .idle)
+        XCTAssertEqual(attempts.value(), 2, "the replacement must receive the deletion again")
+        XCTAssertEqual(creationCount, 2)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey), advanced)
+    }
+
+    func testRetiredDelegateTypedAccountLossCannotClearReplacementCheckpoint() async throws {
+        let changes: [CKSyncEngine.Event.AccountChange.ChangeType] = [
+            .signOut(previousUser: CKRecord.ID(recordName: "previous-user")),
+            .switchAccounts(
+                previousUser: CKRecord.ID(recordName: "previous-user"),
+                currentUser: CKRecord.ID(recordName: "current-user")
+            )
+        ]
+        for change in changes {
+            let stateKey = "CloudSyncRetiredAccountCallback-\(UUID().uuidString)"
+            let fixture = makeRealBoundaryFixture(stateKey: stateKey)
+            let boundary = fixture.boundary
+            let coordinator = PingScopeCloudSyncCoordinator(boundary: boundary)
+            addTeardownBlock {
+                let stopped = await TimeoutRace.run(.seconds(3)) { await coordinator.setEnabled(false) }
+                guard case .success = stopped else { return XCTFail("coordinator cleanup must finish") }
+                PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+                UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+            }
+            await coordinator.setEnabled(true)
+            let originalDelegate = await fixture.host.latestDelegate()
+            let original = try XCTUnwrap(originalDelegate)
+            await coordinator.setEnabled(false)
+            await coordinator.setEnabled(true)
+            let replacementDelegate = await fixture.host.latestDelegate()
+            let replacement = try XCTUnwrap(replacementDelegate)
+            XCTAssertFalse(original === replacement)
+            let checkpoint = Data("replacement pre-fetch checkpoint".utf8)
+            let advanced = Data("replacement advanced state".utf8)
+            UserDefaults.standard.set(checkpoint, forKey: stateKey)
+            replacement.beginFetchCheckpoint()
+            UserDefaults.standard.set(advanced, forKey: stateKey)
+
+            // Model A's detached callback arriving after stop and startup B.
+            // Invoke the production handler; native task scheduling is not driven here.
+            let delivered = await TimeoutRace.run(.seconds(3)) {
+                await boundary.handleAccountChange(from: original, changeType: change)
+            }
+            guard case .success = delivered else {
+                return XCTFail("retired account callback must finish")
+            }
+
+            let activeDelegate = await fixture.host.latestDelegate()
+            let creations = await fixture.host.engineCreationCount()
+            let releases = await fixture.host.releaseCount()
+            let status = await coordinator.status
+            XCTAssertTrue(activeDelegate === replacement, "a retired callback must not replace the current engine")
+            XCTAssertEqual(creations, 2, "a retired callback must not revalidate or restart current sync")
+            XCTAssertEqual(releases, 1)
+            XCTAssertEqual(status, .idle)
+            XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey), advanced)
+            XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+            XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
+        }
+    }
+
+    func testCurrentDelegateTypedAccountLossClearsCheckpointAndRecovers() async throws {
+        let changes: [CKSyncEngine.Event.AccountChange.ChangeType] = [
+            .signOut(previousUser: CKRecord.ID(recordName: "previous-user")),
+            .switchAccounts(
+                previousUser: CKRecord.ID(recordName: "previous-user"),
+                currentUser: CKRecord.ID(recordName: "current-user")
+            )
+        ]
+        for change in changes {
+            let stateKey = "CloudSyncCurrentAccountCallback-\(UUID().uuidString)"
+            let fixture = makeRealBoundaryFixture(stateKey: stateKey)
+            let boundary = fixture.boundary
+            let coordinator = PingScopeCloudSyncCoordinator(boundary: boundary)
+            addTeardownBlock {
+                let stopped = await TimeoutRace.run(.seconds(3)) { await coordinator.setEnabled(false) }
+                guard case .success = stopped else { return XCTFail("coordinator cleanup must finish") }
+                PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+                UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+            }
+            await coordinator.setEnabled(true)
+            let latestDelegate = await fixture.host.latestDelegate()
+            let current = try XCTUnwrap(latestDelegate)
+            UserDefaults.standard.set(Data("current account checkpoint".utf8), forKey: stateKey)
+            current.beginFetchCheckpoint()
+
+            let delivered = await TimeoutRace.run(.seconds(3)) {
+                await boundary.handleAccountChange(from: current, changeType: change)
+            }
+            guard case .success = delivered else {
+                return XCTFail("current account callback must finish")
+            }
+
+            let activeDelegate = await fixture.host.latestDelegate()
+            let creations = await fixture.host.engineCreationCount()
+            let releases = await fixture.host.releaseCount()
+            let status = await coordinator.status
+            XCTAssertNotNil(activeDelegate)
+            XCTAssertFalse(activeDelegate === current, "current account loss must retire the owning engine")
+            XCTAssertEqual(creations, 2)
+            XCTAssertEqual(releases, 1)
+            XCTAssertEqual(status, .idle)
+            XCTAssertNil(UserDefaults.standard.data(forKey: stateKey))
+            XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+            XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        }
+    }
+
+    func testAccountSwitchRetiresEngineAndClearsStaleSerializedStateBeforeRestart() async throws {
         let stateKey = "CloudSyncAccountSwitchTests-\(UUID().uuidString)"
         defer { UserDefaults.standard.removeObject(forKey: stateKey) }
-        let fixture = makeRealBoundaryFixture(stateKey: stateKey)
+        let fixture = makeRealBoundaryFixture(stateKey: stateKey, cancelSyncEngine: { _ in })
         let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
 
         await coordinator.setEnabled(true)
         UserDefaults.standard.set(Data([0x01, 0x02, 0x03]), forKey: stateKey)
-        await fixture.host.emitAccountChange(availability: .privateAccount)
+        let latestDelegate = await fixture.host.latestDelegate()
+        let delegate = try XCTUnwrap(latestDelegate)
+        delegate.beginFetchCheckpoint()
+        await delegate.handleEvent(
+            cloudKitAccountChangeEvent(.switchAccounts(
+                previousUser: CKRecord.ID(recordName: "previous-user"),
+                currentUser: CKRecord.ID(recordName: "current-user")
+            )),
+            syncEngine: inertCloudKitSyncEngineArgument()
+        )
+        try await waitUntil {
+            let status = await coordinator.status
+            let creations = await fixture.host.engineCreationCount()
+            return status == .idle && creations == 2
+        }
 
         let events = await fixture.host.events()
         let statePresenceAtEngineCreation = await fixture.host.statePresenceAtEngineCreation()
@@ -1624,6 +1800,9 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(statePresenceAtEngineCreation, [false, false])
         XCTAssertEqual(activeHandleCount, 1)
         XCTAssertNil(UserDefaults.standard.data(forKey: stateKey))
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"))
+        await coordinator.setEnabled(false)
     }
 
     func testAccountLossReleasesRetiredEngineDelegate() async {
@@ -1679,7 +1858,9 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let weakOldDelegate = WeakCloudSyncDelegateReference(oldDelegate)
         XCTAssertNotNil(weakOldDelegate.value)
         await oldDelegate?.setActive(false)
-        UserDefaults.standard.set(Data([0x01, 0x02, 0x03]), forKey: stateKey)
+        let checkpoint = Data([0x01, 0x02, 0x03])
+        UserDefaults.standard.set(checkpoint, forKey: stateKey)
+        oldDelegate?.beginFetchCheckpoint()
 
         if let oldDelegate {
             await oldDelegate.handleEvent(
@@ -1701,8 +1882,12 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(status, .idle)
         XCTAssertEqual(activeHandleCount, 1)
         XCTAssertEqual(releaseCount, 1)
-        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey), checkpoint)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"))
+        XCTAssertEqual(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), checkpoint)
         XCTAssertNil(weakOldDelegate.value)
+        await coordinator.setEnabled(false)
+        PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
     }
 
     func testActiveDelegateInitialSignInKeepsTheShippingBoundaryRunning() async throws {
@@ -1797,6 +1982,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         var oldDelegate = await fixture.host.latestDelegate()
         let weakOldDelegate = WeakCloudSyncDelegateReference(oldDelegate)
+        oldDelegate?.beginFetchCheckpoint()
         let invocation = AccountChangeInvocationProbe()
         let event = cloudKitAccountChangeEvent(changeType)
         let syncEngine = inertCloudKitSyncEngineArgument()
@@ -1835,6 +2021,8 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertFalse(uploadAfterAccountLoss, file: file, line: line)
         XCTAssertEqual(releaseCount, 1, file: file, line: line)
         XCTAssertNil(UserDefaults.standard.data(forKey: stateKey), file: file, line: line)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: stateKey + ".RequiresReplay"), file: file, line: line)
+        XCTAssertNil(UserDefaults.standard.data(forKey: stateKey + ".FetchCheckpoint"), file: file, line: line)
         XCTAssertNil(weakOldDelegate.value, file: file, line: line)
     }
 

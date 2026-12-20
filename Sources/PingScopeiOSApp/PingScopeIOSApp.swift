@@ -867,6 +867,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             // Captured at queue time: a queued upload must not mint a fresh
             // timestamp that beats a remote edit accepted while it waited.
             let uploadModifiedAt = Date()
+            let uploadSnapshotOrder = CloudSyncHostSnapshotOrder()
             // Reserve the durable edit before waiting for earlier network
             // work; startup fetches must see its floor after a quit. This
             // reservation is separate from upload acknowledgement. Keep
@@ -876,12 +877,16 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 // Separate actor hops are not FIFO; preserve local save order
                 // without waiting for any earlier network upload.
                 await previousReservation?.value
-                await cloudSyncService.reserveHostEdits(hosts, modifiedAt: uploadModifiedAt)
+                await cloudSyncService.reserveHostEdits(
+                    hosts, modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
+                )
             }
             cloudHostReservationTask = reservation
             enqueueCloudUpload {
                 await reservation.value
-                await cloudSyncService.uploadHosts(hosts, modifiedAt: uploadModifiedAt)
+                await cloudSyncService.uploadHosts(
+                    hosts, modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
+                )
             }
         }
         guard hostScope == .allHosts else {

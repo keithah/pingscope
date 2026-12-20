@@ -6,6 +6,117 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testLaterLocalReservationSurvivesWallClockRollbackAfterRemoteAcceptance() async throws {
+        try await withRegistry { registry in
+            let remote = localHost()
+            let wireDate = Date().addingTimeInterval(120)
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: wireDate)], confirmingDeletions: []
+            )
+            var local = remote
+            local.displayName = "Edited after clock rollback"
+            let rolledBackDate = Date().addingTimeInterval(-120)
+            let snapshotOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([local], modifiedAt: rolledBackDate, snapshotOrder: snapshotOrder)
+            let candidates = await registry.changedVersions(
+                for: [local], modifiedAt: rolledBackDate, snapshotOrder: snapshotOrder
+            )
+            let reserved = try XCTUnwrap(candidates.first, "a later edit must survive wall-clock rollback")
+            XCTAssertGreaterThan(reserved.modifiedAt, wireDate)
+            XCTAssertEqual(reserved.queuedAt, rolledBackDate, "reservation keeps the original wire-clock capture")
+            XCTAssertEqual(reserved.snapshotOrder, snapshotOrder)
+            let beforeAcknowledgement = await registry.config(for: local.id)
+            XCTAssertEqual(beforeAcknowledgement, remote, "reservation alone does not acknowledge the edit")
+            let sendable = await registry.filterStillCurrent(candidates)
+            XCTAssertEqual(sendable, candidates)
+            await registry.recordIfNotSuperseded(candidates)
+            let afterAcknowledgement = await registry.config(for: local.id)
+            XCTAssertEqual(afterAcknowledgement, local)
+
+            await registry.confirmDeletion(local.id)
+            let staleAfterDeletion = await registry.filterStillCurrent(candidates)
+            XCTAssertTrue(staleAfterDeletion.isEmpty)
+            let recreationOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([local], modifiedAt: rolledBackDate, snapshotOrder: recreationOrder)
+            let recreated = await registry.changedVersions(
+                for: [local], modifiedAt: rolledBackDate, snapshotOrder: recreationOrder
+            )
+            XCTAssertGreaterThan(try XCTUnwrap(recreated.first).modifiedAt, reserved.modifiedAt)
+        }
+    }
+
+    func testPreAcceptanceSnapshotStaysStaleDespiteFutureWallClockCapture() async throws {
+        try await withRegistry { registry in
+            let remote = localHost()
+            var stale = remote
+            stale.displayName = "Captured before remote acceptance"
+            let staleOrder = CloudSyncHostSnapshotOrder()
+            let staleDate = Date().addingTimeInterval(3_600)
+            let staleCandidate = CloudSyncHostVersion(
+                config: stale, modifiedAt: staleDate, queuedAt: staleDate, snapshotOrder: staleOrder
+            )
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: Date())], confirmingDeletions: []
+            )
+
+            let queued = await registry.changedVersions(
+                for: [stale], modifiedAt: staleDate, snapshotOrder: staleOrder
+            )
+            XCTAssertTrue(queued.isEmpty, "later task execution must not refresh an older snapshot's order")
+            let initial = await registry.initialVersions(
+                for: [stale], capturedAt: staleDate, snapshotOrder: staleOrder
+            )
+            XCTAssertTrue(initial.isEmpty)
+            let sendable = await registry.filterStillCurrent([staleCandidate])
+            XCTAssertTrue(sendable.isEmpty)
+            await registry.recordIfNotSuperseded([staleCandidate])
+            let accepted = await registry.config(for: remote.id)
+            XCTAssertEqual(accepted, remote, "a stale acknowledgement cannot regress the accepted host")
+
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: Date())], confirmingDeletions: []
+            )
+            await registry.reserveHostEdits([stale], modifiedAt: staleDate, snapshotOrder: staleOrder)
+            let reserved = await registry.changedVersions(
+                for: [stale], modifiedAt: staleDate, snapshotOrder: staleOrder
+            )
+            XCTAssertTrue(reserved.isEmpty, "a delayed reservation must retain its earlier snapshot order")
+        }
+    }
+
+    func testInitialSnapshotAfterRemoteAcceptanceSurvivesWallClockRollback() async throws {
+        try await withRegistry { registry in
+            let remote = localHost()
+            let wireDate = Date().addingTimeInterval(120)
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: remote, modifiedAt: wireDate)], confirmingDeletions: []
+            )
+            let rolledBackDate = Date().addingTimeInterval(-120)
+            let snapshotOrder = CloudSyncHostSnapshotOrder()
+            let initial = await registry.initialVersions(
+                for: [remote], capturedAt: rolledBackDate, snapshotOrder: snapshotOrder
+            )
+            let current = try XCTUnwrap(initial.first, "recovery must republish its current accepted host")
+            XCTAssertEqual(current.modifiedAt, wireDate, "recovery must reuse the accepted wire version")
+            XCTAssertEqual(current.queuedAt, rolledBackDate)
+            XCTAssertEqual(current.snapshotOrder, snapshotOrder)
+            let sendable = await registry.filterStillCurrent(initial)
+            XCTAssertEqual(sendable, initial)
+
+            var newer = remote
+            newer.displayName = "Accepted while the initial upload waited"
+            await registry.applyBatch(
+                [CloudSyncHostVersion(config: newer, modifiedAt: wireDate.addingTimeInterval(1))],
+                confirmingDeletions: []
+            )
+            let superseded = await registry.filterStillCurrent(initial)
+            XCTAssertTrue(superseded.isEmpty)
+            await registry.recordIfNotSuperseded(initial)
+            let accepted = await registry.config(for: remote.id)
+            XCTAssertEqual(accepted, newer)
+        }
+    }
+
     func testUnavailableMetadataThrowsInsteadOfClassifyingASaneTimestampAsPoisoned() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -46,7 +157,9 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
     func testRemoteDeletionRejectsQueuedHostSaveButAllowsLaterRecreation() async throws {
         try await withRegistry { registry in
             let host = localHost()
-            let queued = CloudSyncHostVersion(config: host, modifiedAt: Date().addingTimeInterval(-10))
+            let queued = CloudSyncHostVersion(
+                config: host, modifiedAt: Date().addingTimeInterval(-10), snapshotOrder: CloudSyncHostSnapshotOrder()
+            )
             await registry.applyBatch([], confirmingDeletions: [host.id])
             let filtered = await registry.filterStillCurrent([queued])
             XCTAssertTrue(filtered.isEmpty)
@@ -127,6 +240,7 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         try await withRegistry { registry in
             let id = UUID()
             let remote = HostConfig(id: id, displayName: "Remote DNS", address: "1.1.1.1")
+            let snapshotOrder = CloudSyncHostSnapshotOrder()
             // Peer clock is two minutes ahead: its timestamp sits in our
             // future, which is exactly what used to out-rank later edits.
             await registry.applyBatch(
@@ -138,7 +252,8 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             let local = HostConfig(id: id, displayName: "Local DNS", address: "1.1.1.1")
             let versions = await registry.changedVersions(
                 for: [local],
-                modifiedAt: queuedBeforeAcceptance
+                modifiedAt: queuedBeforeAcceptance,
+                snapshotOrder: snapshotOrder
             )
 
             XCTAssertTrue(
@@ -183,6 +298,7 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             let id = UUID()
             let remote = HostConfig(id: id, displayName: "Remote DNS", address: "1.1.1.1")
             let host = HostConfig(id: id, displayName: "Local DNS", address: "1.1.1.1")
+            let staleOrder = CloudSyncHostSnapshotOrder()
             await registry.applyBatch(
                 [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(120))],
                 confirmingDeletions: []
@@ -190,14 +306,18 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
 
             // Queued before acceptance: dropped, registry keeps the remote.
             await registry.recordIfNotSuperseded([
-                CloudSyncHostVersion(config: host, modifiedAt: Date().addingTimeInterval(-10))
+                CloudSyncHostVersion(
+                    config: host, modifiedAt: Date().addingTimeInterval(-10), snapshotOrder: staleOrder
+                )
             ])
             let afterStale = await registry.config(for: host.id)
             XCTAssertEqual(afterStale?.displayName, "Remote DNS")
 
             // Queued after acceptance: recorded over the remote version.
             await registry.recordIfNotSuperseded([
-                CloudSyncHostVersion(config: host, modifiedAt: Date().addingTimeInterval(5))
+                CloudSyncHostVersion(
+                    config: host, modifiedAt: Date().addingTimeInterval(5), snapshotOrder: CloudSyncHostSnapshotOrder()
+                )
             ])
             let afterFresh = await registry.config(for: host.id)
             XCTAssertEqual(afterFresh?.displayName, host.displayName)
@@ -395,12 +515,15 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             let remote = HostConfig(id: id, displayName: "Remote DNS", address: "1.1.1.1")
             let local = HostConfig(id: id, displayName: "Local DNS", address: "1.1.1.1")
             let capturedAt = Date().addingTimeInterval(-1)
+            let snapshotOrder = CloudSyncHostSnapshotOrder()
             await registry.applyBatch(
                 [CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(120))],
                 confirmingDeletions: []
             )
 
-            let initial = await registry.initialVersions(for: [local], capturedAt: capturedAt)
+            let initial = await registry.initialVersions(
+                for: [local], capturedAt: capturedAt, snapshotOrder: snapshotOrder
+            )
             XCTAssertTrue(initial.isEmpty, "a host snapshot older than the remote accept must not upload")
         }
     }
@@ -533,12 +656,16 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
             XCTAssertEqual(acceptedRemote, remote)
 
             let recoveryCapture = queuedAt.addingTimeInterval(1)
+            let recoveryOrder = CloudSyncHostSnapshotOrder()
             let staleInitial = await registry.initialVersions(for: [local], capturedAt: recoveryCapture)
             XCTAssertTrue(staleInitial.isEmpty)
-            let recovery = await registry.initialVersions(for: [remote], capturedAt: recoveryCapture)
+            let recovery = await registry.initialVersions(
+                for: [remote], capturedAt: recoveryCapture, snapshotOrder: recoveryOrder
+            )
             XCTAssertEqual(recovery, [
                 CloudSyncHostVersion(
-                    config: remote, modifiedAt: reserved.modifiedAt.addingTimeInterval(1), queuedAt: recoveryCapture
+                    config: remote, modifiedAt: reserved.modifiedAt.addingTimeInterval(1),
+                    queuedAt: recoveryCapture, snapshotOrder: recoveryOrder
                 )
             ], "recovery must republish the current accepted peer state")
             let recoveryCandidates = await registry.filterStillCurrent(recovery)
