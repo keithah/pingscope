@@ -304,7 +304,10 @@ public actor LiveMonitorSessionController {
               host.hasSameProbeConfiguration(as: updatedHost) else {
             return false
         }
-        host = host.applyingPresentationMetadata(from: updatedHost)
+        // The caller supplies the complete accepted host, so equal fallback
+        // values must also replace older foreign presentation metadata.
+        host = updatedHost
+        host.displayColor = updatedHost.displayColor?.validatedComponents
         return true
     }
 

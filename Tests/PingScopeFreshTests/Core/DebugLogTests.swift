@@ -1,6 +1,22 @@
 import XCTest
 @testable import PingScopeCore
 
+final class BoundedFIFOBufferTests: XCTestCase {
+    func testBoundedFIFOBufferOverwritesOldestElementAndKeepsFIFOOrder() {
+        var buffer = BoundedFIFOBuffer<String>(capacity: 3)
+
+        XCTAssertNil(buffer.append("one"))
+        XCTAssertNil(buffer.append("two"))
+        XCTAssertNil(buffer.append("three"))
+        XCTAssertEqual(buffer.append("four"), "one")
+        XCTAssertEqual(buffer.count, 3)
+        XCTAssertEqual(buffer.popFirst(), "two")
+        XCTAssertEqual(buffer.popFirst(), "three")
+        XCTAssertEqual(buffer.popFirst(), "four")
+        XCTAssertNil(buffer.popFirst())
+    }
+}
+
 final class DebugLogTests: XCTestCase {
     private var logDirectory: URL?
     private var previousLogURLOverride: String?
@@ -32,20 +48,6 @@ final class DebugLogTests: XCTestCase {
         logDirectory = nil
         try super.tearDownWithError()
     }
-    func testBoundedFIFOBufferOverwritesOldestElementAndKeepsFIFOOrder() {
-        var buffer = BoundedFIFOBuffer<String>(capacity: 3)
-
-        XCTAssertNil(buffer.append("one"))
-        XCTAssertNil(buffer.append("two"))
-        XCTAssertNil(buffer.append("three"))
-        XCTAssertEqual(buffer.append("four"), "one")
-        XCTAssertEqual(buffer.count, 3)
-        XCTAssertEqual(buffer.popFirst(), "two")
-        XCTAssertEqual(buffer.popFirst(), "three")
-        XCTAssertEqual(buffer.popFirst(), "four")
-        XCTAssertNil(buffer.popFirst())
-    }
-
     func testWriteBurstUsesBoundedPendingQueueAndFlushPersistsNewestMarker() async {
         DebugLog.clear()
         await DebugLog.flush()

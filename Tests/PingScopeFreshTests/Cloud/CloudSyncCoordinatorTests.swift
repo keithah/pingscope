@@ -207,19 +207,43 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let fixture = makeRealBoundaryFixture(stateKey: stateKey, onRemoteChanges: { _, _ in
             throw CloudSyncBoundaryError.remoteApplyFailed
         })
-        let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
+        let recoveryStarted = AsyncFirstResult<Bool>()
+        let releaseRecovery = AsyncFirstResult<Void>()
+        let recoveryFinished = AsyncFirstResult<Bool>()
+        let coordinator = PingScopeCloudSyncCoordinator(
+            boundary: RecoveryRetirementObservingBoundary(
+                boundary: fixture.boundary,
+                recoveryFinished: recoveryFinished
+            )
+        )
+        await coordinator.setAccountChangeHandler {
+            await recoveryStarted.finish(true)
+            _ = try? await releaseRecovery.value()
+        }
         await coordinator.setEnabled(true)
         let currentDelegate = await fixture.host.latestDelegate()
         let original = try XCTUnwrap(currentDelegate)
         await original.applyRemoteChanges(records: [], deletions: [])
 
+        let started = await TimeoutRace.run(.seconds(3)) { try await recoveryStarted.value() }
         await coordinator.setEnabled(false)
-        try await Task.sleep(for: .milliseconds(1_100))
+        await releaseRecovery.finish(())
+        guard case .success(true) = started else {
+            return XCTFail("runtime recovery must reach the pre-restart callback before opt-out")
+        }
+        // The wrapper observes the complete coordinator callback, including
+        // its owned lifecycle task, rather than only releasing the gate.
+        let finished = await TimeoutRace.run(.seconds(3)) { try await recoveryFinished.value() }
+        guard case .success(true) = finished else {
+            return XCTFail("runtime recovery must retire before checking opt-out")
+        }
 
         let status = await coordinator.status
         XCTAssertEqual(status, .off)
         let events = await fixture.host.events()
         XCTAssertEqual(events.filter { if case .createEngine = $0 { return true }; return false }.count, 1)
+        let activeHandles = await fixture.host.activeHandleCount()
+        XCTAssertEqual(activeHandles, 0)
     }
 
     func testPersistentRuntimeApplyFailurePausesAfterOneRecoveryAttempt() async throws {
@@ -4182,6 +4206,36 @@ private actor AccountChangingCloudSyncBoundary: CloudSyncEngineBoundary {
 
     func stats() -> (startCount: Int, stopCount: Int, uploadedRecordCount: Int) {
         (startCount, stopCount, uploadedRecordCount)
+    }
+}
+
+private struct RecoveryRetirementObservingBoundary: CloudSyncEngineBoundary {
+    let boundary: CKSyncEngineBoundary
+    let recoveryFinished: AsyncFirstResult<Bool>
+
+    func accountAvailability() async throws -> CloudSyncAccountAvailability {
+        try await boundary.accountAvailability()
+    }
+
+    func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?) async {
+        guard let handler else {
+            await boundary.setAccountChangeHandler(nil)
+            return
+        }
+        await boundary.setAccountChangeHandler { [recoveryFinished] in
+            await handler()
+            await recoveryFinished.finish(true)
+        }
+    }
+
+    func start() async throws { try await boundary.start() }
+    func stop() async { await boundary.stop() }
+
+    func upload(
+        records: [CKRecord],
+        deletions: [CKRecord.ID]
+    ) async throws -> CloudSyncUploadConfirmation {
+        try await boundary.upload(records: records, deletions: deletions)
     }
 }
 

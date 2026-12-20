@@ -495,6 +495,11 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
             for (index, entry) in orderedEntries.enumerated() {
                 group.addTask {
                     var snapshot = await entry.controller.snapshot()
+                    // The entry owns accepted metadata. Clear older foreign
+                    // values before copying it, while retaining the controller's
+                    // actual (possibly normalized) probe configuration.
+                    snapshot.host.tier = entry.host.tier
+                    snapshot.host.notifications = entry.host.notifications
                     snapshot.host = snapshot.host.applyingPresentationMetadata(from: entry.host)
                     return (index, snapshot)
                 }

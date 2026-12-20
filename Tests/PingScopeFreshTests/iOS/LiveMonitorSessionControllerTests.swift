@@ -3392,6 +3392,54 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testAppSessionModelFocusedSaveReplacesForeignFallbackMetadataInSnapshotAndExport() async throws {
+        let host = try hostWithForeignPresentationMetadata(
+            HostConfig(displayName: "Future edge", address: "edge.example"),
+            tier: "future-tier", notifications: "future-policy"
+        )
+        let clock = ManualClock()
+        let probe = RecordingProbe(results: [
+            .success(hostID: host.id, latency: .milliseconds(18), timestamp: clock.baseDate)
+        ])
+        let controller = LiveMonitorSessionController(
+            host: host,
+            probeFactory: StaticProbeFactory(probe: probe),
+            policy: MonitorSessionPolicy(probeInterval: .seconds(60)),
+            clock: clock,
+            now: { clock.currentDate }
+        )
+        addTeardownBlock { await controller.stop() }
+        let sessionModel = PingScopeIOSAppSessionModel(coordinator: PingScopeIOSMultiHostSessionCoordinator())
+        await controller.start(duration: .continuous, at: clock.baseDate)
+        try await clock.waitForSleepers(atLeast: 1)
+        let before = await controller.snapshot()
+        var draft = PingScopeIOSHostDraft(host: host)
+        draft.displayName = "Saved edge"
+        draft.tier = nil
+        draft.notifications = .inherit
+        let savedHost = draft.finalizedHost
+
+        let preserved = await sessionModel.reconcileFocusedHostEdit(
+            updatedHost: savedHost,
+            controller: controller
+        )
+        let snapshot = await controller.snapshot()
+        let exportedHost = try exportedHostObject(from: snapshot)
+
+        XCTAssertTrue(preserved)
+        XCTAssertEqual(snapshot.host, savedHost)
+        XCTAssertNil(exportedHost["tier"])
+        XCTAssertEqual(exportedHost["notifications"] as? String, "inherit")
+        XCTAssertEqual(exportedHost["displayName"] as? String, savedHost.displayName)
+        XCTAssertEqual(snapshot.session, before.session)
+        XCTAssertEqual(snapshot.health, before.health)
+        XCTAssertEqual(snapshot.series, before.series)
+        XCTAssertEqual(snapshot.series.samples.count, 1)
+        let measurementCount = await probe.measurementCount
+        XCTAssertEqual(measurementCount, 1)
+    }
+
+    @MainActor
     func testAppSessionModelReconcilesAcceptedRemoteColorIntoActiveIOSSurfaces() async throws {
         let host = HostConfig(id: UUID(), displayName: "Edge", address: "edge.example")
         let probe = RecordingProbe(results: [.success(hostID: host.id, latency: .milliseconds(18))])
@@ -5320,6 +5368,74 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(snapshot?.series.samples, [sample])
     }
 
+    @MainActor
+    func testAppSessionModelAcceptedAllHostsMetadataReplacesForeignFallbacksWithoutChangingProbe() async throws {
+        let host = try hostWithForeignPresentationMetadata(
+            HostConfig(displayName: "Legacy edge", address: "edge.example", method: .icmp, port: nil),
+            tier: "future-tier-v1", notifications: "future-policy-v1"
+        )
+        let normalizedHost = BuildFlavor.appStore.normalizedHost(host)
+        let factory = RecordingIOSAllHostsControllerFactory(
+            snapshotHosts: [host.id: normalizedHost], includesSessionState: true
+        )
+        let startedAt = Date(timeIntervalSince1970: 500)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { startedAt })
+        addTeardownBlock { await coordinator.stop() }
+        let sessionModel = PingScopeIOSAppSessionModel(coordinator: coordinator)
+        let focusedController = LiveMonitorSessionController(host: normalizedHost)
+        let sample = PingResult.success(hostID: host.id, latency: .milliseconds(12), timestamp: startedAt)
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        await factory.setSnapshotSamples([sample], for: host.id)
+        let snapshotsBefore = await coordinator.orderedSnapshots()
+        let before = try XCTUnwrap(snapshotsBefore.first)
+        var incoming = try hostWithForeignPresentationMetadata(
+            host, tier: "future-tier-v2", notifications: "future-policy-v2"
+        )
+        incoming.displayName = "Accepted edge"
+        var cleared = incoming
+        cleared.tier = nil
+        cleared.notifications = .inherit
+        let updates: [(HostConfig, String?, String)] = [
+            (incoming, "future-tier-v2", "future-policy-v2"),
+            (cleared, nil, "inherit"),
+        ]
+        var currentHosts = [host]
+
+        for (acceptedHost, expectedTier, expectedPolicy) in updates {
+            let reconciliation = await sessionModel.reconcileAcceptedHostState(
+                SharedHostStoreState(hosts: [acceptedHost], selectedHostID: host.id),
+                currentHosts: currentHosts,
+                currentFocusedHostID: host.id,
+                scope: .allHosts,
+                focusedController: focusedController
+            )
+            guard case let .allHosts(snapshots) = reconciliation.disposition else {
+                return XCTFail("Accepted metadata must preserve the all-host controllers.")
+            }
+            let snapshot = try XCTUnwrap(snapshots.first)
+            let exportedHost = try exportedHostObject(from: snapshot)
+
+            XCTAssertEqual(reconciliation.hosts, [acceptedHost])
+            XCTAssertEqual(snapshot.host, BuildFlavor.appStore.normalizedHost(acceptedHost))
+            XCTAssertEqual(exportedHost["tier"] as? String, expectedTier)
+            XCTAssertEqual(exportedHost["notifications"] as? String, expectedPolicy)
+            XCTAssertEqual(snapshot.host.method, .tcp)
+            XCTAssertEqual(snapshot.host.port, PingMethod.tcp.defaultPort)
+            XCTAssertEqual(snapshot.session, before.session)
+            XCTAssertEqual(snapshot.health, before.health)
+            XCTAssertEqual(snapshot.series, before.series)
+            XCTAssertEqual(snapshot.series.samples, [sample])
+            currentHosts = reconciliation.hosts
+        }
+        let createdControllerTokens = await factory.createdControllerTokens
+        let stoppedControllerTokens = await factory.stoppedControllerTokens
+        let isRunning = await factory.isRunning(controllerToken: 1)
+        XCTAssertEqual(createdControllerTokens, [1])
+        XCTAssertTrue(stoppedControllerTokens.isEmpty)
+        XCTAssertTrue(isRunning)
+    }
+
     func testIOSAllHostsCoordinatorCosmeticEditPreservesNormalizedProbeMetadata() async {
         let host = HostConfig(
             id: UUID(),
@@ -5802,6 +5918,27 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(currentSnapshots.first?.series.samples.map(\.id), [newSample.id])
         let controllerTokens = await factory.createdControllerTokens
         XCTAssertEqual(controllerTokens, [1, 2])
+    }
+
+    private func hostWithForeignPresentationMetadata(
+        _ host: HostConfig,
+        tier: String,
+        notifications: String
+    ) throws -> HostConfig {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["tier"] = tier
+        object["notifications"] = notifications
+        return try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    private func exportedHostObject(from snapshot: LiveMonitorSessionSnapshot) throws -> [String: Any] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("history.json")
+        try HistoryExporter.write(samples: snapshot.series.samples, host: snapshot.host, format: .json, to: url)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        return try XCTUnwrap(document["host"] as? [String: Any])
     }
 }
 
