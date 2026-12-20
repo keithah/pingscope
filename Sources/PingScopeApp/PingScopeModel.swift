@@ -239,7 +239,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 // racing the publish chain could be overwritten by a save
                 // enqueued after it, resurrecting the opted-out snapshot.
                 let publishTask = widgetSnapshotPublishTask
-                Task { [weak self] in
+                widgetSnapshotPublishTask = Task { [weak self] in
                     await publishTask?.value
                     // Re-enabled in the meantime: don't delete the new snapshot.
                     guard await MainActor.run(body: { self?.widgetsEnabled != true }) else { return }
@@ -798,13 +798,39 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         host.displayName = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         host.address = host.address.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedHost = host
+        // Capture detector ownership before clearing the editor. An automatic
+        // insertion may still be queued, including one enqueued before this
+        // manual draft was opened.
+        let gatewayDraft = pendingDetectedGatewayDraftBaseline
         if pendingDraftEnablesLocalNetworkProbes && savedHost.requiresLocalNetworkPermission {
             allowsLocalNetworkProbes = true
         }
-        applyHostOptimistically(savedHost)
+        // A pending gateway's identity is resolved in the commit queue; do not
+        // expose a temporary second identity through configuredHosts meanwhile.
+        if gatewayDraft == nil {
+            applyHostOptimistically(savedHost)
+        }
         clearDraftHost()
         performUserHostMutation { runtime in
-            await runtime.upsertHost(savedHost)
+            var committedHost = savedHost
+            if let gatewayDraft,
+               let gateway = await runtime.currentSnapshot().hosts.first(where: \.isManagedDefaultGateway),
+               gateway.id != gatewayDraft.id {
+                committedHost.id = gateway.id
+                if savedHost.address == gatewayDraft.address {
+                    committedHost.address = gateway.address
+                }
+                if savedHost.method == gatewayDraft.method,
+                   (savedHost.port ?? savedHost.method.defaultPort ?? 0)
+                    == (gatewayDraft.port ?? gatewayDraft.method.defaultPort ?? 0) {
+                    committedHost.method = gateway.method
+                    committedHost.port = gateway.port
+                }
+                if savedHost.tier == gatewayDraft.tier {
+                    committedHost.tier = gateway.tier
+                }
+            }
+            await runtime.upsertHost(committedHost)
         }
     }
 

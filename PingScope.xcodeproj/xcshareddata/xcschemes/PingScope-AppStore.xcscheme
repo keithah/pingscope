@@ -77,17 +77,6 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "53AA6F432F441DAD009FEF3A"
-               BuildableName = "PingScopeMacAppTests.xctest"
-               BlueprintName = "PingScopeMacAppTests"
-               ReferencedContainer = "container:PingScope.xcodeproj">
-            </BuildableReference>
-         </TestableReference>
-         <TestableReference
-            skipped = "NO"
-            parallelizable = "NO">
-            <BuildableReference
-               BuildableIdentifier = "primary"
                BlueprintIdentifier = "54A000000000000000000025"
                BuildableName = "PingScopeExtensionSupportTests.xctest"
                BlueprintName = "PingScopeExtensionSupportTests"

@@ -167,6 +167,15 @@ extension PingScopeModel {
         }
     }
 
+    var pendingDetectedGatewayDraftBaseline: HostConfig? {
+        guard pendingDraftEnablesLocalNetworkProbes,
+              let baseline = detectedDraftEndpointBaseline,
+              baseline.isManagedDefaultGateway,
+              baseline.id == draftHostID,
+              baseline.id == editingHostID else { return nil }
+        return baseline
+    }
+
     func syncDefaultGatewayHost(_ resolvedHost: HostConfig) {
         if !allowsLocalNetworkProbes {
             allowsLocalNetworkProbes = true
@@ -182,6 +191,7 @@ extension PingScopeModel {
             updated.method = resolvedHost.method
             updated.port = resolvedHost.port
             if let existing, existing == updated {
+                self.reconcilePendingGatewayDraft(with: updated)
                 return
             }
 
@@ -202,10 +212,22 @@ extension PingScopeModel {
             if let existing {
                 self.updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
             }
+            self.reconcilePendingGatewayDraft(with: updated)
             if wasPrimary {
                 await runtime.selectPrimaryHost(updated.id)
             }
         }
+    }
+
+    private func reconcilePendingGatewayDraft(with gateway: HostConfig) {
+        guard let pending = pendingDetectedGatewayDraftBaseline,
+              pending.id != gateway.id else { return }
+        // Only the detected gateway draft adopts the committed identity.
+        // The endpoint helper preserves fields the user has already edited.
+        updateDetectedHostDraftEndpoint(from: gateway, replacing: pending)
+        draftHostID = gateway.id
+        editingHostID = gateway.id
+        detectedDraftEndpointBaseline?.id = gateway.id
     }
 
     func updateDetectedHostDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {

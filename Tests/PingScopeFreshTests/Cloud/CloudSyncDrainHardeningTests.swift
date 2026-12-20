@@ -6,6 +6,86 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testWholeSendDeferredSampleRetriesHonorServerDelayAndFallback() async throws {
+        try await assertDeferredSampleRetryDelays(perRecord: false)
+    }
+
+    func testPerRecordDeferredSampleRetriesHonorServerDelayAndFallback() async throws {
+        try await assertDeferredSampleRetryDelays(perRecord: true)
+    }
+
+    private func assertDeferredSampleRetryDelays(perRecord: Bool) async throws {
+        let scenarios: [(CKError, Duration)] = [
+            (CKError(.quotaExceeded, userInfo: [CKErrorRetryAfterKey: 120.0]), .seconds(120)),
+            (CKError(.internalError, userInfo: [CKErrorRetryAfterKey: 180.0]), .seconds(180)),
+            (CKError(.quotaExceeded), .seconds(1)),
+            (CKError(.internalError, userInfo: [CKErrorRetryAfterKey: Double.nan]), .seconds(1))
+        ]
+        for (error, expectedDelay) in scenarios {
+            let history = DrainHardeningOutbox()
+            let boundary = DrainHardeningBoundary()
+            let sleeper = GatedBackoffRecordingSleeper()
+            defer { sleeper.cancelAll() }
+            let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+            await service.setEnabled(true, hosts: [])
+            let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+            if perRecord {
+                await boundary.setFailures([sample.id: [error]])
+            } else {
+                await boundary.failWholeUploads(count: 1, error: error)
+            }
+            try await history.appendAndWait([sample])
+            _ = await service.uploadSamples([sample])
+            try await sleeper.waitForBackoffCount(1)
+            XCTAssertEqual(sleeper.backoffDelays(), [expectedDelay])
+            let pending = await history.unsyncedIDs()
+            XCTAssertEqual(pending, [sample.id], "deferred errors retain the unconfirmed row")
+
+            let shortHint = CKError(error.code, userInfo: [CKErrorRetryAfterKey: 0.25])
+            if perRecord {
+                await boundary.setFailures([sample.id: [shortHint]])
+            } else {
+                await boundary.failWholeUploads(count: 1, error: shortHint)
+            }
+            XCTAssertTrue(sleeper.releaseNext())
+            try await sleeper.waitForBackoffCount(2)
+            XCTAssertEqual(sleeper.backoffDelays(), [expectedDelay, .seconds(2)],
+                           "a short deferred hint still respects the next local backoff floor")
+            XCTAssertTrue(sleeper.releaseNext())
+            try await waitForDrain { await history.unsyncedIDs().isEmpty }
+            await service.setEnabled(false, hosts: [])
+        }
+    }
+
+    func testMixedDeferredAndTransientSampleErrorsHonorLongestHintAndAcknowledgeHealthyPeer() async throws {
+        for transientSeconds in [90.0, 240.0] {
+            let history = DrainHardeningOutbox()
+            let boundary = DrainHardeningBoundary()
+            let sleeper = GatedBackoffRecordingSleeper()
+            defer { sleeper.cancelAll() }
+            let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+            await service.setEnabled(true, hosts: [])
+            let samples = (0..<4).map { _ in PingResult.success(hostID: UUID(), latency: .milliseconds(2)) }
+            await boundary.setFailures([
+                samples[0].id: [CKError(.quotaExceeded, userInfo: [CKErrorRetryAfterKey: 120.0])],
+                samples[1].id: [CKError(.internalError, userInfo: [CKErrorRetryAfterKey: 180.0])],
+                samples[2].id: [CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: transientSeconds])]
+            ])
+            try await history.appendAndWait(samples)
+            _ = await service.uploadSamples(samples)
+            try await sleeper.waitForBackoffCount(1)
+
+            XCTAssertEqual(sleeper.backoffDelays(), [.seconds(max(180.0, transientSeconds))])
+            let pending = await history.unsyncedIDs()
+            let acknowledged = await history.acknowledgedIDs()
+            XCTAssertEqual(Set(pending), Set(samples.prefix(3).map(\.id)))
+            XCTAssertEqual(acknowledged, [samples[3].id])
+            XCTAssertTrue(sleeper.releaseNext())
+            try await waitForDrain { await history.unsyncedIDs().isEmpty }
+            await service.setEnabled(false, hosts: [])
+        }
+    }
+
     func testCapturedLaterDeletionPageCannotDeleteAnAlreadyRestoredHost() async throws {
         let cleanupGate = ManualCloudSleeper()
         defer { cleanupGate.cancelAll() }

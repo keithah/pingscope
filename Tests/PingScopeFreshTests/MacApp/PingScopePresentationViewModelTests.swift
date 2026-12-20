@@ -697,6 +697,143 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testPendingManualGatewayDraftReconcilesAutomaticIdentityBeforeSave() async throws {
+        for editsEndpoint in [false, true] {
+            try await withDetectedHostFixture(isStarlink: false, includesConfiguredHost: false) { model, runtime, manual in
+                let initial = await runtime.currentSnapshot()
+                model.liveDisplay.updateSnapshot(initial)
+                model.allowsLocalNetworkProbes = false
+                model.presentDetectedGatewayDraft(manual)
+                model.draftHostName = "My router"
+                model.draftIntervalMilliseconds = 31_000
+                model.draftNotificationPolicy = .enabled
+                if editsEndpoint {
+                    model.draftHostAddress = "192.168.9.1"
+                    model.draftMethod = .tcp
+                    model.draftPort = 8443
+                    model.draftNetworkTier = .ispEdge
+                }
+                var expected = model.draftHost
+                model.draftTestResultText = "12ms"
+                XCTAssertEqual(model.snapshot.hosts, initial.hosts, "manual detection remains draft-only")
+                XCTAssertFalse(model.allowsLocalNetworkProbes)
+                var automatic = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+                automatic.method = .udp
+                automatic.port = 53
+                automatic.tier = .upstream
+
+                model.syncDefaultGatewayHost(automatic)
+                await model.waitForHostMutationCommits()
+
+                let detected = await runtime.currentSnapshot()
+                XCTAssertEqual(detected.hosts, initial.hosts + [automatic], "automatic detection must not save the draft's name or settings")
+                expected.id = automatic.id
+                if !editsEndpoint {
+                    expected.address = automatic.address
+                    expected.method = automatic.method
+                    expected.port = automatic.port
+                    expected.tier = automatic.tier
+                }
+                XCTAssertEqual(model.draftHost, expected)
+                XCTAssertEqual(model.editingHostID, automatic.id)
+                XCTAssertEqual(model.draftTestResultText, editsEndpoint ? "12ms" : nil)
+
+                model.addDraftHost()
+                await model.waitForHostMutationCommits()
+                let saved = await runtime.currentSnapshot()
+                XCTAssertEqual(saved.hosts, initial.hosts + [expected], "renaming a pending draft must not leave a second gateway")
+            }
+        }
+    }
+
+    func testPendingGatewaySaveKeepsIdentityWhenAutomaticMutationHasNotStarted() async throws {
+        try await assertPendingGatewaySaveWhileDetectionQueued(automaticBeforeDraft: false)
+    }
+
+    func testPendingGatewaySaveReconcilesAutomaticDetectionQueuedBeforeManualDraft() async throws {
+        try await assertPendingGatewaySaveWhileDetectionQueued(automaticBeforeDraft: true)
+    }
+
+    func testCancelledPendingGatewayDraftDoesNotRebindAnUnrelatedEditor() async throws {
+        try await withDetectedHostFixture(isStarlink: false, includesConfiguredHost: false) { model, runtime, manual in
+            let initial = await runtime.currentSnapshot()
+            model.liveDisplay.updateSnapshot(initial)
+            model.presentDetectedGatewayDraft(manual)
+            let automatic = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+            model.syncDefaultGatewayHost(automatic)
+            model.clearDraftHost()
+            model.beginAddingHost()
+            model.draftHostName = "Unrelated service"
+            model.draftHostAddress = "8.8.8.8"
+            let unrelatedDraft = model.draftHost
+
+            await model.waitForHostMutationCommits()
+
+            let detected = await runtime.currentSnapshot()
+            XCTAssertEqual(detected.hosts, initial.hosts + [automatic])
+            XCTAssertEqual(model.draftHost, unrelatedDraft)
+            XCTAssertNil(model.editingHostID)
+            XCTAssertTrue(model.isCreatingHost)
+            XCTAssertFalse(model.pendingDraftEnablesLocalNetworkProbes)
+        }
+    }
+
+    private func assertPendingGatewaySaveWhileDetectionQueued(automaticBeforeDraft: Bool) async throws {
+        for editsEndpoint in [false, true] {
+            try await withDetectedHostFixture(isStarlink: false, includesConfiguredHost: false) { model, runtime, manual in
+                let initial = await runtime.currentSnapshot()
+                model.liveDisplay.updateSnapshot(initial)
+                let gate = PresentationHostMutationGate()
+                let entered = expectation(description: "earlier host mutation is suspended")
+                model.performAutomaticHostMutation { _ in
+                    entered.fulfill()
+                    await gate.wait()
+                }
+                await fulfillment(of: [entered], timeout: 2)
+                var automatic = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+                automatic.method = .udp
+                automatic.port = 53
+                automatic.tier = .upstream
+                if automaticBeforeDraft {
+                    model.syncDefaultGatewayHost(automatic)
+                }
+                model.presentDetectedGatewayDraft(manual)
+                model.draftHostName = "My queued router"
+                model.draftIntervalMilliseconds = 31_000
+                model.draftNotificationPolicy = .enabled
+                if editsEndpoint {
+                    model.draftHostAddress = "192.168.9.1"
+                    model.draftMethod = .tcp
+                    model.draftPort = 8443
+                    model.draftNetworkTier = .ispEdge
+                }
+                var expected = model.draftHost
+                if !automaticBeforeDraft {
+                    model.syncDefaultGatewayHost(automatic)
+                }
+
+                // Save clears the editor while both queued mutations still
+                // wait on the gate. Completion cannot depend on an open draft.
+                model.addDraftHost()
+                XCTAssertNil(model.editingHostID)
+                XCTAssertFalse(model.configuredHosts.contains { $0.id == manual.id }, "the unresolved optimistic identity must not become a cloud input")
+                await gate.release()
+                await model.waitForHostMutationCommits()
+
+                expected.id = automatic.id
+                if !editsEndpoint {
+                    expected.address = automatic.address
+                    expected.method = automatic.method
+                    expected.port = automatic.port
+                    expected.tier = automatic.tier
+                }
+                let saved = await runtime.currentSnapshot()
+                XCTAssertEqual(saved.hosts, initial.hosts + [expected], "queued detection and Save must share the canonical identity without losing edits")
+                XCTAssertEqual(model.configuredHosts, saved.hosts)
+            }
+        }
+    }
+
     func testRepeatedManualGatewayDetectionsPreserveUserEditsThatMatchAnIntermediateDetection() async throws {
         for changesOnlyPort in [false, true] {
             try await withDetectedHostFixture(isStarlink: false) { model, runtime, configured in
@@ -917,6 +1054,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
 
     private func withDetectedHostFixture(
         isStarlink: Bool,
+        includesConfiguredHost: Bool = true,
         _ body: @MainActor (PingScopeModel, PingRuntime, HostConfig) async -> Void
     ) async throws {
         let previous = UserDefaults.standard.allowsLocalNetworkProbes
@@ -931,10 +1069,11 @@ final class PingScopePresentationViewModelTests: XCTestCase {
             ? HostConfig.defaultStarlinkDish
             : DefaultGatewayDetector.gatewayHost(address: "192.168.1.1")
         configured.interval = .seconds(23)
+        let initialHosts = includesConfiguredHost ? [configured] : [HostConfig.defaultInternet]
         let sharedStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
-        try sharedStore.save(SharedHostStoreState(hosts: [configured], primaryHostID: configured.id))
+        try sharedStore.save(SharedHostStoreState(hosts: initialHosts, primaryHostID: initialHosts.first?.id))
         let runtime = PingRuntime(
-            hostStore: HostStore(defaultHosts: [configured], primaryHostID: configured.id),
+            hostStore: HostStore(defaultHosts: initialHosts, primaryHostID: initialHosts.first?.id),
             scheduler: MeasurementScheduler(probeFactory: PresentationNoopProbeFactory())
         )
         let model = PingScopeModel(
@@ -987,5 +1126,21 @@ private struct PresentationNoopProbeFactory: ProbeFactory {
 private struct PresentationNoopProbe: PingProbe {
     func measure(_ host: HostConfig) async -> PingResult {
         .failure(hostID: host.id, reason: .cancelled)
+    }
+}
+
+private actor PresentationHostMutationGate {
+    private var isReleased = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        guard !isReleased else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        isReleased = true
+        continuation?.resume()
+        continuation = nil
     }
 }

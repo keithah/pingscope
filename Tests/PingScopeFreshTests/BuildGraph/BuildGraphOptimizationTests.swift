@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
 import XCTest
 
 final class BuildGraphOptimizationTests: XCTestCase {
@@ -370,6 +373,26 @@ final class BuildGraphOptimizationTests: XCTestCase {
         let root = try repositoryRoot()
         let scheme = try String(contentsOf: root.appendingPathComponent("PingScope.xcodeproj/xcshareddata/xcschemes/PingScope-AppStore.xcscheme"), encoding: .utf8)
         XCTAssertFalse(scheme.contains("BlueprintName = \"PingScopeApp\""), "App Store scheme should not build the Developer ID app target")
+        let project = try String(contentsOf: root.appendingPathComponent("PingScope.xcodeproj/project.pbxproj"), encoding: .utf8)
+        let document = try XMLDocument(xmlString: scheme, options: [])
+        let enabledReferences = try document.nodes(
+            forXPath: "/Scheme/TestAction/Testables/TestableReference[@skipped='NO']/BuildableReference"
+        )
+        let enabledTargets = try enabledReferences.map { reference in
+            try XCTUnwrap((reference as? XMLElement)?.attribute(forName: "BlueprintName")?.stringValue)
+        }
+        let hostlessTargets: Set<String> = [
+            "PingScopeCoreTests", "PingScopeHistoryKitTests", "PingScopeCloudSyncTests",
+            "PingScopeiOSTests", "PingScopeExtensionSupportTests", "PingScopeBuildGraphTests",
+        ]
+        XCTAssertEqual(Set(enabledTargets), hostlessTargets, "Keep all six hostless targets without adding a test host from another flavor")
+        for name in enabledTargets {
+            let testTarget = try targetBlock(named: name, in: project)
+            XCTAssertFalse(
+                try target(testTarget, dependsOn: "PingScopeApp", in: project),
+                "Enabled test target \(name) pulls the Developer ID app into App Store testing"
+            )
+        }
     }
 
     func testSwiftPMUsesModuleAlignedTestTargets() throws {

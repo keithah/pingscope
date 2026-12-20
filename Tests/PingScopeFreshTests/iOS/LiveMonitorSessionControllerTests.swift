@@ -5547,6 +5547,89 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(stopRecords.map(\.date), [clock.baseDate.addingTimeInterval(12), clock.baseDate.addingTimeInterval(12)])
     }
 
+    func testIOSWidgetPreservesEffectiveProbeHealthForStoredLegacyICMPHost() async throws {
+        let suite = "IOSWidgetLegacyICMP.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = HostConfig(displayName: "Saved ICMP", address: "legacy.example", method: .icmp, port: nil)
+        let sharedStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+        try sharedStore.save(SharedHostStoreState(hosts: [host], selectedHostID: host.id))
+        let savedBytes = try XCTUnwrap(defaults.data(forKey: SharedHostStoreKeys.current))
+        let hostStore = PingScopeIOSHostStore(defaults: defaults)
+        let state = hostStore.load()
+        XCTAssertEqual(state.selectedHost.method, .icmp, "shared loading preserves the saved protocol")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 59_000))
+        let probe = IOSFirstResultThenSuspendedProbe(result: .success(
+            hostID: host.id, latency: .milliseconds(12), timestamp: clock.baseDate
+        ))
+        let controller = LiveMonitorSessionController(
+            host: state.selectedHost,
+            probeFactory: IOSFirstResultThenSuspendedProbeFactory(probe: probe),
+            policy: MonitorSessionPolicy(probeInterval: .seconds(60)),
+            clock: clock, now: { clock.currentDate }
+        )
+        addTeardownBlock { await controller.stop() }
+        await controller.start(duration: .continuous, at: clock.baseDate)
+        try await clock.waitForSleepers(atLeast: 1)
+        let live = await controller.snapshot()
+        XCTAssertEqual(live.host.method, .tcp)
+        XCTAssertEqual(live.host.port, 443)
+        XCTAssertEqual(live.series.samples.count, 1)
+
+        for includeRecentSamples in [false, true] {
+            let widget = PingScopeIOSWidgetSnapshotBuilder.make(
+                savedHosts: state.hosts, liveSnapshots: [live],
+                rememberedPrimaryHostID: host.id, scope: .focused,
+                generatedAt: clock.currentDate, isMonitoringActive: true,
+                includeRecentSamples: includeRecentSamples
+            )
+            XCTAssertEqual(widget.hosts.first?.method, .tcp)
+            XCTAssertEqual(widget.hosts.first?.port, 443)
+            XCTAssertEqual(widget.health.first?.status, .healthy)
+            XCTAssertEqual(widget.health.first?.latencyMilliseconds, 12)
+            XCTAssertEqual(widget.health.first?.latestResultAt, clock.baseDate)
+            XCTAssertEqual(widget.recentSamples.map(\.id), includeRecentSamples ? live.series.samples.map(\.id) : [])
+        }
+        XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.current), savedBytes)
+        XCTAssertEqual(hostStore.loadHostsReadOnly(), [host])
+        await controller.stop()
+    }
+
+    func testIOSAllHostsWidgetInputAcceptsEffectiveProbeForSavedLegacyICMP() async throws {
+        let host = HostConfig(displayName: "Saved ICMP", address: "legacy.example", method: .icmp, port: nil)
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 59_500))
+        let probe = IOSFirstResultThenSuspendedProbe(result: .success(
+            hostID: host.id, latency: .milliseconds(14), timestamp: clock.baseDate
+        ))
+        let factory = IOSRealAllHostsControllerFactory(probesByHostID: [host.id: probe], clock: clock)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        addTeardownBlock { await coordinator.stop() }
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        try await clock.waitForSleepers(atLeast: 1)
+        let snapshots = await coordinator.orderedSnapshots()
+        XCTAssertEqual(snapshots.first?.host.method, .tcp)
+        XCTAssertEqual(snapshots.first?.health.status, .healthy)
+        let inputValue = await coordinator.widgetSnapshotInput()
+        let input = try XCTUnwrap(inputValue, "saved ICMP must match the real controller's effective TCP configuration")
+        let reusedValue = await coordinator.widgetSnapshotInput(reusing: input)
+        let reused = try XCTUnwrap(reusedValue)
+        XCTAssertEqual(reused.snapshots, input.snapshots)
+
+        let widget = PingScopeIOSWidgetSnapshotBuilder.make(
+            savedHosts: [host], liveSnapshots: reused.snapshots,
+            rememberedPrimaryHostID: host.id, scope: .allHosts,
+            generatedAt: clock.currentDate, isMonitoringActive: true,
+            allHostsSessionStartedAt: reused.session?.startedAt
+        )
+        XCTAssertEqual(widget.hosts.first?.method, .tcp)
+        XCTAssertEqual(widget.hosts.first?.port, 443)
+        XCTAssertEqual(widget.health.first?.status, .healthy)
+        XCTAssertEqual(widget.health.first?.latencyMilliseconds, 14)
+        XCTAssertEqual(widget.recentSamples.map(\.id), snapshots.flatMap { $0.series.samples.map(\.id) })
+        await coordinator.stop()
+    }
+
     func testIOSAllHostsWidgetInputRefreshesPreviousRunAndReusesCurrentRun() async throws {
         let host = HostConfig(displayName: "Widget host", address: "widget.example")
         let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 60_000))

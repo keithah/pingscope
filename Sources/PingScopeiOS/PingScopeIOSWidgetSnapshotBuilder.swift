@@ -17,7 +17,11 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         includeRecentSamples: Bool = true,
         networkStatus: NetworkConnectivityStatus = .connected
     ) -> WidgetSnapshot {
-        let hosts = HostConfig.sanitizedHosts(savedHosts).filter { $0.isEnabled && $0.hasSupportedMethod }
+        let savedHosts = HostConfig.sanitizedHosts(savedHosts).filter { $0.isEnabled && $0.hasSupportedMethod }
+        // Shared/cloud state preserves the saved method. Match the endpoint
+        // actually probed on iOS without rewriting that stored configuration.
+        let hosts = BuildFlavor.appStore.normalizedHosts(savedHosts)
+        let savedHostsByID = Dictionary(uniqueKeysWithValues: savedHosts.map { ($0.id, $0) })
         let hostsByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
         var liveByHostID: [UUID: LiveMonitorSessionSnapshot] = [:]
         var staleLiveHostIDs: Set<UUID> = []
@@ -43,7 +47,8 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         var cachedRowsByHostID: [UUID: PingScopeIOSHostRowSnapshot] = [:]
         var cachedRowSamplesByHostID: [UUID: [PingResult]] = [:]
         for row in cachedRows {
-            guard let host = hostsByID[row.hostID] else { continue }
+            guard let host = hostsByID[row.hostID],
+                  let savedHost = savedHostsByID[row.hostID] else { continue }
             let matchingSamples = row.samples.filter { matchesEndpoint($0, host: host) }
             if cachedRowSamplesByHostID[row.hostID] == nil, !matchingSamples.isEmpty {
                 cachedRowSamplesByHostID[row.hostID] = matchingSamples
@@ -51,7 +56,10 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
             guard !staleLiveHostIDs.contains(row.hostID),
                   !matchingSamples.isEmpty,
                   matchingSamples.count == row.samples.count,
-                  row.endpointCaption == "\(host.method.displayName) \(host.address)" else { continue }
+                  // Focused cached rows display saved metadata, while their
+                  // samples must all prove the effective probe endpoint.
+                  row.endpointCaption == "\(host.method.displayName) \(host.address)"
+                    || row.endpointCaption == "\(savedHost.method.displayName) \(savedHost.address)" else { continue }
             if cachedRowsByHostID[row.hostID] == nil { cachedRowsByHostID[row.hostID] = row }
         }
         var cachedSeriesByHostID: [UUID: [PingResult]] = [:]

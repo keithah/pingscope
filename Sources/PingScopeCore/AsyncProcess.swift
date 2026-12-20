@@ -81,9 +81,8 @@ public enum AsyncProcess {
         let error = Pipe()
         process.standardOutput = output
         process.standardError = error
-        // Do not inherit the app's stdin, DYLD environment, or working
-        // directory: children read /dev/null, a scrubbed environment, and a
-        // fixed cwd regardless of caller state.
+        // Children read stdin from /dev/null, inherit the environment with only
+        // DYLD_* variables removed, and use a fixed cwd regardless of caller state.
         process.standardInput = FileHandle.nullDevice
         process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
         process.currentDirectoryURL = URL(fileURLWithPath: "/")

@@ -49,6 +49,47 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         XCTAssertEqual(widgetSnapshot.hosts.filter(\.isPrimary).map(\.id), [hosts[0].id])
     }
 
+    func testIOSWidgetCachedLegacyICMPUsesEffectiveProbeEndpointWithoutAdmittingOldSamples() throws {
+        let focused = HostConfig(displayName: "Focused", address: "focused.example")
+        let peer = HostConfig(displayName: "Saved ICMP", address: "legacy.example", method: .icmp, port: nil)
+        let effectivePeer = BuildFlavor.appStore.normalizedHost(peer)
+        let current = sample(hostID: peer.id, seconds: 12).withHostMetadata(from: effectivePeer)
+        // Rows retain successful samples; use one to exercise mixed-endpoint
+        // row rejection instead of having the row reducer discard the fixture.
+        let oldICMP = PingResult.success(
+            hostID: peer.id, latency: .milliseconds(800), timestamp: Date(timeIntervalSince1970: 20)
+        ).withHostMetadata(from: peer)
+
+        for cachedSamples in [[current], [current, oldICMP], [oldICMP]] {
+            let presentation = PingScopeIOSFocusedPeerPresentation(
+                hosts: [focused, peer], selectedHostID: focused.id,
+                selectedHealth: nil, samplesByHost: [peer.id: cachedSamples]
+            )
+            let row = try XCTUnwrap(presentation.rows.first { $0.hostID == peer.id })
+            XCTAssertEqual(row.endpointCaption, "ICMP legacy.example", "cached captions preserve saved metadata")
+            for includeRecentSamples in [false, true] {
+                let widget = PingScopeIOSWidgetSnapshotBuilder.make(
+                    savedHosts: [focused, peer], liveSnapshots: [],
+                    cachedRows: presentation.rows, cachedSeries: presentation.graphSeries,
+                    rememberedPrimaryHostID: peer.id, scope: .focused,
+                    generatedAt: Date(timeIntervalSince1970: 30), isMonitoringActive: true,
+                    includeRecentSamples: includeRecentSamples
+                )
+                let widgetHost = try XCTUnwrap(widget.hosts.first { $0.id == peer.id })
+                let health = try XCTUnwrap(widget.health.first { $0.hostID == peer.id })
+                XCTAssertEqual(widgetHost.method, .tcp)
+                XCTAssertEqual(widgetHost.port, 443)
+                XCTAssertEqual(widget.primaryHostID, peer.id)
+                let hasOnlyCurrentSamples = cachedSamples == [current]
+                XCTAssertEqual(health.latestResultAt, hasOnlyCurrentSamples ? current.timestamp : nil)
+                XCTAssertEqual(health.latencyMilliseconds, hasOnlyCurrentSamples ? 12 : nil)
+                XCTAssertNil(health.failureReason, "an ICMP result cannot describe the effective TCP endpoint")
+                let expectedSamples = includeRecentSamples && cachedSamples.contains(current) ? [current.id] : []
+                XCTAssertEqual(widget.recentSamples.map(\.id), expectedSamples)
+            }
+        }
+    }
+
     func testIOSWidgetCachedHealthAndLegacyMirrorUseTheSameLatestResult() async throws {
         let focused = HostConfig(displayName: "Focused", address: "focused.example")
         let peer = HostConfig(displayName: "Peer", address: "peer.example")

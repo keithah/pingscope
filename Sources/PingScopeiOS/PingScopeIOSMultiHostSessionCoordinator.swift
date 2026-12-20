@@ -448,8 +448,9 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         func matchesCurrentRun(_ snapshots: [LiveMonitorSessionSnapshot]) -> Bool {
             guard snapshots.count == entries.count else { return false }
             return zip(snapshots, entries).allSatisfy { snapshot, entry in
+                let effectiveHost = BuildFlavor.appStore.normalizedHost(entry.host)
                 guard snapshot.host.id == entry.host.id,
-                      snapshot.host.hasSameProbeConfiguration(as: entry.host) else { return false }
+                      snapshot.host.hasSameProbeConfiguration(as: effectiveHost) else { return false }
                 if snapshot.session?.startedAt == session?.startedAt { return true }
                 // A host added while stopped has no run yet. Its fresh empty
                 // state is valid alongside the previous run's ended rows.

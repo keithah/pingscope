@@ -1322,7 +1322,7 @@ public actor PingScopeCloudSyncService {
                 } else {
                     shouldStopDrain = true
                     if let error, Self.isServerTransientDeferred(error) {
-                        scheduledRetryDelay = deferredRetryDelay()
+                        scheduledRetryDelay = retryDelay(for: error)
                     }
                 }
             case let .confirmation(confirmation):
@@ -1388,9 +1388,12 @@ public actor PingScopeCloudSyncService {
                     // lifecycle/account-recovery signal instead of polling.
                     // Server-transient deferred errors (quota, internal,
                     // unknown) have no such signal guaranteed, so schedule a
-                    // capped-backoff retry for those.
-                    if deferredErrors.values.contains(where: { Self.isServerTransientDeferred($0) }) {
-                        scheduledRetryDelay = max(scheduledRetryDelay ?? .zero, deferredRetryDelay())
+                    // retry using server hints and the capped local backoff.
+                    let deferredDelays = deferredErrors.values
+                        .filter { Self.isServerTransientDeferred($0) }
+                        .map { retryDelay(for: $0) }
+                    if let delay = deferredDelays.max() {
+                        scheduledRetryDelay = max(scheduledRetryDelay ?? .zero, delay)
                     }
                 }
                 if !terminalIDs.isEmpty {
@@ -1517,10 +1520,6 @@ public actor PingScopeCloudSyncService {
 
     private func isRetryableSampleSaveError(_ error: CKError) -> Bool {
         sampleSaveDisposition(for: error) == .retry
-    }
-
-    private func deferredRetryDelay() -> Duration {
-        .seconds(min(1 << min(consecutiveRetryCount, 6), 60))
     }
 
     private static func isPerRecordDeferred(_ error: CKError) -> Bool {
