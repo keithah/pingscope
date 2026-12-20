@@ -336,6 +336,7 @@ struct UnitNumberField: View {
             let formatted = Self.text(for: newValue)
             if text != formatted, Self.number(from: text) != newValue {
                 text = formatted
+                showsValidationError = false
             }
         }
     }

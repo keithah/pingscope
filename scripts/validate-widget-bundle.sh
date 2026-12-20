@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_PATH="${1:-/Applications/PingScope.app}"
 GROUP_ID="${PING_SCOPE_APP_GROUP:-6R7S5GA944.group.com.hadm.PingScope}"
 WIDGET_PATH="${PING_SCOPE_WIDGET_PATH:-}"
@@ -37,22 +38,34 @@ require_entitlement "${APP_PATH}" "${GROUP_ID}" "app group"
 require_entitlement "${WIDGET_PATH}" "${GROUP_ID}" "widget app group"
 require_entitlement "${WIDGET_PATH}" "com.apple.security.app-sandbox" "widget sandbox"
 
-swift -e 'import Foundation
+# Interpret the widget's actual payload types and their Foundation-only
+# dependencies. This avoids a package build and keeps tolerant decoding in
+# one place. WidgetData's module import is unnecessary in this combined input.
+{
+cat "${ROOT_DIR}/Sources/PingScopeExtensionSupport/WidgetTimelineSupport.swift" \
+    "${ROOT_DIR}/Sources/PingScopeExtensionSupport/WidgetMultiHostGraphPresentation.swift" \
+    "${ROOT_DIR}/Sources/PingScopeExtensionSupport/WidgetSnapshotData.swift"
+sed '/^import PingScopeExtensionSupport$/d' "${ROOT_DIR}/PingScopeWidget/WidgetData.swift"
+cat <<'SWIFT'
 let suite = ProcessInfo.processInfo.environment["PING_SCOPE_APP_GROUP"] ?? "6R7S5GA944.group.com.hadm.PingScope"
 guard let defaults = UserDefaults(suiteName: suite) else {
   fatalError("missing suite \(suite)")
 }
-let fresh = defaults.data(forKey: "PingScopeWidgetSnapshot")?.count ?? 0
-let legacy = defaults.data(forKey: "widgetData")?.count ?? 0
-// The provider reads the snapshot first and falls back to legacy when the
-// snapshot is missing/empty, so either payload alone is a valid state.
-guard fresh > 0 || legacy > 0 else {
-  fatalError("neither PingScopeWidgetSnapshot nor legacy widgetData present; the widget would render no data")
+let fresh = defaults.data(forKey: "PingScopeWidgetSnapshot")
+let legacy = defaults.data(forKey: "widgetData")
+let decoder = JSONDecoder()
+decoder.dateDecodingStrategy = .iso8601
+let snapshot = fresh.flatMap { try? decoder.decode(WidgetSnapshotData.self, from: $0) }
+let fallback = snapshot == nil ? legacy.flatMap { try? decoder.decode(WidgetData.self, from: $0) } : nil
+guard snapshot != nil || fallback != nil else {
+  FileHandle.standardError.write(Data("FAIL: neither PingScopeWidgetSnapshot nor legacy widgetData can be decoded; the widget would render no data\n".utf8))
+  exit(1)
 }
-if fresh == 0 {
-  print("WARN: PingScopeWidgetSnapshot missing; widget falls back to legacy widgetData")
+if snapshot == nil {
+  print("WARN: PingScopeWidgetSnapshot missing or unreadable; widget falls back to legacy widgetData")
 }
-print("Widget defaults: PingScopeWidgetSnapshot=\(fresh) bytes widgetData=\(legacy) bytes")
-'
+print("Widget defaults: PingScopeWidgetSnapshot=\(fresh?.count ?? 0) bytes widgetData=\(legacy?.count ?? 0) bytes")
+SWIFT
+} | swift -
 
 echo "PASS: widget bundle validation passed (${WIDGET_PATH})"

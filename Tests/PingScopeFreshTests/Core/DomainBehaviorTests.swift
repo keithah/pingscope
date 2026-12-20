@@ -59,6 +59,67 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertEqual(sanitizedObject["notifications"] as? String, "digest")
     }
 
+    func testPresentationMetadataCopiesIncomingForeignValuesIntoExportedHost() throws {
+        let known = HostConfig(
+            displayName: "Current", address: "future.example", tier: .upstream, notifications: .muted
+        )
+        var fallback = known
+        fallback.tier = nil
+        fallback.notifications = .inherit
+        let previousForeign = try hostWithForeignPresentationValues(
+            known, tier: "satellite-v1", notifications: "digest-v1"
+        )
+        var incoming = try hostWithForeignPresentationValues(
+            known, tier: "satellite-v2", notifications: "digest-v2"
+        )
+        incoming.displayName = "Updated"
+
+        for current in [known, fallback, previousForeign] {
+            XCTAssertTrue(current.hasSameProbeConfiguration(as: incoming))
+            let updated = current.applyingPresentationMetadata(from: incoming)
+            let export = try HistoryExporter.data(samples: [], host: updated, format: .json)
+            let document = try XCTUnwrap(JSONSerialization.jsonObject(with: export) as? [String: Any])
+            let exportedHost = try XCTUnwrap(document["host"] as? [String: Any])
+
+            XCTAssertEqual(exportedHost["tier"] as? String, "satellite-v2")
+            XCTAssertEqual(exportedHost["notifications"] as? String, "digest-v2")
+            XCTAssertEqual(updated.displayName, incoming.displayName)
+            XCTAssertEqual(updated.id, current.id)
+            XCTAssertTrue(updated.hasSameProbeConfiguration(as: current))
+        }
+    }
+
+    func testPresentationMetadataPreservesForeignValuesWhenIncomingCopyHasOnlyCoercedFallbacks() throws {
+        let foreign = try hostWithForeignPresentationValues(
+            HostConfig(displayName: "Future", address: "future.example"),
+            tier: "satellite", notifications: "digest"
+        )
+        var coerced = foreign
+        coerced.displayName = "Renamed"
+        coerced.tier = nil
+        coerced.notifications = .inherit
+        var expected = foreign
+        expected.displayName = coerced.displayName
+
+        let updated = foreign.applyingPresentationMetadata(from: coerced)
+
+        XCTAssertEqual(updated, expected, "a cosmetic update cannot erase existing foreign values with their fallback representations")
+    }
+
+    func testPresentationMetadataAcceptsDifferentKnownTierAndNotificationPolicy() throws {
+        let foreign = try hostWithForeignPresentationValues(
+            HostConfig(displayName: "Future", address: "future.example"),
+            tier: "satellite", notifications: "digest"
+        )
+        var incoming = foreign
+        incoming.tier = .upstream
+        incoming.notifications = .muted
+
+        let updated = foreign.applyingPresentationMetadata(from: incoming)
+
+        XCTAssertEqual(updated, incoming, "a changed known value must replace the preserved foreign value")
+    }
+
     func testHostConfigRejectsMalformedPresentFieldsInsteadOfRewritingDefaults() throws {
         let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
         let malformed: [String: Any] = [
@@ -1538,6 +1599,17 @@ final class DomainBehaviorTests: XCTestCase {
 
     func testDefaultGatewayIntervalIsFiveSeconds() {
         XCTAssertEqual(HostConfig.defaultGatewayHost(address: "192.168.1.1").interval, .seconds(5))
+    }
+
+    private func hostWithForeignPresentationValues(
+        _ host: HostConfig,
+        tier: String,
+        notifications: String
+    ) throws -> HostConfig {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["tier"] = tier
+        object["notifications"] = notifications
+        return try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
     private func health(for host: HostConfig, statusAfter results: [PingResult]) -> HostHealth {

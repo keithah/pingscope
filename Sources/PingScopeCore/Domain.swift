@@ -336,13 +336,16 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
     public func applyingPresentationMetadata(from other: HostConfig) -> HostConfig {
         var copy = self
         copy.displayName = other.displayName
+        // Incoming foreign values take precedence. Otherwise:
         // Assign only when the coerced value really changes: assigning the
         // same fallback would clear a preserved foreign raw value.
-        if copy.tier != other.tier {
+        if copy.tier != other.tier || other.foreignTierRawValue != nil {
             copy.tier = other.tier
+            copy.foreignTierRawValue = other.foreignTierRawValue
         }
-        if copy.notifications != other.notifications {
+        if copy.notifications != other.notifications || other.foreignNotificationsRawValue != nil {
             copy.notifications = other.notifications
+            copy.foreignNotificationsRawValue = other.foreignNotificationsRawValue
         }
         copy.displayColor = other.displayColor?.validatedComponents
         return copy
