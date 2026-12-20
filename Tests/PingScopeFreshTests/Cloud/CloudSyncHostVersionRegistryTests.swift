@@ -6,6 +6,48 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+
+    func testDeletionMarkRetiresOnlyAKnownPreDeletionReservationAcrossRestart() async throws {
+        for ownership in ["older", "equal", "newer", "unordered"] {
+            let suiteName = "DeletionMarkFloorOwnership.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+            let registry = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let host = localHost("Accepted original")
+            let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+            let floor = now.addingTimeInterval(3_600)
+            await registry.recordIfNotSuperseded([CloudSyncHostVersion(config: host, modifiedAt: now)])
+            var edit = host
+            edit.displayName = "Unacknowledged reservation"
+            let earlyOrder = CloudSyncHostSnapshotOrder()
+            let reservationOrder = CloudSyncHostSnapshotOrder()
+            let lateOrder = CloudSyncHostSnapshotOrder()
+            let deletionOrder = ownership == "newer" ? earlyOrder : ownership == "equal" ? reservationOrder : lateOrder
+            if ownership == "unordered" {
+                // The wire floor alone provides no durable proof whether an
+                // unacknowledged upload preceded deletion or restored the host.
+                _ = await registry.changedVersions(for: [edit], modifiedAt: floor, snapshotOrder: reservationOrder)
+            } else {
+                await registry.reserveHostEdits([edit], modifiedAt: floor, snapshotOrder: reservationOrder)
+            }
+            await registry.markPendingDeletion(host.id, snapshotOrder: deletionOrder)
+            let shouldRetire = ownership == "older" || ownership == "equal"
+            let markedFloor = await registry.conflictModifiedAt(for: host.id)
+            XCTAssertEqual(markedFloor, shouldRetire ? now : floor,
+                           "mark D must persist only proven pre-D floor retirement: \(ownership)")
+            let pending = await registry.pendingDeletions()
+            XCTAssertEqual(pending, [host.id], "retirement must not acknowledge the deletion")
+
+            let restarted = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let orders = await restarted.pendingDeletionOrders()
+            await restarted.confirmDeletion(host.id, snapshotOrder: try XCTUnwrap(orders[host.id]))
+            let confirmedFloor = await restarted.conflictModifiedAt(for: host.id)
+            XCTAssertEqual(confirmedFloor, shouldRetire ? nil : floor,
+                           "restart must preserve newer and unordered intent without reviving retired intent: \(ownership)")
+            let again = CloudSyncHostVersionRegistry(suiteName: suiteName)
+            let persistedFloor = await again.conflictModifiedAt(for: host.id)
+            XCTAssertEqual(persistedFloor, shouldRetire ? nil : floor)
+        }
+    }
     func testConfirmedDeletionRetiresConflictProtectionAcrossRegistryRecreation() async throws {
         for remoteDeletion in [false, true] {
             let suiteName = "CloudSyncHostVersionRegistryTests.\(UUID().uuidString)"

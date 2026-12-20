@@ -1495,6 +1495,49 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testStarlinkEqualObservationBeforeSaveRefreshesOnlyUntouchedDraftFields() async throws {
+        for editedField in ["none", "address", "method", "port"] {
+            try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in
+                model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+                var expected = self.prepareStarlinkDraftForQueuedSave(model, host: configured)
+                var accepted = configured
+                accepted.address = "192.168.1.1"
+                accepted.port = 9000
+                expected.address = accepted.address
+                expected.port = accepted.port
+                switch editedField {
+                case "address":
+                    model.draftHostAddress = "192.168.9.1"
+                    expected.address = "192.168.9.1"
+                case "method":
+                    model.draftMethod = .tcp
+                    expected.method = .tcp
+                    expected.port = configured.port
+                case "port":
+                    model.draftPort = 8443
+                    expected.port = 8443
+                default:
+                    break
+                }
+
+                // An accepted runtime update does not reload the open draft.
+                // Detection finishes before Save, so Save captures its new token.
+                await runtime.upsertHost(accepted)
+                model.syncStarlinkHost(accepted)
+                await self.waitForPresentationHostMutations(model)
+
+                XCTAssertEqual(model.draftHost, expected, "the completed equal observation must refresh the open draft")
+                XCTAssertNil(model.draftTestResultText)
+                model.addDraftHost()
+                await self.waitForPresentationHostMutations(model)
+
+                let committed = await runtime.currentSnapshot()
+                XCTAssertEqual(committed.hosts, [expected])
+                XCTAssertEqual(model.configuredHosts, [expected])
+            }
+        }
+    }
+
     func testStarlinkSaveWithoutNewObservationPreservesCapturedEndpoint() async throws {
         for completesPriorObservation in [false, true] {
             try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in

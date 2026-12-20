@@ -705,6 +705,177 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertFalse(decisions.contains(.recovered(hostID: hostB.id)), "expected second host recovery to be coalesced in \(decisions)")
     }
 
+    func testRuntimeNewSoleHostDoesNotInheritRemovedOutageOwnership() async throws {
+        for removal in ["disable", "delete", "reconcile", "removeStarlink", "mute"] {
+            let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+            let hostA = HostConfig(displayName: "A", address: "a.example", tier: .remoteService, method: .starlink, thresholds: thresholds)
+            let hostB = HostConfig(displayName: "B", address: "b.example", tier: .remoteService, method: .starlink, thresholds: thresholds)
+            let hostC = HostConfig(displayName: "C", address: "c.example", tier: .remoteService, thresholds: thresholds)
+            let runtime = PingRuntime(
+                hostStore: HostStore(defaultHosts: [hostA, hostB]),
+                scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
+                notificationRules: NotificationRuleSet(
+                    cooldown: .zero,
+                    alertTypes: [.hostDown, .recovered, .internetLoss],
+                    diagnosisSensitivity: .conservative
+                )
+            )
+            let stream = await runtime.alerts()
+            let base = Date(timeIntervalSince1970: 11_100)
+            await runtime.ingest(.failure(hostID: hostA.id, reason: .timeout, timestamp: base))
+            await runtime.ingest(.failure(hostID: hostB.id, reason: .timeout, timestamp: base.addingTimeInterval(1)))
+            await runtime.upsertHost(hostC)
+            switch removal {
+            case "disable", "mute":
+                for var host in [hostA, hostB] {
+                    if removal == "disable" { host.isEnabled = false }
+                    else { host.notifications = .muted }
+                    await runtime.upsertHost(host)
+                }
+            case "delete":
+                await runtime.deleteHost(hostA.id)
+                await runtime.deleteHost(hostB.id)
+            case "reconcile":
+                await runtime.reconcileAcceptedHostState(SharedHostStoreState(hosts: [hostC], primaryHostID: hostC.id))
+            default:
+                let removed = await runtime.removeStarlinkHosts()
+                XCTAssertEqual(Set(removed), [hostA.id, hostB.id])
+            }
+            await runtime.stopMeasurements()
+            await runtime.ingest(.failure(hostID: hostC.id, reason: .timeout, timestamp: base.addingTimeInterval(2)))
+            await runtime.ingest(.success(hostID: hostC.id, latency: .milliseconds(5), timestamp: base.addingTimeInterval(3)))
+            await runtime.stop()
+
+            let decisions = await collectDecisions(from: stream)
+            XCTAssertEqual(decisions, [
+                .hostDown(hostID: hostA.id), .internetLoss,
+                .hostDown(hostID: hostC.id), .recovered(hostID: hostC.id)
+            ], "An unrelated host must own its down/recovery pair after \(removal): \(decisions)")
+        }
+    }
+
+    func testRuntimeSurvivingOriginalHostKeepsBroadOutageRecovery() async throws {
+        for removal in ["disable", "delete", "reconcile"] {
+            let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+            var hostA = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)
+            let hostB = HostConfig(displayName: "B", address: "b.example", thresholds: thresholds)
+            let runtime = PingRuntime(
+                hostStore: HostStore(defaultHosts: [hostA, hostB]),
+                scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
+                notificationRules: NotificationRuleSet(
+                    cooldown: .zero,
+                    alertTypes: [.hostDown, .recovered, .internetLoss],
+                    diagnosisSensitivity: .conservative
+                )
+            )
+            let stream = await runtime.alerts()
+            let base = Date(timeIntervalSince1970: 11_200)
+            await runtime.ingest(.failure(hostID: hostA.id, reason: .timeout, timestamp: base))
+            await runtime.ingest(.failure(hostID: hostB.id, reason: .timeout, timestamp: base.addingTimeInterval(1)))
+            switch removal {
+            case "disable":
+                hostA.isEnabled = false
+                await runtime.upsertHost(hostA)
+            case "delete":
+                await runtime.deleteHost(hostA.id)
+            default:
+                await runtime.reconcileAcceptedHostState(SharedHostStoreState(hosts: [hostB], primaryHostID: hostB.id))
+            }
+            await runtime.stopMeasurements()
+            await runtime.ingest(.failure(hostID: hostB.id, reason: .timeout, timestamp: base.addingTimeInterval(2)))
+            await runtime.ingest(.success(hostID: hostB.id, latency: .milliseconds(5), timestamp: base.addingTimeInterval(3)))
+            await runtime.stop()
+
+            let decisions = await collectDecisions(from: stream)
+            XCTAssertEqual(decisions, [.hostDown(hostID: hostA.id), .internetLoss, .pathRecovered],
+                           "The original remaining participant must retain one broad recovery after \(removal).")
+        }
+    }
+
+    func testBroadOutageRetiresDisjointOwnershipBeforeCountAndMissingSampleReturns() {
+        let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        let hostA = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)
+        let hostB = HostConfig(displayName: "B", address: "b.example", thresholds: thresholds)
+        let hostC = HostConfig(displayName: "C", address: "c.example", thresholds: thresholds)
+        let hostD = HostConfig(displayName: "D", address: "d.example", thresholds: thresholds)
+        func down(_ host: HostConfig) -> HostHealth {
+            var health = HostHealth(hostID: host.id, thresholds: thresholds)
+            health.ingest(.failure(hostID: host.id, reason: .timeout))
+            return health
+        }
+        let health = [hostA.id: down(hostA), hostB.id: down(hostB), hostC.id: down(hostC)]
+        for delivered in [false, true] {
+            for currentHosts in [[], [hostC], [hostC, hostD]] {
+                var coordinator = BroadOutageAlertCoordinator()
+                guard case .internetLoss = coordinator.aggregateCandidate(hosts: [hostA, hostB], healthByHost: health, rules: NotificationRuleSet()) else {
+                    XCTFail("The fixture must first detect the original outage.")
+                    continue
+                }
+                if delivered {
+                    coordinator.recordDelivered(.internetLoss, hosts: [hostA, hostB], healthByHost: health)
+                }
+                // D has no sample: cleanup must precede both early returns.
+                XCTAssertNil(coordinator.aggregateCandidate(hosts: currentHosts, healthByHost: health, rules: NotificationRuleSet()))
+                XCTAssertFalse(coordinator.isPathAlertActive)
+                if currentHosts.isEmpty {
+                    XCTAssertNil(coordinator.aggregateCandidate(hosts: [hostC], healthByHost: health, rules: NotificationRuleSet()))
+                }
+                XCTAssertFalse(coordinator.shouldSuppressTransition(.hostDown(hostID: hostC.id), diagnosisAlert: nil, aggregateAlert: nil))
+                XCTAssertNil(coordinator.pathRecoveredAlertIfNeeded(rules: NotificationRuleSet()))
+            }
+        }
+    }
+
+    func testSuppressedNewHostDoesNotBecomeAnOriginalOutageParticipant() {
+        let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        let hosts = ["A", "B", "C"].map { HostConfig(displayName: $0, address: "\($0).example", thresholds: thresholds) }
+        let health = Dictionary(uniqueKeysWithValues: hosts.map { host in
+            var value = HostHealth(hostID: host.id, thresholds: thresholds)
+            value.ingest(.failure(hostID: host.id, reason: .timeout))
+            return (host.id, value)
+        })
+        var coordinator = BroadOutageAlertCoordinator()
+        coordinator.recordDelivered(.internetLoss, hosts: Array(hosts.prefix(2)), healthByHost: health)
+        XCTAssertNil(coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: NotificationRuleSet()))
+        XCTAssertTrue(coordinator.shouldSuppressTransition(.hostDown(hostID: hosts[2].id), diagnosisAlert: nil, aggregateAlert: nil))
+
+        XCTAssertNil(coordinator.aggregateCandidate(hosts: [hosts[2]], healthByHost: health, rules: NotificationRuleSet()))
+        XCTAssertFalse(coordinator.isPathAlertActive)
+        XCTAssertNil(coordinator.pathRecoveredAlertIfNeeded(rules: NotificationRuleSet()))
+        XCTAssertTrue(coordinator.shouldSuppressTransition(.recovered(hostID: hosts[2].id), diagnosisAlert: nil, aggregateAlert: nil),
+                      "Retiring old ownership must retain the pairing for C's already-elided down edge.")
+    }
+
+    func testBroadDiagnosisOwnershipKeepsAffectedOriginalHostButNotUnsampledHost() {
+        let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        let hostA = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)
+        let hostB = HostConfig(displayName: "B", address: "b.example", thresholds: thresholds)
+        let hostC = HostConfig(displayName: "Unsampled", address: "c.example", thresholds: thresholds)
+        for decision in [AlertDecision.localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded(tier: .upstream)] {
+            let health = Dictionary(uniqueKeysWithValues: [hostA, hostB].map { host in
+                var value = HostHealth(hostID: host.id, thresholds: thresholds)
+                value.ingest(decision == .pathDegraded(tier: .upstream)
+                    ? .success(hostID: host.id, latency: .milliseconds(200))
+                    : .failure(hostID: host.id, reason: .timeout))
+                return (host.id, value)
+            })
+            var original = BroadOutageAlertCoordinator()
+            original.recordDelivered(decision, hosts: [hostA, hostB, hostC], healthByHost: health)
+            XCTAssertNil(original.aggregateCandidate(hosts: [hostB], healthByHost: health, rules: NotificationRuleSet()))
+            XCTAssertTrue(original.isPathAlertActive, "A degraded original host also owns the broad recovery.")
+            var healthyB = HostHealth(hostID: hostB.id, thresholds: thresholds)
+            healthyB.ingest(.success(hostID: hostB.id, latency: .milliseconds(5)))
+            XCTAssertNil(original.aggregateCandidate(hosts: [hostB], healthByHost: [hostB.id: healthyB], rules: NotificationRuleSet()))
+            XCTAssertEqual(original.pathRecoveredAlertIfNeeded(rules: NotificationRuleSet()), .pathRecovered)
+            XCTAssertNil(original.pathRecoveredAlertIfNeeded(rules: NotificationRuleSet()))
+
+            var unrelated = BroadOutageAlertCoordinator()
+            unrelated.recordDelivered(decision, hosts: [hostA, hostB, hostC], healthByHost: health)
+            XCTAssertNil(unrelated.aggregateCandidate(hosts: [hostC], healthByHost: health, rules: NotificationRuleSet()))
+            XCTAssertFalse(unrelated.isPathAlertActive, "A configured host without outage evidence must not inherit ownership.")
+        }
+    }
+
     func testPathAlertFlagClearsOnObservedRecoveryEvenWhenRecoveryNotDeliverable() {
         let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
         let hostA = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)

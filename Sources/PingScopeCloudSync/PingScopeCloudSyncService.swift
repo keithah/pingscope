@@ -456,6 +456,15 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         if let current = pendingDeletionOrdersByID[id], order.precedes(current) { return order }
         pendingDeletionIDs.insert(id)
         pendingDeletionOrdersByID[id] = order
+        // Capture pre-deletion ownership before restart loses reservation order.
+        // Retire only this exact older floor; later restores mint above it and
+        // clear the marker, while unordered persisted floors stay protected.
+        if let reservation = hostEditReservationsByID[id],
+           let reservedOrder = reservation.version.snapshotOrder,
+           !order.precedes(reservedOrder),
+           queuedModifiedAtByID[id] == reservation.version.modifiedAt {
+            retiredQueuedModifiedAtByID[id] = reservation.version.modifiedAt
+        }
         persist()
         return order
     }

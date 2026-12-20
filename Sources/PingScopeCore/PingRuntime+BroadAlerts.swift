@@ -8,6 +8,7 @@ enum BroadOutageAggregateCandidate: Equatable {
 struct BroadOutageAlertCoordinator {
     private var aggregateInternetOutageActive = false
     private var pathAlertActive = false
+    private var outageHostIDs: Set<UUID> = []
     private var recoverySuppressionHostIDs: Set<UUID> = []
 
     var isPathAlertActive: Bool {
@@ -20,17 +21,28 @@ struct BroadOutageAlertCoordinator {
         rules: NotificationRuleSet
     ) -> BroadOutageAggregateCandidate? {
         let alertableHostIDs = Self.alertableHostIDs(hosts)
+        // Only the original affected hosts own this outage. A newly added
+        // host may have a transition suppressed by it, but must not inherit
+        // that ownership after the original participants stop being alertable.
+        outageHostIDs.formIntersection(alertableHostIDs)
+        if outageHostIDs.isEmpty {
+            aggregateInternetOutageActive = false
+            pathAlertActive = false
+        }
         guard rules.isEnabled, alertableHostIDs.count > 1 else {
             aggregateInternetOutageActive = false
             // Detection state must not outlive the configuration that produced
             // it: a flag left set while alerts are disabled would suppress
             // every alert for the next outage after re-enabling until a
-            // healthy sample happens to arrive. Only clear on disabled —
-            // with a single alertable host the diagnosis path owns recovery
-            // delivery (pathRecoveredAlertIfNeeded), and clearing here on
-            // every sample would lose that one-host recovery alert.
+            // healthy sample happens to arrive. A surviving original host
+            // still owns diagnosis-path recovery (pathRecoveredAlertIfNeeded);
+            // clearing merely because it is the only alertable host would
+            // lose that recovery. Disjoint ownership was already retired above.
             if !rules.isEnabled {
                 pathAlertActive = false
+            }
+            if !pathAlertActive {
+                outageHostIDs.removeAll()
             }
             return nil
         }
@@ -52,6 +64,7 @@ struct BroadOutageAlertCoordinator {
             // receive the enabled per-host transitions.
             if rules.alertTypes.contains(.internetLoss) {
                 aggregateInternetOutageActive = true
+                outageHostIDs = failedHostIDs
                 recoverySuppressionHostIDs.formUnion(
                     Self.currentFailingAlertableHostIDs(hosts: hosts, healthByHost: healthByHost)
                 )
@@ -67,6 +80,7 @@ struct BroadOutageAlertCoordinator {
             // that begins while recovery delivery is disabled.
             let wasPathAlertActive = pathAlertActive
             pathAlertActive = false
+            outageHostIDs.removeAll()
             if wasPathAlertActive, shouldDeliverPathRecovered(rules: rules) {
                 return .pathRecovered
             }
@@ -79,6 +93,7 @@ struct BroadOutageAlertCoordinator {
     mutating func pathRecoveredAlertIfNeeded(rules: NotificationRuleSet) -> AlertDecision? {
         let wasPathAlertActive = pathAlertActive
         pathAlertActive = false
+        outageHostIDs.removeAll()
         guard wasPathAlertActive, shouldDeliverPathRecovered(rules: rules) else { return nil }
         return .pathRecovered
     }
@@ -90,6 +105,15 @@ struct BroadOutageAlertCoordinator {
     ) {
         switch decision {
         case .internetLoss, .localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded:
+            if !aggregateInternetOutageActive, !pathAlertActive {
+                outageHostIDs = Self.currentFailingAlertableHostIDs(hosts: hosts, healthByHost: healthByHost)
+                if case .pathDegraded = decision {
+                    let alertableHostIDs = Self.alertableHostIDs(hosts)
+                    outageHostIDs.formUnion(healthByHost.values.compactMap { health in
+                        alertableHostIDs.contains(health.hostID) && health.status == .degraded ? health.hostID : nil
+                    })
+                }
+            }
             if decision == .internetLoss {
                 aggregateInternetOutageActive = true
             }
@@ -98,6 +122,7 @@ struct BroadOutageAlertCoordinator {
         case .pathRecovered:
             aggregateInternetOutageActive = false
             pathAlertActive = false
+            outageHostIDs.removeAll()
         default:
             break
         }
@@ -131,6 +156,7 @@ struct BroadOutageAlertCoordinator {
     mutating func reset() {
         aggregateInternetOutageActive = false
         pathAlertActive = false
+        outageHostIDs.removeAll()
         recoverySuppressionHostIDs.removeAll()
     }
 

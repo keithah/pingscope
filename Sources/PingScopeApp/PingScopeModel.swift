@@ -463,10 +463,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         self.widgetsEnabled = widgetsEnabled
         self.isCloudSyncEnabled = PingScopeCloudSyncPreference.isEnabled(in: cloudSyncDefaults)
         self.lastCloudSyncHostIDs = Set(loadedHosts.hosts.map(\.id))
-        // Intentionally NOT seeded from loaded hosts: seeding marks the
-        // launch upload as already done and can suppress a needed first
-        // upload. The service registry dedupes unchanged hosts itself.
-        self.lastCloudSyncHostsByID = [:]
+        // Loaded hosts are an observation baseline, not a new local edit.
+        // On enable, the service fetches remote state before publishing its
+        // reconciled initial snapshot and recovering unacknowledged versions.
+        self.lastCloudSyncHostsByID = Dictionary(uniqueKeysWithValues: loadedHosts.hosts.map { ($0.id, $0) })
         self.overlayFrame = UITestingEnvironment.defaults.overlayFrame ?? NSRect(x: 80, y: 620, width: 240, height: 96)
         // The property defaults are factory hosts; the loaded configuration
         // must be installed before anything reads configuredHosts (Settings
@@ -1357,9 +1357,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // Advance caches synchronously at queue time (the dedupe guard must
         // compare against the latest QUEUED state, or a revert-to-original
         // edit landing while an upload is pending would be swallowed).
-        // A lost upload is recovered on next launch: the caches are not
-        // seeded from loaded hosts, and the service registry dedupes
-        // against its own persisted versions.
+        // A lost upload is recovered on next enable from the service's
+        // persisted versions after its startup fetch. Observing loaded hosts
+        // must not manufacture a fresh edit before that reconciliation.
         lastCloudSyncHostIDs = currentIDs
         lastCloudSyncHostsByID = hostsByID
         // Chained serially: concurrent persist tasks completing out of

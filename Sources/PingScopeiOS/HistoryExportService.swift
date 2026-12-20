@@ -122,6 +122,7 @@ public final class HistoryExportCoordinator: ObservableObject {
     private let store: (any PingHistoryStore)?
     private let service: any HistoryExportServicing
     private var requestGeneration: UInt64 = 0
+    private var presentedSharePayload: HistorySharePayload?
     /// Per-request idempotence for activityDidFinish: both the sheet
     /// binding setter and the completion handler can fire for one
     /// dismissal, but only the first may bump the generation.
@@ -145,8 +146,10 @@ public final class HistoryExportCoordinator: ObservableObject {
         didFinishCurrentRequest = false
         let generation = requestGeneration
         errorMessage = nil
-        if let existingFiles = sharePayload?.files {
-            service.removeTemporaryFiles(existingFiles)
+        if let existing = sharePayload {
+            if existing.id != presentedSharePayload?.id {
+                service.removeTemporaryFiles(existing.files)
+            }
             sharePayload = nil
         }
         guard let store else {
@@ -180,8 +183,10 @@ public final class HistoryExportCoordinator: ObservableObject {
         didFinishCurrentRequest = false
         let generation = requestGeneration
         errorMessage = nil
-        if let existingFiles = sharePayload?.files {
-            service.removeTemporaryFiles(existingFiles)
+        if let existing = sharePayload {
+            if existing.id != presentedSharePayload?.id {
+                service.removeTemporaryFiles(existing.files)
+            }
             sharePayload = nil
         }
         do {
@@ -205,8 +210,10 @@ public final class HistoryExportCoordinator: ObservableObject {
         didFinishCurrentRequest = false
         let generation = requestGeneration
         errorMessage = nil
-        if let existingFiles = sharePayload?.files {
-            service.removeTemporaryFiles(existingFiles)
+        if let existing = sharePayload {
+            if existing.id != presentedSharePayload?.id {
+                service.removeTemporaryFiles(existing.files)
+            }
             sharePayload = nil
         }
         do {
@@ -227,10 +234,26 @@ public final class HistoryExportCoordinator: ObservableObject {
         }
     }
 
+    public func activityWillPresent(payloadID: UUID) {
+        guard presentedSharePayload == nil,
+              let payload = sharePayload, payload.id == payloadID else { return }
+        presentedSharePayload = payload
+    }
+
     public func activityDidFinish(completed: Bool, payloadID: UUID? = nil) {
         // A different sheet, or a delayed callback from an older one, must
         // not discard an export that has not been presented yet.
-        if let payloadID, sharePayload?.id != payloadID { return }
+        let finishedPayloadID = payloadID ?? presentedSharePayload?.id
+        if let presented = presentedSharePayload, presented.id == finishedPayloadID {
+            presentedSharePayload = nil
+            service.removeTemporaryFiles(presented.files)
+            // The presented sheet can outlive its request. Its dismissal must
+            // not clear or invalidate a replacement, including one still exporting.
+            guard sharePayload?.id == presented.id else { return }
+            sharePayload = nil
+        } else if let finishedPayloadID, sharePayload?.id != finishedPayloadID {
+            return
+        }
         // Idempotent per request: both the sheet binding setter and the
         // completion handler can fire for one dismissal. The first call
         // bumps the generation (invalidating any in-flight export) and

@@ -230,6 +230,11 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         let generation = UUID()
     }
 
+    private struct RetiredHistoryEntry: Sendable {
+        let entry: ControllerEntry
+        let retirementID = UUID()
+    }
+
     private struct ConditionalReconciliation: Sendable {
         let beforeDestructiveCommit: @MainActor @Sendable () async -> Void
         let isCurrent: @MainActor @Sendable () -> Bool
@@ -250,6 +255,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     private let measurementObserver: PingScopeIOSMeasurementObserver
     private let lifecycleTransactions = PingScopeIOSMultiHostLifecycleTransactions()
     private var controllers: [UUID: ControllerEntry] = [:]
+    private var retiredHistoryEntries: [UUID: RetiredHistoryEntry] = [:]
     private var orderedHostIDs: [UUID] = []
     /// The topology readers are allowed to see. Replaced wholesale only at
     /// reconcile commit/rollback, so concurrent snapshot/deadline readers
@@ -293,7 +299,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         }
     }
 
-    /// Flushes a committed controller set without changing its session state.
+    /// Flushes current and retired history owners without changing live state.
     @discardableResult
     public func flushHistory() async -> Bool {
         await lifecycleTransactions.perform { [weak self] in
@@ -383,13 +389,23 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
 
     private func flushHistoryTransaction() async -> Bool {
         let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
-        return await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+        let retiredEntries = Array(retiredHistoryEntries.values)
+        return await withTaskGroup(of: (UUID, UUID?, Bool).self, returning: Bool.self) { group in
             for entry in orderedEntries {
-                group.addTask { await entry.controller.flushHistory() }
+                group.addTask { (entry.generation, nil, await entry.controller.flushHistory()) }
+            }
+            for retired in retiredEntries {
+                group.addTask {
+                    (retired.entry.generation, retired.retirementID, await retired.entry.controller.flushHistory())
+                }
             }
             var completed = true
-            for await flushed in group {
-                if !flushed { completed = false }
+            for await (generation, retirementID, flushed) in group {
+                if !flushed {
+                    completed = false
+                } else if let retirementID {
+                    finishHistoryRetirement(generation: generation, retirementID: retirementID)
+                }
             }
             return completed
         }
@@ -700,8 +716,12 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     ) async {
         for entry in createdEntries {
             await entry.controller.stop(reason: .userStopped, at: date)
+            retainRetiredHistory(entry)
         }
         controllers = state.controllers
+        for entry in state.controllers.values {
+            retiredHistoryEntries.removeValue(forKey: entry.generation)
+        }
         orderedHostIDs = state.orderedHostIDs
         aggregateSession = state.aggregateSession
         publishVisibleTopology()
@@ -718,8 +738,33 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     /// Removal bookkeeping shared by the sequential and parallel removal
     /// paths so the two cannot drift apart.
     private func forgetController(hostID: UUID) {
-        controllers.removeValue(forKey: hostID)
+        if let entry = controllers.removeValue(forKey: hostID) {
+            retainRetiredHistory(entry)
+        }
         seriesPreservedForScopeRoundTrip.removeValue(forKey: hostID)
+    }
+
+    private func retainRetiredHistory(_ entry: ControllerEntry) {
+        guard retiredHistoryEntries[entry.generation] == nil else { return }
+        let retired = RetiredHistoryEntry(entry: entry)
+        retiredHistoryEntries[entry.generation] = retired
+        // Usually stop already drained the writer. Release that owner with a
+        // bounded check off the lifecycle lane; failures remain in later
+        // explicit flushes while the writer continues its own retry policy.
+        Task.detached { [weak self] in
+            guard await entry.controller.flushHistory() else { return }
+            await self?.finishHistoryRetirement(
+                generation: entry.generation,
+                retirementID: retired.retirementID
+            )
+        }
+    }
+
+    private func finishHistoryRetirement(generation: UUID, retirementID: UUID) {
+        // Rollback may restore and later retire the same controller again.
+        // A completion from its earlier retirement cannot release that owner.
+        guard retiredHistoryEntries[generation]?.retirementID == retirementID else { return }
+        retiredHistoryEntries.removeValue(forKey: generation)
     }
 
     private func stopAndRemoveController(hostID: UUID, at date: Date) async {

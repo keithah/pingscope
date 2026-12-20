@@ -721,8 +721,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     func shareSheetWillPresent(payloadID: UUID) {
-        guard let payload = diagnosticsSharePayload, payload.id == payloadID else { return }
-        presentedDiagnosticsSharePayload = payload
+        if let payload = diagnosticsSharePayload, payload.id == payloadID {
+            presentedDiagnosticsSharePayload = payload
+        } else {
+            historyExportCoordinator?.activityWillPresent(payloadID: payloadID)
+        }
     }
 
     func shareSheetDismissed(payloadID: UUID) {

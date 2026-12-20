@@ -257,7 +257,8 @@ public actor LiveMonitorSessionController {
     }
 
     /// Drains buffered history without ending or resetting the live session.
-    /// A failed write or deadline leaves the buffer available for a later retry.
+    /// A failed write, deadline, or accepted sample still crossing its observer
+    /// leaves completion unconfirmed so a later call can retry.
     @discardableResult
     public func flushHistory() async -> Bool {
         await historyWriter?.flushNow() ?? true
@@ -424,6 +425,10 @@ public actor LiveMonitorSessionController {
     }
 
     private func ingest(_ result: PingResult) async -> (previous: HealthStatus, current: HealthStatus) {
+        // Register synchronously before live acceptance can cross an await.
+        // Focused replacements share this writer and must see the same work.
+        historyWriter?.beginAcceptedIngest()
+        defer { historyWriter?.endAcceptedIngest() }
         let previousStatus = health.status
         health.ingest(result)
         let currentStatus = health.status
@@ -443,6 +448,31 @@ public actor LiveMonitorSessionController {
     }
 }
 
+private final class LiveHistoryAcceptedIngests: @unchecked Sendable {
+    struct Snapshot: Equatable, Sendable {
+        var count = 0
+        var revision: UInt64 = 0
+    }
+
+    private let lock = NSLock()
+    private var value = Snapshot()
+
+    func begin() {
+        lock.withLock {
+            value.count += 1
+            value.revision &+= 1
+        }
+    }
+
+    func end() {
+        lock.withLock { value.count -= 1 }
+    }
+
+    func snapshot() -> Snapshot {
+        lock.withLock { value }
+    }
+}
+
 private actor LiveHistoryWriteBuffer {
     private let store: any PingHistoryStore
     private let maxBatchSize: Int
@@ -453,6 +483,7 @@ private actor LiveHistoryWriteBuffer {
     private var consecutiveFailureCount = 0
     private var lastFailureLogAt: Date?
     private var activeForcedFlushWaiterCount = 0
+    private nonisolated let acceptedIngests = LiveHistoryAcceptedIngests()
 
     init(
         store: any PingHistoryStore,
@@ -475,8 +506,17 @@ private actor LiveHistoryWriteBuffer {
         }
     }
 
+    nonisolated func beginAcceptedIngest() {
+        acceptedIngests.begin()
+    }
+
+    nonisolated func endAcceptedIngest() {
+        acceptedIngests.end()
+    }
+
     @discardableResult
     func flushNow() async -> Bool {
+        let acceptanceBeforeFlush = acceptedIngests.snapshot()
         // Overall deadline: race the drain against 2s so a failing store
         // (retry backoff up to 8s, or a stuck append) cannot wedge flush
         // callers. Retain the same drain across deadlines, including any
@@ -502,10 +542,17 @@ private actor LiveHistoryWriteBuffer {
         observer.cancel()
         await deadline.value
         await observer.value
-        if !completed {
+        let acceptanceAfterFlush = acceptedIngests.snapshot()
+        // A stable, empty acceptance set proves no live sample is still
+        // waiting to enter this writer. Changes during the attempt return
+        // false conservatively, even if that new sample has already landed.
+        let fullyDrained = completed
+            && acceptanceBeforeFlush.count == 0
+            && acceptanceBeforeFlush == acceptanceAfterFlush
+        if !fullyDrained {
             NSLog("PingScope iOS history forced flush incomplete pending=\(pending.count)")
         }
-        return completed
+        return fullyDrained
     }
 
     private func startForcedDrain() -> AsyncFirstResult<Bool> {

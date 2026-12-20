@@ -9,6 +9,103 @@ import PingScopeObjCExceptionBoundary
 // live send/fetch, and subscription deletion require an on-device/Xcode smoke.
 
 final class CloudSyncCoordinatorTests: XCTestCase {
+
+    func testInitialHostUploadFetchesFirstAndPreservesExplicitUnknownHostEdit() async throws {
+        for hasExplicitEdit in [false, true] {
+            let original = HostConfig(displayName: "Persisted A", address: "initial.example")
+            let fixture = makeServiceFixture(hosts: [original])
+            addTeardownBlock {
+                await fixture.service.setEnabled(false, hosts: [])
+                fixture.cleanup()
+            }
+            let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+            var peer = original
+            peer.displayName = "Newer peer B"
+            let peerTime = now.addingTimeInterval(-10)
+            let peerRecord = try MonitoredHostRecordMapper.record(from: peer, modifiedAt: peerTime)
+            var local = original
+            if hasExplicitEdit {
+                local.displayName = "Explicit local C before first enable"
+                try fixture.hostStore.save(SharedHostStoreState(hosts: [local]))
+                await fixture.service.reserveHostEdits([local], modifiedAt: now)
+                let uploadedWhileOff = await fixture.service.uploadHosts([local], modifiedAt: now)
+                XCTAssertFalse(uploadedWhileOff)
+            }
+            let service = fixture.service
+            await fixture.boundary.setStartHandler { [weak service] in
+                guard let service, await service.applyRemoteChanges(records: [peerRecord]) else {
+                    throw CloudSyncBoundaryError.remoteApplyFailed
+                }
+            }
+
+            await service.setEnabled(true, hosts: [local])
+
+            let expected = hasExplicitEdit ? local : peer
+            XCTAssertEqual(fixture.hostStore.load().state?.hosts, [expected])
+            let sent = await fixture.boundary.uploadedHostVersions()
+            XCTAssertEqual(sent.map(\.config), [expected],
+                           "initial publication is independent of the Mac observation cache")
+            XCTAssertEqual(sent.map(\.modifiedAt), [hasExplicitEdit ? now : peerTime],
+                           "only an actual edit may outrank the peer before first enable")
+        }
+    }
+
+    func testUnacknowledgedPreDeletionFloorCannotBlockPeerEditsAfterRestart() async throws {
+        let original = HostConfig(displayName: "Original", address: "recreated-after-restart.example")
+        let fixture = makeServiceFixture(hosts: [original], failingUploadAttempts: [2])
+        addTeardownBlock {
+            await fixture.service.setEnabled(false, hosts: [])
+            fixture.cleanup()
+        }
+        await fixture.service.setEnabled(true, hosts: [original])
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let priorFloor = now.addingTimeInterval(3_600)
+        var priorEdit = original
+        priorEdit.displayName = "Unacknowledged old incarnation"
+        let priorOrder = CloudSyncHostSnapshotOrder()
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [priorEdit]))
+        await fixture.service.reserveHostEdits([priorEdit], modifiedAt: priorFloor, snapshotOrder: priorOrder)
+        let confirmed = await fixture.service.uploadHosts([priorEdit], modifiedAt: priorFloor, snapshotOrder: priorOrder)
+        XCTAssertFalse(confirmed)
+        await fixture.service.setEnabled(false, hosts: [])
+        try fixture.hostStore.save(SharedHostStoreState(hosts: []))
+        await fixture.service.markHostDeletion(original.id)
+
+        // Quit after marking D, before sending it. The recreated registry has
+        // the durable floor and tombstone but no process-local reservation.
+        let restarted = makeServiceFixture(hosts: [], hostStore: fixture.hostStore, suiteName: fixture.suiteName)
+        addTeardownBlock { await restarted.service.setEnabled(false, hosts: []) }
+        await restarted.service.setEnabled(true, hosts: [])
+        let deletions = await restarted.boundary.uploadedDeletionIDs()
+        XCTAssertEqual(deletions, [original.id])
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [])
+
+        var peer = original
+        peer.displayName = "Peer recreation"
+        let recreation = try MonitoredHostRecordMapper.record(from: peer, modifiedAt: now.addingTimeInterval(10))
+        let recreated = await restarted.service.applyRemoteChanges(records: [recreation])
+        XCTAssertTrue(recreated)
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [peer])
+        peer.displayName = "Separate newer peer edit"
+        let next = try MonitoredHostRecordMapper.record(from: peer, modifiedAt: now.addingTimeInterval(20))
+        let updated = await restarted.service.applyRemoteChanges(records: [next])
+        XCTAssertTrue(updated)
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [peer],
+                       "the old failed reservation must not defeat a later fetch for the recreated host")
+
+        await restarted.boundary.resetUploads()
+        var local = peer
+        local.displayName = "Fresh local intent after clock rollback"
+        try fixture.hostStore.save(SharedHostStoreState(hosts: [local]))
+        let localOrder = CloudSyncHostSnapshotOrder()
+        await restarted.service.reserveHostEdits([local], modifiedAt: now.addingTimeInterval(-120), snapshotOrder: localOrder)
+        let saved = await restarted.service.uploadHosts([local], modifiedAt: now, snapshotOrder: localOrder)
+        XCTAssertTrue(saved)
+        let sent = await restarted.boundary.uploadedHostVersions()
+        XCTAssertEqual(sent.map(\.config), [local])
+        XCTAssertGreaterThan(try XCTUnwrap(sent.first).modifiedAt, priorFloor,
+                             "retirement removes conflict protection, never the timestamp mint floor")
+    }
     func testPeerRecreationCanAdvanceBelowDeletedIncarnationFloor() async throws {
         for remoteDeletion in [false, true] {
             for restart in [false, true] {

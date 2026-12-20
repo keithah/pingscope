@@ -3,6 +3,65 @@ import XCTest
 import PingScopeCore
 
 final class HostConfigPersistenceTests: XCTestCase {
+
+    @MainActor
+    func testMacInitialPersistedSnapshotDoesNotReserveAnUnchangedHostEdit() async throws {
+        let suite = "MacInitialHostObservation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let host = HostConfig(id: UUID(), displayName: "Persisted edge", address: "persisted.example")
+        // The production service uses the standard registry even when the
+        // model's preferences are isolated. Remove only this test's wire floor.
+        defer {
+            let key = "PingScope.CloudSync.HostQueuedModifiedAt"
+            var values = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+            values.removeValue(forKey: host.id.uuidString)
+            if values.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+            else { UserDefaults.standard.set(values, forKey: key) }
+        }
+        let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        try store.save(SharedHostStoreState(hosts: [host], primaryHostID: host.id))
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host], primaryHostID: host.id),
+            scheduler: MeasurementScheduler(probeFactory: DefaultProbeFactory())
+        )
+        let uploads = MacHostUploadRecorder()
+        let model = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            runtimeOverride: runtime,
+            historyDatabaseURL: directory.appendingPathComponent("History.sqlite"),
+            cloudHostUploadObserver: uploads.record
+        )
+        let firstSnapshot = expectation(description: "initial persisted snapshot finished processing")
+        model.onMenuStateChanged = { _ in firstSnapshot.fulfill() }
+        model.startRuntimeSubscriptions()
+        await fulfillment(of: [firstSnapshot], timeout: 2)
+        model.onMenuStateChanged = nil
+        await model.waitForCloudHostUploads()
+
+        XCTAssertFalse(model.isCloudSyncEnabled)
+        XCTAssertEqual(store.load().state?.hosts, [host])
+        XCTAssertTrue(uploads.values().isEmpty,
+                      "observing unchanged persisted hosts must not create a new local edit before first enable")
+
+        // An actual Save is still local intent even without accepted cloud
+        // metadata and while sync is off. No scheduler or cloud startup is used.
+        model.loadDraft(from: host)
+        model.draftNotificationPolicy = .muted
+        model.addDraftHost()
+        await model.waitForHostMutationCommits()
+        await model.waitForCloudHostUploads()
+        var edited = host
+        edited.notifications = .muted
+        XCTAssertEqual(uploads.values().last, [edited])
+        XCTAssertEqual(store.load().state?.hosts, [edited])
+        model.stop()
+        await runtime.stop()
+        await model.waitForCloudHostUploads()
+    }
     @MainActor
     func testDeletingLastHostAfterFailedUploadStillQueuesEmptySnapshot() async throws {
         let suite = "MacFailedUploadLastDeletion.\(UUID().uuidString)"

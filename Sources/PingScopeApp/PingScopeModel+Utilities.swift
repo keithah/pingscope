@@ -75,7 +75,6 @@ extension PingScopeModel {
 
     static func wifiNameAccessStatus() -> WiFiNameAccessStatus {
         guard hasWiFiInfoEntitlement else { return .unavailable }
-        guard CLLocationManager.locationServicesEnabled() else { return .denied }
         switch wifiLocationManager.authorizationStatus {
         case .notDetermined:
             return .notDetermined

@@ -118,8 +118,9 @@ extension PingScopeModel {
 
             let isExisting = existing != nil
             DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
-            if existing == starlinkHost {
+            if let existing, existing == starlinkHost {
                 self.recordCompletedStarlinkObservation(for: starlinkHost.id, observedHosts: previousSnapshot.hosts)
+                self.updateDetectedHostDraftEndpoint(from: starlinkHost, replacing: existing)
                 return
             }
             await runtime.upsertHost(starlinkHost)

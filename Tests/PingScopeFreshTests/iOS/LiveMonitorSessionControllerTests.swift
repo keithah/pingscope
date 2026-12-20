@@ -1292,6 +1292,62 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(afterRepeated.map(\.id), buffered.map(\.id), "handoff must not duplicate the accepted row")
     }
 
+    func testFocusedReplacementFlushIncludesPredecessorAcceptedObserver() async throws {
+        let host = HostConfig(displayName: "Accepted before replacement", address: "focused-old.example")
+        let nextHost = HostConfig(displayName: "Replacement", address: "focused-new.example")
+        let result = PingResult.success(hostID: host.id, latency: .milliseconds(19))
+        let gate = IOSSuspendedHistoryCommitGate()
+        let history = RecordingLiveMonitorHistoryStore()
+        let clock = ManualClock(baseDate: Date())
+        let outgoing = LiveMonitorSessionController(
+            host: host,
+            probeFactory: StaticProbeFactory(probe: RecordingProbe(results: [result])),
+            historyStore: history, clock: clock, now: { clock.currentDate },
+            measurementObserver: { _, _, _ in await gate.blockCommit() }
+        )
+        addTeardownBlock {
+            await gate.release()
+            let finished = XCTestExpectation(description: "Focused accepted-observer fixture drains after release")
+            let cleanup = Task {
+                await outgoing.stop()
+                _ = await outgoing.flushHistory()
+                finished.fulfill()
+            }
+            let completion = await XCTWaiter.fulfillment(of: [finished], timeout: 5)
+            XCTAssertEqual(completion, .completed)
+            cleanup.cancel()
+        }
+        await outgoing.start(duration: .continuous)
+        try await gate.waitUntilCommitStarts()
+        let accepted = await outgoing.snapshot()
+        XCTAssertEqual(accepted.series.samples.map(\.id), [result.id])
+        let stopped = XCTestExpectation(description: "Stop does not wait indefinitely for an accepted observer")
+        let stop = Task {
+            await outgoing.stop()
+            stopped.fulfill()
+        }
+        defer { stop.cancel() }
+        guard await XCTWaiter.fulfillment(of: [stopped], timeout: 3) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
+        let replacement = LiveMonitorSessionController(replacing: outgoing, host: nextHost)
+        try await checkHistoryFlush(expected: false) { await replacement.flushHistory() }
+
+        await gate.release()
+        let deadline = ContinuousClock().now.advanced(by: .seconds(1))
+        while await outgoing.nextProbeDeadline() <= clock.currentDate {
+            guard ContinuousClock().now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await checkHistoryFlush(expected: true) { await replacement.flushHistory() }
+        let stored = await history.samples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(stored, accepted.series.samples)
+        let after = await replacement.snapshot()
+        XCTAssertEqual(after.host, nextHost)
+        XCTAssertNil(after.session)
+        XCTAssertTrue(after.series.samples.isEmpty)
+    }
+
     func testStopWaitsForHistoryWriteLeftRunningByAnEarlierFlushDeadline() async throws {
         let host = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
         let gate = IOSSuspendedHistoryCommitGate()
@@ -5213,6 +5269,229 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         await coordinator.stop()
     }
 
+    func testAllHostsHistoryFlushIncludesRemovedControllerAfterStopDeadline() async throws {
+        try await checkRetiredAllHostsHistory(replacingEndpoint: false, failAfterRelease: false)
+    }
+
+    func testAllHostsHistoryFlushIncludesReplacedControllerAfterStopDeadline() async throws {
+        try await checkRetiredAllHostsHistory(replacingEndpoint: true, failAfterRelease: false)
+    }
+
+    func testAllHostsHistoryFlushRetainsRetiredControllerAfterWriteFailure() async throws {
+        try await checkRetiredAllHostsHistory(replacingEndpoint: true, failAfterRelease: true)
+    }
+
+    private func checkRetiredAllHostsHistory(
+        replacingEndpoint: Bool,
+        failAfterRelease: Bool
+    ) async throws {
+        let oldHost = HostConfig(displayName: "Retiring", address: "old.example")
+        let peer = HostConfig(displayName: "Continuing", address: "peer.example")
+        var replacement = oldHost
+        replacement.address = "new.example"
+        let oldResult = PingResult.success(hostID: oldHost.id, latency: .milliseconds(18))
+        let peerResult = PingResult.success(hostID: peer.id, latency: .milliseconds(24))
+        let gate = IOSSuspendedHistoryCommitGate()
+        let history = IOSSuspendedLiveMonitorHistoryStore(gate: gate, heldSampleIDs: [oldResult.id])
+        let clock = ManualClock(baseDate: Date())
+        let factory = IOSRealAllHostsControllerFactory(probesByHostID: [
+            oldHost.id: IOSFirstResultThenSuspendedProbe(result: oldResult),
+            peer.id: IOSFirstResultThenSuspendedProbe(result: peerResult),
+        ], clock: clock)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(
+            historyStore: history, controllerFactory: factory, now: { clock.currentDate }
+        )
+        addTeardownBlock {
+            await history.setHeldCommitsFailing(false)
+            await gate.release()
+            await cleanUpRetirementCoordinator(coordinator, factory: factory)
+        }
+        await coordinator.reconcile(hosts: [oldHost, peer])
+        await coordinator.start(duration: .continuous)
+        try await clock.waitForSleepers(atLeast: 2)
+        let before = await coordinator.orderedSnapshots()
+        let oldSnapshot = try XCTUnwrap(before.first { $0.host.id == oldHost.id })
+        let peerSnapshot = try XCTUnwrap(before.first { $0.host.id == peer.id })
+        XCTAssertEqual(oldSnapshot.series.samples.map(\.id), [oldResult.id])
+        XCTAssertEqual(peerSnapshot.series.samples.map(\.id), [peerResult.id])
+
+        let reconciled = XCTestExpectation(description: "Retirement stays bounded while history is held")
+        let desiredHosts = replacingEndpoint ? [replacement, peer] : [peer]
+        let reconcile = Task {
+            await coordinator.reconcile(hosts: desiredHosts)
+            reconciled.fulfill()
+        }
+        defer { reconcile.cancel() }
+        try await gate.waitUntilCommitStarts()
+        guard await XCTWaiter.fulfillment(of: [reconciled], timeout: 3) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
+        let current = await coordinator.orderedSnapshots()
+        XCTAssertEqual(current.map(\.host), desiredHosts)
+        XCTAssertEqual(current.first { $0.host.id == peer.id }, peerSnapshot)
+        if replacingEndpoint {
+            let controllerCount = await factory.controllerCount(for: oldHost.id)
+            XCTAssertEqual(controllerCount, 2)
+            XCTAssertEqual(current.first?.session?.startedAt, oldSnapshot.session?.startedAt)
+            XCTAssertNil(current.first?.session?.latestResult)
+            XCTAssertTrue(current.first?.series.samples.isEmpty == true)
+        }
+        let beforeRelease = await history.samples(hostID: oldHost.id, since: .distantPast, limit: 10)
+        XCTAssertTrue(beforeRelease.isEmpty)
+
+        // The old writer is still held even though its host left the visible
+        // topology. A healthy peer must still flush in the same fan-out.
+        try await checkCoordinatorHistoryFlush(coordinator, expected: false)
+        let peerStored = await history.samples(hostID: peer.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(peerStored.map(\.id), [peerResult.id])
+        let stillBlocked = await history.samples(hostID: oldHost.id, since: .distantPast, limit: 10)
+        XCTAssertTrue(stillBlocked.isEmpty)
+        let afterFailedFlush = await coordinator.orderedSnapshots()
+        XCTAssertEqual(afterFailedFlush, current)
+
+        await history.setHeldCommitsFailing(failAfterRelease)
+        await gate.release()
+        if failAfterRelease {
+            try await checkCoordinatorHistoryFlush(coordinator, expected: false)
+            let afterFailure = await history.samples(hostID: oldHost.id, since: .distantPast, limit: 10)
+            XCTAssertTrue(afterFailure.isEmpty)
+            await history.setHeldCommitsFailing(false)
+        }
+        try await checkCoordinatorHistoryFlush(coordinator, expected: true)
+        try await checkCoordinatorHistoryFlush(coordinator, expected: true)
+        let stored = await history.samples(hostID: oldHost.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(stored, oldSnapshot.series.samples, "retirement must preserve sample identity and old endpoint metadata exactly once")
+        let final = await coordinator.orderedSnapshots()
+        XCTAssertEqual(final, current, "draining retired history must not replace or restart current controllers")
+    }
+
+    func testAllHostsHistoryFlushWaitsForRetiredAcceptedObserver() async throws {
+        for replacingEndpoint in [false, true] {
+            let oldHost = HostConfig(displayName: "Observer held", address: "observer-old.example")
+            var replacement = oldHost
+            replacement.address = "observer-new.example"
+            let result = PingResult.success(hostID: oldHost.id, latency: .milliseconds(17))
+            let observerGate = IOSSuspendedHistoryCommitGate()
+            let history = RecordingLiveMonitorHistoryStore()
+            let clock = ManualClock(baseDate: Date())
+            let factory = IOSRealAllHostsControllerFactory(probesByHostID: [
+                oldHost.id: IOSFirstResultThenSuspendedProbe(result: result),
+            ], clock: clock)
+            let coordinator = PingScopeIOSMultiHostSessionCoordinator(
+                historyStore: history, controllerFactory: factory, now: { clock.currentDate },
+                measurementObserver: { _, _, _ in await observerGate.blockCommit() }
+            )
+            addTeardownBlock {
+                await observerGate.release()
+                await cleanUpRetirementCoordinator(coordinator, factory: factory)
+            }
+            await coordinator.reconcile(hosts: [oldHost])
+            await coordinator.start(duration: .continuous)
+            try await observerGate.waitUntilCommitStarts()
+            let acceptedSnapshots = await coordinator.orderedSnapshots()
+            let accepted = try XCTUnwrap(acceptedSnapshots.first)
+            let firstController = await factory.firstController(for: oldHost.id)
+            let outgoing = try XCTUnwrap(firstController)
+            XCTAssertEqual(accepted.series.samples.map(\.id), [result.id])
+
+            let retired = XCTestExpectation(description: "Observer suspension does not hold retirement open")
+            let hosts = replacingEndpoint ? [replacement] : []
+            let reconcile = Task {
+                await coordinator.reconcile(hosts: hosts)
+                retired.fulfill()
+            }
+            defer { reconcile.cancel() }
+            guard await XCTWaiter.fulfillment(of: [retired], timeout: 3) == .completed else {
+                throw IOSHistoryCommitWaitError.timedOut
+            }
+            let current = await coordinator.orderedSnapshots()
+            XCTAssertEqual(current.map(\.host), hosts)
+            try await checkCoordinatorHistoryFlush(coordinator, expected: false)
+            let beforeObserverReturns = await history.samples(hostID: oldHost.id, since: .distantPast, limit: 10)
+            XCTAssertTrue(beforeObserverReturns.isEmpty)
+
+            await observerGate.release()
+            let deadline = ContinuousClock().now.advanced(by: .seconds(1))
+            while await outgoing.nextProbeDeadline() <= clock.currentDate {
+                guard ContinuousClock().now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            try await checkCoordinatorHistoryFlush(coordinator, expected: true)
+            let stored = await history.samples(hostID: oldHost.id, since: .distantPast, limit: 10)
+            XCTAssertEqual(stored, accepted.series.samples)
+            let afterFlush = await coordinator.orderedSnapshots()
+            XCTAssertEqual(afterFlush, current)
+        }
+    }
+
+    @MainActor
+    func testAllHostsHistoryFlushIncludesAbandonedReplacementAfterRollback() async throws {
+        let original = HostConfig(displayName: "Restored", address: "rollback-old.example")
+        var replacement = original
+        replacement.address = "rollback-new.example"
+        let originalResult = PingResult.success(hostID: original.id, latency: .milliseconds(11))
+        let replacementResult = PingResult.success(hostID: original.id, latency: .milliseconds(27))
+        let startGate = IOSSuspendedHistoryCommitGate()
+        let historyGate = IOSSuspendedHistoryCommitGate()
+        let history = IOSSuspendedLiveMonitorHistoryStore(gate: historyGate, heldSampleIDs: [replacementResult.id])
+        let clock = ManualClock(baseDate: Date())
+        let factory = IOSRealAllHostsControllerFactory(
+            probesByHostID: [original.id: IOSFirstResultThenSuspendedProbe(result: originalResult)],
+            clock: clock,
+            probesByAddress: [replacement.address: IOSFirstResultThenSuspendedProbe(result: replacementResult)],
+            startCompletionGates: [replacement.address: startGate]
+        )
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(
+            historyStore: history, controllerFactory: factory, now: { clock.currentDate }
+        )
+        addTeardownBlock {
+            await startGate.release()
+            await historyGate.release()
+            await cleanUpRetirementCoordinator(coordinator, factory: factory)
+        }
+        await coordinator.reconcile(hosts: [original])
+        await coordinator.start(duration: .continuous)
+        try await clock.waitForSleepers(atLeast: 1)
+        let before = await coordinator.orderedSnapshots()
+        let beforeSession = await coordinator.session()
+        var isCurrent = true
+        let finished = XCTestExpectation(description: "Superseded replacement stops with a bounded history wait")
+        let reconcile = Task { @MainActor in
+            let committed = await coordinator.reconcileIfCurrent(hosts: [replacement], isCurrent: { isCurrent })
+            XCTAssertFalse(committed)
+            finished.fulfill()
+        }
+        defer { reconcile.cancel() }
+        try await startGate.waitUntilCommitStarts()
+        try await clock.waitForSleepers(atLeast: 1)
+        let newestController = await factory.lastController(for: original.id)
+        let abandonedController = try XCTUnwrap(newestController)
+        let abandoned = await abandonedController.snapshot()
+        XCTAssertEqual(abandoned.series.samples.map(\.id), [replacementResult.id])
+        isCurrent = false
+        await startGate.release()
+        try await historyGate.waitUntilCommitStarts()
+        guard await XCTWaiter.fulfillment(of: [finished], timeout: 3) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
+        let restored = await coordinator.orderedSnapshots()
+        let restoredSession = await coordinator.session()
+        XCTAssertEqual(restored, before)
+        XCTAssertEqual(restoredSession, beforeSession)
+        try await checkCoordinatorHistoryFlush(coordinator, expected: false)
+        let beforeRelease = await history.samples(hostID: original.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(beforeRelease, before.first?.series.samples)
+
+        await historyGate.release()
+        try await checkCoordinatorHistoryFlush(coordinator, expected: true)
+        let stored = await history.samples(hostID: original.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(Set(stored.map(\.id)), [originalResult.id, replacementResult.id])
+        XCTAssertEqual(stored.count, 2)
+        XCTAssertEqual(stored.first { $0.id == replacementResult.id }, abandoned.series.samples.first)
+        let afterFlush = await coordinator.orderedSnapshots()
+        XCTAssertEqual(afterFlush, before, "history cleanup must not affect the restored live generation")
+    }
+
     func testIOSAllHostsCoordinatorCoalescesDuplicateHostIDsBeforeLifecycleFanOut() async {
         let duplicateID = UUID()
         let first = HostConfig(id: duplicateID, displayName: "First", address: "1.1.1.1")
@@ -6482,14 +6761,20 @@ private struct IOSFirstResultThenSuspendedProbeFactory: ProbeFactory {
 private actor IOSRealAllHostsControllerFactory: PingScopeIOSMultiHostSessionControllerFactory {
     private let probesByHostID: [UUID: IOSFirstResultThenSuspendedProbe]
     private let clock: ManualClock
+    private let probesByAddress: [String: IOSFirstResultThenSuspendedProbe]
+    private let startCompletionGates: [String: IOSSuspendedHistoryCommitGate]
     private var controllersByHostID: [UUID: [LiveMonitorSessionController]] = [:]
 
     init(
         probesByHostID: [UUID: IOSFirstResultThenSuspendedProbe],
-        clock: ManualClock
+        clock: ManualClock,
+        probesByAddress: [String: IOSFirstResultThenSuspendedProbe] = [:],
+        startCompletionGates: [String: IOSSuspendedHistoryCommitGate] = [:]
     ) {
         self.probesByHostID = probesByHostID
         self.clock = clock
+        self.probesByAddress = probesByAddress
+        self.startCompletionGates = startCompletionGates
     }
 
     func makeController(
@@ -6498,7 +6783,7 @@ private actor IOSRealAllHostsControllerFactory: PingScopeIOSMultiHostSessionCont
         historySampleEnricher: @escaping PingScopeIOSHistorySampleEnricher,
         measurementObserver: @escaping PingScopeIOSMeasurementObserver
     ) async -> any PingScopeIOSMultiHostSessionControlling {
-        guard let probe = probesByHostID[host.id] else {
+        guard let probe = probesByAddress[host.address] ?? probesByHostID[host.id] else {
             fatalError("missing real-controller probe for \(host.id)")
         }
         let clock = clock
@@ -6513,6 +6798,9 @@ private actor IOSRealAllHostsControllerFactory: PingScopeIOSMultiHostSessionCont
             measurementObserver: measurementObserver
         )
         controllersByHostID[host.id, default: []].append(controller)
+        if let gate = startCompletionGates[host.address] {
+            return IOSHistoryStartCompletionController(controller: controller, gate: gate)
+        }
         return controller
     }
 
@@ -6520,13 +6808,102 @@ private actor IOSRealAllHostsControllerFactory: PingScopeIOSMultiHostSessionCont
         controllersByHostID[hostID]?.first
     }
 
+    func lastController(for hostID: UUID) -> LiveMonitorSessionController? {
+        controllersByHostID[hostID]?.last
+    }
+
+    func allControllers() -> [LiveMonitorSessionController] {
+        controllersByHostID.values.flatMap { $0 }
+    }
+
     func controllerCount(for hostID: UUID) -> Int {
         controllersByHostID[hostID]?.count ?? 0
     }
 }
 
+/// Keeps the real controller/writer in the rollback test while controlling
+/// when the coordinator can observe completion of its awaited start call.
+private struct IOSHistoryStartCompletionController: PingScopeIOSMultiHostSessionControlling {
+    let controller: LiveMonitorSessionController
+    let gate: IOSSuspendedHistoryCommitGate
+
+    func start(duration: MonitorSessionDuration, at date: Date) async {
+        await controller.start(duration: duration, at: date)
+        await gate.blockCommit()
+    }
+
+    func stop(reason: MonitorSessionEndReason, at date: Date) async {
+        await controller.stop(reason: reason, at: date)
+    }
+
+    func flushHistory() async -> Bool { await controller.flushHistory() }
+
+    func restoreAfterSupersededReconciliation(from snapshot: LiveMonitorSessionSnapshot) async {
+        await controller.restoreAfterSupersededReconciliation(from: snapshot)
+    }
+
+    func snapshot() async -> LiveMonitorSessionSnapshot { await controller.snapshot() }
+    func setCadenceInputs(_ inputs: CadenceInputs) async { await controller.setCadenceInputs(inputs) }
+    func nextProbeInterval() async -> Duration { await controller.nextProbeInterval() }
+    func nextProbeDeadline() async -> Date { await controller.nextProbeDeadline() }
+}
+
 private enum IOSHistoryCommitWaitError: Error {
     case timedOut
+}
+
+private func checkCoordinatorHistoryFlush(
+    _ coordinator: PingScopeIOSMultiHostSessionCoordinator,
+    expected: Bool,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async throws {
+    try await checkHistoryFlush(expected: expected, file: file, line: line) {
+        await coordinator.flushHistory()
+    }
+}
+
+private func checkHistoryFlush(
+    expected: Bool,
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    operation: @escaping @Sendable () async -> Bool
+) async throws {
+    let finished = XCTestExpectation(description: "History flush remains bounded")
+    let flush = Task {
+        let completed = await operation()
+        XCTAssertEqual(completed, expected, file: file, line: line)
+        finished.fulfill()
+    }
+    defer { flush.cancel() }
+    guard await XCTWaiter.fulfillment(of: [finished], timeout: 3) == .completed else {
+        XCTFail("History flush did not reach its deadline", file: file, line: line)
+        throw IOSHistoryCommitWaitError.timedOut
+    }
+}
+
+private func cleanUpRetirementCoordinator(
+    _ coordinator: PingScopeIOSMultiHostSessionCoordinator,
+    factory: IOSRealAllHostsControllerFactory
+) async {
+    let finished = XCTestExpectation(description: "Retirement fixture releases its owned lifecycle work")
+    let cleanup = Task {
+        await coordinator.stop()
+        _ = await coordinator.flushHistory()
+        let controllers = await factory.allControllers()
+        await withTaskGroup(of: Void.self) { group in
+            for controller in controllers {
+                group.addTask {
+                    await controller.stop()
+                    _ = await controller.flushHistory()
+                }
+            }
+        }
+        finished.fulfill()
+    }
+    let result = await XCTWaiter.fulfillment(of: [finished], timeout: 7)
+    XCTAssertEqual(result, .completed)
+    cleanup.cancel()
 }
 
 private actor IOSSuspendedHistoryCommitGate {
@@ -6559,10 +6936,17 @@ private actor IOSSuspendedHistoryCommitGate {
 
 private actor IOSSuspendedLiveMonitorHistoryStore: PingHistoryStore {
     private let gate: IOSSuspendedHistoryCommitGate
+    private let heldSampleIDs: Set<UUID>?
+    private var heldCommitsFailing = false
     private var stored: [PingResult] = []
 
-    init(gate: IOSSuspendedHistoryCommitGate) {
+    init(gate: IOSSuspendedHistoryCommitGate, heldSampleIDs: Set<UUID>? = nil) {
         self.gate = gate
+        self.heldSampleIDs = heldSampleIDs
+    }
+
+    func setHeldCommitsFailing(_ failing: Bool) {
+        heldCommitsFailing = failing
     }
 
     func append(_ result: PingResult) async {
@@ -6570,7 +6954,13 @@ private actor IOSSuspendedLiveMonitorHistoryStore: PingHistoryStore {
     }
 
     func appendAndWait(_ results: [PingResult]) async throws {
-        await gate.blockCommit()
+        let isHeld = heldSampleIDs.map { ids in results.contains(where: { ids.contains($0.id) }) } ?? true
+        if isHeld {
+            await gate.blockCommit()
+            if heldCommitsFailing {
+                throw NSError(domain: "IOSSuspendedLiveMonitorHistoryStore", code: 1)
+            }
+        }
         stored.append(contentsOf: results)
     }
 
