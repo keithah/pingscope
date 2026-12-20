@@ -43,6 +43,7 @@ struct PingScopeHostEntityQuery: EntityQuery {
     static func intentHosts() -> [HostConfig] {
         let defaults = UserDefaults(suiteName: WidgetSnapshotStore.defaultSuiteName) ?? .standard
         return PingScopeIOSHostStore(defaults: defaults, migratesFromStandard: true).loadHostsReadOnly()
+            .filter { $0.isEnabled && $0.hasSupportedMethod }
     }
 }
 

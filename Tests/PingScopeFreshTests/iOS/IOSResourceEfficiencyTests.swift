@@ -49,6 +49,58 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         XCTAssertEqual(widgetSnapshot.hosts.filter(\.isPrimary).map(\.id), [hosts[0].id])
     }
 
+    func testIOSWidgetCachedHealthAndLegacyMirrorUseTheSameLatestResult() async throws {
+        let focused = HostConfig(displayName: "Focused", address: "focused.example")
+        let peer = HostConfig(displayName: "Peer", address: "peer.example")
+        let success = sample(hostID: peer.id, seconds: 10).withHostMetadata(from: peer)
+        let failure = PingResult.failure(
+            hostID: peer.id, reason: .timeout, timestamp: Date(timeIntervalSince1970: 20)
+        ).withHostMetadata(from: peer)
+        let recovered = sample(hostID: peer.id, seconds: 30).withHostMetadata(from: peer)
+        let suite = "WidgetCachedResult.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WidgetSnapshotStore(suiteName: suite)
+        struct LegacyMirror: Decodable {
+            struct Result: Decodable {
+                let hostID: UUID
+                let latencyMS: Double?
+                let isSuccess: Bool
+                let timestamp: Date
+            }
+            let results: [Result]
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        for samples in [[success, failure], [success, failure, recovered]] {
+            let latest = try XCTUnwrap(samples.last)
+            let presentation = PingScopeIOSFocusedPeerPresentation(
+                hosts: [focused, peer], selectedHostID: focused.id,
+                selectedHealth: nil, samplesByHost: [peer.id: samples]
+            )
+            let snapshot = PingScopeIOSWidgetSnapshotBuilder.make(
+                savedHosts: [focused, peer], liveSnapshots: [],
+                cachedRows: presentation.rows, cachedSeries: presentation.graphSeries,
+                rememberedPrimaryHostID: focused.id, scope: .focused,
+                generatedAt: Date(timeIntervalSince1970: 100), isMonitoringActive: true
+            )
+            let health = try XCTUnwrap(snapshot.health.first { $0.hostID == peer.id })
+            XCTAssertEqual(health.latestResultAt, latest.timestamp)
+            XCTAssertEqual(health.latencyMilliseconds, latest.latency?.milliseconds)
+            XCTAssertEqual(health.failureReason, latest.failureReason)
+
+            let saved = await store.save(snapshot)
+            XCTAssertTrue(saved)
+            let data = try XCTUnwrap(defaults.data(forKey: WidgetSnapshotStore.legacyKey))
+            let legacy = try decoder.decode(LegacyMirror.self, from: data)
+            let result = try XCTUnwrap(legacy.results.first { $0.hostID == peer.id })
+            XCTAssertEqual(result.timestamp, latest.timestamp)
+            XCTAssertEqual(result.latencyMS, latest.latency?.milliseconds)
+            XCTAssertEqual(result.isSuccess, latest.isSuccess)
+        }
+    }
+
     func testIOSWidgetBuilderExcludesForeignMethodsFromPrimaryHealthAndSamples() throws {
         let foreign = try widgetHostWithForeignMethod()
         let measured = HostConfig(displayName: "Measured", address: "measured.example")

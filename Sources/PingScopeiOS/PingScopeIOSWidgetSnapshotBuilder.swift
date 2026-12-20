@@ -90,16 +90,15 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
                 )
             }
             if let row = cachedRowsByHostID[host.id] {
-                let latestResultAt = (cachedSeriesByHostID[host.id] ?? row.samples)
-                    .max { lhs, rhs in lhs.timestamp < rhs.timestamp }?
-                    .timestamp
+                let latestResult = (cachedSeriesByHostID[host.id] ?? row.samples)
+                    .max { lhs, rhs in lhs.timestamp < rhs.timestamp }
                 return WidgetHostHealth(
                     hostID: host.id,
                     status: row.status,
-                    latencyMilliseconds: row.latestLatencyMilliseconds,
+                    latencyMilliseconds: latestResult?.latency?.milliseconds,
                     consecutiveFailureCount: 0,
-                    failureReason: nil,
-                    latestResultAt: latestResultAt
+                    failureReason: latestResult?.failureReason,
+                    latestResultAt: latestResult?.timestamp
                 )
             }
             return WidgetHostHealth(

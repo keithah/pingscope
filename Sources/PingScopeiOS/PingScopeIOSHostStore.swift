@@ -76,7 +76,7 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             return legacyState.hosts
         }
         if let recovered = recoverableLegacyBackupState() {
-            return recovered.hosts
+            return recovered.state.hosts
         }
         if let state = loaded.state {
             let hosts = HostConfig.sanitizedHosts(state.hosts)
@@ -213,7 +213,7 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     }
 
     private func loadHosts() -> (hosts: [HostConfig], primaryHostID: UUID?, selectedHostID: UUID?) {
-        let loaded = sharedStore.load()
+        var loaded = sharedStore.load()
         if loaded.source == .missing, let legacyState = currentLegacyState() {
             // The original suite may have newer usable data than an earlier
             // recovery backup. Retire the backup only after readback succeeds.
@@ -226,6 +226,9 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         if let recovered = recoverLegacyBackupIfDecodable() {
             return recovered
         }
+        // A concurrent shared edit can make recovery ineligible. Return that
+        // current state instead of the seed observed before the attempt.
+        loaded = sharedStore.load()
         if let state = loaded.state {
             // Mirror save(): duplicate IDs and invalid hosts must not flow into
             // UI/coordinator keying. This does not rewrite stored bytes.
@@ -318,14 +321,14 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     /// this launch already seeded defaults into the shared suite.
     private func recoverLegacyBackupIfDecodable() -> (hosts: [HostConfig], primaryHostID: UUID?, selectedHostID: UUID?)? {
         guard let recovered = recoverableLegacyBackupState(),
-              persistMigratedState(recovered) else { return nil }
+              persistMigratedState(recovered.state, ifUnchangedSince: recovered.observed) else { return nil }
         clearLegacyBackup()
-        return (recovered.hosts, recovered.primaryHostID, recovered.selectedHostID)
+        return (recovered.state.hosts, recovered.state.primaryHostID, recovered.state.selectedHostID)
     }
 
     /// The app and read-only intent lookup must resolve the same host IDs.
     /// Decoding alone never seeds defaults, rewrites hosts, or removes backups.
-    private func recoverableLegacyBackupState() -> SharedHostStoreState? {
+    private func recoverableLegacyBackupState() -> (state: SharedHostStoreState, observed: SharedHostStoreLoadResult)? {
         let shared = sharedStore.load()
         if shared.source == .unreadable { return nil }
         if let existing = shared.state, !isUntouchedDefaultSeed(existing) {
@@ -335,11 +338,11 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
            let state = try? SharedHostStoreCodec.decode(data) {
             let hosts = HostConfig.sanitizedHosts(state.hosts)
             guard !hosts.isEmpty else { return nil }
-            return SharedHostStoreState(
+            return (SharedHostStoreState(
                 hosts: hosts,
                 primaryHostID: state.primaryHostID,
                 selectedHostID: state.selectedHostID
-            )
+            ), shared)
         }
         if let data = defaults.data(forKey: Self.legacyBackupHostsKey),
            let decoded = try? JSONDecoder().decode([HostConfig].self, from: data) {
@@ -347,14 +350,21 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             guard !hosts.isEmpty else { return nil }
             let selected = defaults.string(forKey: Self.legacyBackupSelectedKey)
                 .flatMap(UUID.init(uuidString:))
-            return SharedHostStoreState(hosts: hosts, selectedHostID: selected)
+            return (SharedHostStoreState(hosts: hosts, selectedHostID: selected), shared)
         }
         return nil
     }
 
-    private func persistMigratedState(_ state: SharedHostStoreState) -> Bool {
+    private func persistMigratedState(
+        _ state: SharedHostStoreState,
+        ifUnchangedSince observation: SharedHostStoreLoadResult? = nil
+    ) -> Bool {
         do {
-            try sharedStore.save(state)
+            if let observation {
+                guard try sharedStore.save(state, ifUnchangedSince: observation) else { return false }
+            } else {
+                try sharedStore.save(state)
+            }
             guard let saved = sharedStore.load().state,
                   Self.sanitizedSharedState(saved) == Self.sanitizedSharedState(state) else {
                 hostStoreLogger.error("Host persistence failed operation=migrate error=readbackMismatch")

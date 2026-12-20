@@ -111,7 +111,7 @@ public enum HistoryExporter {
         output.append("PingScope History\n")
         output.append("Host: \(host.displayName)\n")
         output.append("Address: \(host.address)\n")
-        output.append("Method: \(host.method.rawValue.uppercased())\n")
+        output.append("Method: \(host.encodedMethodRawValue.uppercased())\n")
         output.append("Samples: \(samples.count)\n")
         output.append("\n")
         for sample in samples {
@@ -249,7 +249,7 @@ public enum HistoryExporter {
                 try output.writeLine("PingScope History")
                 try output.writeLine("Host: \(host.displayName)")
                 try output.writeLine("Address: \(host.address)")
-                try output.writeLine("Method: \(host.method.rawValue.uppercased())")
+                try output.writeLine("Method: \(host.encodedMethodRawValue.uppercased())")
                 try output.writeLine("Samples: \(sampleCount.map(String.init) ?? "Unknown")")
                 try output.writeLine("")
                 writer = HistoryExportSampleWriter { sample in
@@ -295,7 +295,7 @@ public enum HistoryExporter {
         try writer.writeLine("PingScope History")
         try writer.writeLine("Host: \(host.displayName)")
         try writer.writeLine("Address: \(host.address)")
-        try writer.writeLine("Method: \(host.method.rawValue.uppercased())")
+        try writer.writeLine("Method: \(host.encodedMethodRawValue.uppercased())")
         try writer.writeLine("Samples: \(samples.count)")
         try writer.writeLine("")
         for sample in samples {

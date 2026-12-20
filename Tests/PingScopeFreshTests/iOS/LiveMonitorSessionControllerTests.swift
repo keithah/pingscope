@@ -2414,6 +2414,59 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         }
     }
 
+    func testIOSHostStoreRecoveryRetainsConcurrentSharedEditsAndBackup() throws {
+        for envelope in [true, false] {
+            for backupOmitsEditedHost in [true, false] {
+                let suite = "PingScopeRecoveryConcurrentEdit.\(UUID().uuidString)"
+                let defaults = try XCTUnwrap(BackupReadInterleavingDefaults(suiteName: suite))
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let first = HostConfig(displayName: "First seed", address: "first.example")
+                let second = HostConfig(displayName: "Second seed", address: "second.example")
+                let seed = SharedHostStoreState(hosts: [first, second], selectedHostID: first.id)
+                let writer = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+                try writer.save(seed)
+                defaults.set(try SharedHostStoreCodec.encode(seed), forKey: "PingScope.iOS.hostStore.legacyBackup.seed")
+
+                let backupHost = HostConfig(
+                    id: backupOmitsEditedHost ? UUID() : first.id,
+                    displayName: "Backup host",
+                    address: "backup.example"
+                )
+                let backupKey = envelope
+                    ? "PingScope.iOS.hostStore.legacyBackup.current"
+                    : "PingScope.iOS.hostStore.legacyBackup.hosts"
+                let backup = envelope
+                    ? try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: [backupHost], selectedHostID: backupHost.id))
+                    : try JSONEncoder().encode([backupHost])
+                defaults.set(backup, forKey: backupKey)
+                defaults.set(backupHost.id.uuidString, forKey: "PingScope.iOS.hostStore.legacyBackup.selectedHostID")
+
+                var edited = first
+                edited.address = "accepted-edit.example"
+                let latest = SharedHostStoreState(hosts: [edited, second], primaryHostID: second.id, selectedHostID: second.id)
+                // Reading the backup happens after eligibility was checked.
+                // A second real shared-store instance commits in that window.
+                defaults.interleavingKey = backupKey
+                defaults.onRead = {
+                    do {
+                        try writer.save(latest)
+                    } catch {
+                        XCTFail("Interleaved shared-state write failed: \(error)")
+                    }
+                }
+                let store = PingScopeIOSHostStore(defaults: defaults, defaultHosts: seed.hosts)
+
+                let loaded = store.load()
+
+                XCTAssertEqual(loaded.hosts, latest.hosts, "recovery must return the concurrent edit, not its earlier seed")
+                XCTAssertEqual(loaded.selectedHost.id, second.id)
+                XCTAssertEqual(writer.load().state, latest, "a backup must neither replace nor remove an edited seed host")
+                XCTAssertEqual(defaults.data(forKey: backupKey), backup)
+                XCTAssertNotNil(defaults.data(forKey: "PingScope.iOS.hostStore.legacyBackup.seed"))
+            }
+        }
+    }
+
     func testIOSHostStoreRetainsBothBackupFormatsUntilRecoveredHostsReadBack() throws {
         for envelope in [true, false] {
             let suite = "PingScopeRecoveryWriteFailure.\(UUID().uuidString)"
@@ -6565,6 +6618,20 @@ private actor IOSAllHostsCompletion {
 
     func markComplete() {
         isComplete = true
+    }
+}
+
+private final class BackupReadInterleavingDefaults: UserDefaults, @unchecked Sendable {
+    var interleavingKey: String?
+    var onRead: (() -> Void)?
+
+    override func data(forKey defaultName: String) -> Data? {
+        let data = super.data(forKey: defaultName)
+        if defaultName == interleavingKey, let onRead {
+            self.onRead = nil
+            onRead()
+        }
+        return data
     }
 }
 

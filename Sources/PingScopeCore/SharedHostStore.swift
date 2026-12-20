@@ -169,41 +169,59 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
 
     public func save(_ desiredState: SharedHostStoreState) throws {
         try Self.atomicCoordinator.withLock {
-            let latest = loadUnlocked()
-            var resolvedState = if let baseline = lastObservedState, let latestState = latest.state {
-                SharedHostStoreReconciliation.mergingLocalChanges(
-                    from: baseline,
-                    desired: desiredState,
-                    into: latestState
-                )
-            } else {
-                // Without a prior observation there is no trustworthy intent
-                // delta to merge. Preserve save()'s whole-state semantics.
-                desiredState
-            }
-            // Sanitize in the store itself, so no caller (even one that
-            // never loaded first) can persist duplicate IDs, invalid hosts,
-            // or selections pointing at missing hosts.
-            resolvedState.hosts = HostConfig.sanitizedHosts(resolvedState.hosts)
-            let resolvedIDs = Set(resolvedState.hosts.map(\.id))
-            if let primaryHostID = resolvedState.primaryHostID, !resolvedIDs.contains(primaryHostID) {
-                resolvedState.primaryHostID = nil
-            }
-            if let selectedHostID = resolvedState.selectedHostID, !resolvedIDs.contains(selectedHostID) {
-                resolvedState.selectedHostID = nil
-            }
-            do {
-                try saveUnlocked(resolvedState)
-            } catch {
-                // The shared envelope is written before its legacy mirror. Keep
-                // the caller's desired state as the baseline so a retry still
-                // reflects only the caller's own edits, not sanitization or
-                // remote selection changes from the merge.
-                lastObservedState = desiredState
-                throw error
-            }
-            lastObservedState = desiredState
+            try saveUnlocked(desiredState, latest: loadUnlocked())
         }
+    }
+
+    /// Conditionally saves against the same observation used to authorize a
+    /// recovery. Other in-process store writers cannot interleave the check
+    /// and write; an ordinary save retains its existing merge behavior.
+    public func save(
+        _ desiredState: SharedHostStoreState,
+        ifUnchangedSince observation: SharedHostStoreLoadResult
+    ) throws -> Bool {
+        try Self.atomicCoordinator.withLock {
+            let latest = loadUnlocked()
+            guard latest == observation else { return false }
+            try saveUnlocked(desiredState, latest: latest)
+            return true
+        }
+    }
+
+    private func saveUnlocked(_ desiredState: SharedHostStoreState, latest: SharedHostStoreLoadResult) throws {
+        var resolvedState = if let baseline = lastObservedState, let latestState = latest.state {
+            SharedHostStoreReconciliation.mergingLocalChanges(
+                from: baseline,
+                desired: desiredState,
+                into: latestState
+            )
+        } else {
+            // Without a prior observation there is no trustworthy intent
+            // delta to merge. Preserve save()'s whole-state semantics.
+            desiredState
+        }
+        // Sanitize in the store itself, so no caller (even one that
+        // never loaded first) can persist duplicate IDs, invalid hosts,
+        // or selections pointing at missing hosts.
+        resolvedState.hosts = HostConfig.sanitizedHosts(resolvedState.hosts)
+        let resolvedIDs = Set(resolvedState.hosts.map(\.id))
+        if let primaryHostID = resolvedState.primaryHostID, !resolvedIDs.contains(primaryHostID) {
+            resolvedState.primaryHostID = nil
+        }
+        if let selectedHostID = resolvedState.selectedHostID, !resolvedIDs.contains(selectedHostID) {
+            resolvedState.selectedHostID = nil
+        }
+        do {
+            try saveUnlocked(resolvedState)
+        } catch {
+            // The shared envelope is written before its legacy mirror. Keep
+            // the caller's desired state as the baseline so a retry still
+            // reflects only the caller's own edits, not sanitization or
+            // remote selection changes from the merge.
+            lastObservedState = desiredState
+            throw error
+        }
+        lastObservedState = desiredState
     }
 
     private func loadUnlocked() -> SharedHostStoreLoadResult {

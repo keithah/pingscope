@@ -560,12 +560,19 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await boundary.failWholeUploads(count: 1)
         let finished = expectation(description: "Concurrent deletion drains finish")
         finished.expectedFulfillmentCount = 8
-        let drains = (0..<8).map { _ in Task {
+        let firstDrain = Task {
+            await service.drainPendingSampleDeletions()
+            finished.fulfill()
+        }
+        defer { firstDrain.cancel() }
+        try await gate.waitForSleepStart()
+        // Start joiners after the owner enters its send. Otherwise startup
+        // can clear every caller's request before this test observes the bit.
+        let joiningDrains = (0..<7).map { _ in Task {
             await service.drainPendingSampleDeletions()
             finished.fulfill()
         } }
-        defer { drains.forEach { $0.cancel() } }
-        try await gate.waitForSleepStart()
+        defer { joiningDrains.forEach { $0.cancel() } }
         try await waitForDrain { await service.sampleDeletionDrainRequested }
         XCTAssertTrue(gate.releaseNext())
         try await retrySleeper.waitForBackoffCount(1)

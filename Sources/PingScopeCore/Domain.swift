@@ -91,6 +91,8 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
     /// remains governed by the probe factory and build flavor.
     public var hasSupportedMethod: Bool { foreignMethodRawValue == nil }
 
+    var encodedMethodRawValue: String { foreignMethodRawValue ?? method.rawValue }
+
     public init(
         id: UUID = UUID(),
         displayName: String,
@@ -190,7 +192,7 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         }
         // Write back a foreign method verbatim: encoding the coerced `.tcp`
         // would overwrite a newer build's real method on the next save/sync.
-        try container.encode(foreignMethodRawValue ?? method.rawValue, forKey: .method)
+        try container.encode(encodedMethodRawValue, forKey: .method)
         try container.encodeIfPresent(port, forKey: .port)
         try container.encode(interval, forKey: .interval)
         try container.encode(timeout, forKey: .timeout)
