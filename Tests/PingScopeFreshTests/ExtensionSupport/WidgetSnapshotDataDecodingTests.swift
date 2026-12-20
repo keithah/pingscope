@@ -139,6 +139,44 @@ final class WidgetSnapshotDataDecodingTests: XCTestCase {
         XCTAssertEqual(snapshot.networkStatus, "")
     }
 
+    func testExplicitEmptySnapshotPreservesNetworkStatusAndStaleBoundary() throws {
+        let generatedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for (status, label) in [
+            ("notConnected", "Offline"), ("noIPAddress", "No IP"),
+            ("noInternet", "No Internet"), ("connected", "Live"),
+        ] {
+            let payload: [String: Any] = [
+                "hosts": [], "networkStatus": status,
+                "generatedAt": "2027-01-15T08:00:00Z",
+            ]
+            let snapshot = try decoder.decode(
+                WidgetSnapshotData.self,
+                from: JSONSerialization.data(withJSONObject: payload)
+            )
+            XCTAssertTrue(snapshot.hosts.isEmpty, status)
+            XCTAssertEqual(snapshot.generatedAt, generatedAt, status)
+            XCTAssertEqual(snapshot.statusLabel(at: generatedAt.addingTimeInterval(3_599)), label, status)
+            XCTAssertEqual(snapshot.statusLabel(at: generatedAt.addingTimeInterval(3_600)), "Stale", status)
+        }
+    }
+
+    func testUnusableHostListsRejectPrimarySnapshotForLegacyFallback() throws {
+        let cases: [(String, Any?)] = [
+            ("missing", nil), ("null", NSNull()),
+            ("object", ["id": UUID().uuidString]), ("string", "invalid"),
+            ("invalid IDs", [["id": "invalid"], ["displayName": "missing ID"]]),
+            ("non-host rows", [NSNull(), true, 3] as [Any]),
+        ]
+        for (name, hosts) in cases {
+            var payload: [String: Any] = ["networkStatus": "connected", "generatedAt": 0]
+            payload["hosts"] = hosts
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            XCTAssertThrowsError(try JSONDecoder().decode(WidgetSnapshotData.self, from: data), name)
+        }
+    }
+
     private func decodeSnapshot(hostID: UUID, displayColor: Any?) throws -> WidgetSnapshotData {
         var host: [String: Any] = [
             "id": hostID.uuidString,

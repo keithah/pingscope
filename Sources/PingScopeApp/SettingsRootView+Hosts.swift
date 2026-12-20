@@ -188,6 +188,7 @@ extension SettingsRootView {
                 }
                 Spacer()
                 Button {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
                     model.testDraftHost()
                 } label: {
                     Label("Test", systemImage: "bolt")

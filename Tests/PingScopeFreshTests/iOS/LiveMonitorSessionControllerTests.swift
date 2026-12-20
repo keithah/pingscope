@@ -5308,6 +5308,117 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(stopped.snapshots.last?.session, "a newly added stopped host has valid empty state")
     }
 
+    func testIOSAllHostsWidgetInputCannotReplaceNewerSavedMeasurementsWithQueuedInput() async throws {
+        let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 62_000))
+        let factory = RecordingIOSAllHostsControllerFactory(statuses: [host.id: .healthy], includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        let suiteName = "IOSQueuedWidgetMeasurements.\(UUID().uuidString)"
+        let store = WidgetSnapshotStore(suiteName: suiteName)
+        addTeardownBlock {
+            await coordinator.stop()
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let oldSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(10), timestamp: clock.baseDate.addingTimeInterval(1)
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([oldSample], for: host.id)
+        let queuedInput = await coordinator.widgetSnapshotInput()
+        let queued = try XCTUnwrap(queuedInput)
+
+        // Another publisher collects and saves the next measurement while the
+        // caller holding the older input is still waiting for its queue turn.
+        let currentSample = PingResult.failure(
+            hostID: host.id, reason: .timeout, timestamp: clock.baseDate.addingTimeInterval(2)
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([oldSample, currentSample], for: host.id)
+        await factory.setSnapshotStatus(.down, for: host.id)
+        let newerInput = await coordinator.widgetSnapshotInput()
+        let newer = try XCTUnwrap(newerInput)
+        func widget(from input: PingScopeIOSMultiHostWidgetInput, at generatedAt: Date) -> WidgetSnapshot {
+            PingScopeIOSWidgetSnapshotBuilder.make(
+                savedHosts: [host], liveSnapshots: input.snapshots,
+                rememberedPrimaryHostID: host.id, scope: .allHosts,
+                generatedAt: generatedAt, isMonitoringActive: true,
+                allHostsSessionStartedAt: input.session?.startedAt
+            )
+        }
+        let newestWidget = widget(from: newer, at: clock.baseDate.addingTimeInterval(3))
+        let savedNewest = await store.save(newestWidget)
+        XCTAssertTrue(savedNewest)
+
+        let replayedInput = await coordinator.widgetSnapshotInput(reusing: queued)
+        let replayed = try XCTUnwrap(replayedInput)
+        let candidate = widget(from: replayed, at: clock.baseDate.addingTimeInterval(4))
+        let policy = WidgetSnapshotPublishPolicy()
+        if policy.decision(
+            for: candidate,
+            previousSnapshot: newestWidget,
+            lastTimelineReloadAt: newestWidget.generatedAt
+        ).shouldSave {
+            let savedCandidate = await store.save(candidate)
+            XCTAssertTrue(savedCandidate)
+        }
+        let persistedWidget = await store.load()
+        let persisted = try XCTUnwrap(persistedWidget)
+        XCTAssertEqual(persisted.health.first?.status, .down)
+        XCTAssertEqual(persisted.health.first?.latestResultAt, currentSample.timestamp)
+        XCTAssertEqual(Set(persisted.recentSamples.map(\.id)), Set([oldSample.id, currentSample.id]))
+    }
+
+    func testIOSAllHostsWidgetInputRejectsOlderOverlappingMeasurementRead() async throws {
+        let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 63_000))
+        let gate = IOSAllHostsFirstSnapshotGate()
+        let factory = RecordingIOSAllHostsControllerFactory(snapshotGate: gate, includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let oldSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(10), timestamp: clock.baseDate.addingTimeInterval(1)
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([oldSample], for: host.id)
+        let finished = XCTestExpectation(description: "Older widget measurement read finishes")
+        let cleanupFinished = XCTestExpectation(description: "Older widget measurement read finishes after cleanup")
+        let olderRead = Task {
+            let input = await coordinator.widgetSnapshotInput()
+            finished.fulfill()
+            cleanupFinished.fulfill()
+            return input
+        }
+        defer { olderRead.cancel() }
+        addTeardownBlock {
+            await gate.release()
+            let completion = await XCTWaiter.fulfillment(of: [cleanupFinished], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+            await coordinator.stop()
+        }
+        try await gate.waitForFirstSnapshot(timeout: .seconds(1))
+        let currentSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(20), timestamp: clock.baseDate.addingTimeInterval(2)
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([oldSample, currentSample], for: host.id)
+        let newerInput = await coordinator.widgetSnapshotInput()
+        let newer = try XCTUnwrap(newerInput)
+        XCTAssertEqual(newer.snapshots.first?.series.samples.map(\.id), [oldSample.id, currentSample.id])
+
+        await gate.release()
+        let completion = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+        XCTAssertEqual(completion, .completed)
+        if completion == .completed {
+            let olderInput = await olderRead.value
+            XCTAssertNil(olderInput, "a delayed old collection must not become valid after a newer collection")
+        }
+        let readCount = await factory.snapshotCount
+        let reusedInput = await coordinator.widgetSnapshotInput(reusing: newer)
+        let reused = try XCTUnwrap(reusedInput)
+        let readCountAfterReuse = await factory.snapshotCount
+        XCTAssertEqual(readCountAfterReuse, readCount, "rejecting the old collection must preserve reuse of the newer input")
+        XCTAssertEqual(reused.snapshots.first?.series.samples.map(\.id), [oldSample.id, currentSample.id])
+    }
+
     func testIOSAllHostsWidgetInputRefreshesQueuedRunWithSameStartTime() async throws {
         let host = HostConfig(displayName: "Widget host", address: "widget.example")
         let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 60_100))
@@ -6029,7 +6140,7 @@ private actor IOSMeasurementObservationBox {
 }
 
 private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessionControllerFactory {
-    private let statuses: [UUID: HealthStatus]
+    private var statuses: [UUID: HealthStatus]
     private let snapshotHosts: [UUID: HostConfig]
     private let startGate: IOSAllHostsStartGate?
     private let stopGate: IOSAllHostsStopGate?
@@ -6136,6 +6247,10 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
 
     func setSnapshotSamples(_ samples: [PingResult], for hostID: UUID) {
         snapshotSamples[hostID] = samples
+    }
+
+    func setSnapshotStatus(_ status: HealthStatus, for hostID: UUID) {
+        statuses[hostID] = status
     }
 
     func snapshot(for host: HostConfig) async -> LiveMonitorSessionSnapshot {

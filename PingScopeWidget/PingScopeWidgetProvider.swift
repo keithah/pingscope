@@ -48,16 +48,16 @@ struct Provider: TimelineProvider {
         )
     }
 
-    /// Tolerant snapshot decoding can now "succeed" with an empty host list
-    /// for a corrupt/skewed blob. That must not hide the legacy fallback:
-    /// prefer legacy data when the decoded snapshot has no hosts.
+    /// Empty snapshots are valid when no hosts are enabled and still carry
+    /// network status. The decoder rejects unusable host lists, so only a
+    /// failed primary decode should select the legacy fallback.
     private func resolvedSnapshotAndLegacy() -> (snapshot: WidgetSnapshotData?, legacy: WidgetData?) {
         let snapshot = loadSnapshotData()
-        if let snapshot, !snapshot.hosts.isEmpty {
+        if let snapshot {
             return (snapshot, nil)
         }
         let legacy = loadLegacyData()
-        return (legacy == nil ? snapshot : nil, legacy)
+        return (nil, legacy)
     }
 
     private func loadSnapshotData() -> WidgetSnapshotData? {

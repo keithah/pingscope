@@ -163,8 +163,10 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
     /// row must not invalidate the rest of the snapshot.
     private struct LossyArray<Element: Decodable>: Decodable {
         let elements: [Element]
+        let wasEmpty: Bool
         init(from decoder: any Decoder) throws {
             var container = try decoder.unkeyedContainer()
+            wasEmpty = container.isAtEnd
             var elements: [Element] = []
             while !container.isAtEnd {
                 if let element = try? container.decode(Element.self) {
@@ -213,7 +215,17 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
         // rejecting a newer blob would strand the widget on stale data.
         version = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? nil ?? 1
         primaryHostID = (try? container.decodeIfPresent(UUID.self, forKey: .primaryHostID)) ?? nil
-        hosts = ((try? container.decodeIfPresent(LossyArray<Host>.self, forKey: .hosts)) ?? nil)?.elements ?? []
+        let decodedHosts = try container.decode(LossyArray<Host>.self, forKey: .hosts)
+        // An explicit empty list is valid when no hosts are enabled. A missing,
+        // malformed, or wholly rejected list must allow the legacy fallback.
+        guard decodedHosts.wasEmpty || !decodedHosts.elements.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .hosts,
+                in: container,
+                debugDescription: "The host list contains no valid hosts."
+            )
+        }
+        hosts = decodedHosts.elements
         health = ((try? container.decodeIfPresent(LossyArray<HostHealth>.self, forKey: .health)) ?? nil)?.elements ?? []
         recentSamples = ((try? container.decodeIfPresent(LossyArray<Sample>.self, forKey: .recentSamples)) ?? nil)?.elements ?? []
         networkStatus = (try? container.decodeIfPresent(String.self, forKey: .networkStatus)) ?? nil ?? ""

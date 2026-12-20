@@ -193,13 +193,14 @@ public struct PingScopeIOSMultiHostSessionState: Equatable, Sendable {
     }
 }
 
-/// Keeps a queued widget's rows tied to the run and controller lifetimes that
-/// produced them, even when distinct runs share a wall-clock start time.
+/// Keeps a queued widget's rows tied to their collection, run, and controller
+/// lifetimes, even when distinct runs share a wall-clock start time.
 public struct PingScopeIOSMultiHostWidgetInput: Sendable {
     public let session: PingScopeIOSMultiHostSessionState?
     public let snapshots: [LiveMonitorSessionSnapshot]
     fileprivate let sessionRevision: UInt
     fileprivate let controllerGenerations: [UUID]
+    fileprivate let collectionToken: UUID
 }
 
 private actor PingScopeIOSMultiHostLifecycleTransactions {
@@ -261,6 +262,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         didSet { aggregateSessionRevision &+= 1 }
     }
     private var isStartingSession = false
+    private var widgetSnapshotCollectionToken: UUID?
     private var seriesPreservedForScopeRoundTrip: [UUID: SampleSeries] = [:]
     private var isSuspendedForScopeChange = false
     private var cadenceInputs: CadenceInputs = .default
@@ -433,8 +435,8 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
 
     /// Resolves the measurements and aggregate state for a queued widget write.
-    /// A nil result defers a write while Start is incomplete or the run changes
-    /// during snapshot collection. Readers never join the lifecycle queue.
+    /// A nil result defers a write while Start is incomplete, the run changes,
+    /// or a newer collection supersedes this one. Readers never join the lifecycle queue.
     public func widgetSnapshotInput(
         reusing suppliedInput: PingScopeIOSMultiHostWidgetInput? = nil
     ) async -> PingScopeIOSMultiHostWidgetInput? {
@@ -456,17 +458,25 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
             }
         }
         let snapshots: [LiveMonitorSessionSnapshot]
+        let collectionToken: UUID
         if let suppliedInput,
            suppliedInput.sessionRevision == sessionRevision,
            suppliedInput.controllerGenerations == controllerGenerations,
+           suppliedInput.collectionToken == widgetSnapshotCollectionToken,
            matchesCurrentRun(suppliedInput.snapshots) {
             snapshots = suppliedInput.snapshots
+            collectionToken = suppliedInput.collectionToken
         } else {
+            // Claim freshness before suspending: an older overlapping read
+            // must not regain ownership merely by completing last.
+            collectionToken = UUID()
+            widgetSnapshotCollectionToken = collectionToken
             snapshots = await orderedSnapshotsLocked()
         }
         // A Start may reuse a wall-clock timestamp, so revalidate the mutation
         // revision as well as the controller topology after the fan-out.
         guard !isStartingSession,
+              collectionToken == widgetSnapshotCollectionToken,
               sessionRevision == aggregateSessionRevision,
               controllerGenerations == visibleEntries.map(\.generation),
               matchesCurrentRun(snapshots) else { return nil }
@@ -474,7 +484,8 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
             session: session,
             snapshots: snapshots,
             sessionRevision: sessionRevision,
-            controllerGenerations: controllerGenerations
+            controllerGenerations: controllerGenerations,
+            collectionToken: collectionToken
         )
     }
 
