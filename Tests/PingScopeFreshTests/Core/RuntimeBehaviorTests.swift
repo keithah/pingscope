@@ -1652,6 +1652,7 @@ final class RuntimeBehaviorTests: XCTestCase {
             scheduler: MeasurementScheduler(probeFactory: StaticProbeFactory(probe: probe), clock: clock),
             historyStore: DelayedHistoryStore(appendDelay: .zero)
         )
+        addTeardownBlock { await runtime.stop() }
         let alertStream = await runtime.alerts()
         await runtime.start()
         try await clock.waitForSleepers(atLeast: 1)
@@ -1660,12 +1661,7 @@ final class RuntimeBehaviorTests: XCTestCase {
         // The clock is corrected backwards; the next current probe result is
         // older than the stale anchor but must still count immediately (not
         // be dropped for the first downAfterFailures probes).
-        var stored: [PingResult] = []
-        for _ in 0..<100 {
-            stored = await runtime.historySamples(hostID: host.id, since: .distantPast)
-            if stored.count == 2 { break }
-            await Task.yield()
-        }
+        let stored = try await waitForHistorySamples(in: runtime, hostID: host.id, count: 2)
         let snapshot = await runtime.currentSnapshot()
         XCTAssertEqual(stored.count, 2)
         XCTAssertEqual(snapshot.healthByHost[host.id]?.status, .down)
@@ -1702,6 +1698,7 @@ final class RuntimeBehaviorTests: XCTestCase {
             historyStore: DelayedHistoryStore(appendDelay: .zero),
             notificationRules: NotificationRuleSet(cooldown: .seconds(0), alertTypes: [.hostDown])
         )
+        addTeardownBlock { await runtime.stop() }
         let alertStream = await runtime.alerts()
         await runtime.start()
         try await clock.waitForSleepers(atLeast: 1)
@@ -1710,12 +1707,7 @@ final class RuntimeBehaviorTests: XCTestCase {
         clock.advance(by: .seconds(5))
         try await clock.waitForSleepers(atLeast: 1)
 
-        var stored: [PingResult] = []
-        for _ in 0..<100 {
-            stored = await runtime.historySamples(hostID: host.id, since: .distantPast)
-            if stored.count == 3 { break }
-            await Task.yield()
-        }
+        let stored = try await waitForHistorySamples(in: runtime, hostID: host.id, count: 3)
         let snapshot = await runtime.currentSnapshot()
         XCTAssertEqual(stored.count, 3, "all three measured results must reach ingestion")
         XCTAssertEqual(snapshot.healthByHost[host.id]?.status, .down)
@@ -1762,6 +1754,21 @@ final class RuntimeBehaviorTests: XCTestCase {
 }
 
 private struct TestTimeout: Error {}
+
+private func waitForHistorySamples(
+    in runtime: PingRuntime,
+    hostID: UUID,
+    count: Int,
+    timeout: Duration = .seconds(2)
+) async throws -> [PingResult] {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while true {
+        let samples = await runtime.historySamples(hostID: hostID, since: .distantPast)
+        if samples.count >= count || clock.now >= deadline { return samples }
+        try await Task.sleep(for: .milliseconds(1))
+    }
+}
 
 /// Drains the alert stream once the runtime has been stopped (which finishes the
 /// continuation) and flattens the decisions in publish order.
