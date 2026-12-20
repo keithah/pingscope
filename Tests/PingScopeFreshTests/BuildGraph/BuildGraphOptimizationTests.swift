@@ -994,14 +994,17 @@ final class BuildGraphOptimizationTests: XCTestCase {
             of: "(?s)<!--.*?-->", with: "", options: [.regularExpression], range: nil
         )
         let anchors = try NSRegularExpression(pattern: #"(?s)<a\b[^>]*>"#)
-        let href = try NSRegularExpression(pattern: #"\bhref\s*=\s*"([^"]*)""#)
+        let href = try NSRegularExpression(pattern: #"\s+href\s*=\s*"([^"]*)""#)
         let expectedURL = "https://github.com/keithah/pingscope/releases/download/v\(release.marketing)/PingScope-v\(release.marketing).dmg"
         for controlID in ["download-button", "download-button-secondary"] {
+            let id = try NSRegularExpression(
+                pattern: "\\s+id\\s*=\\s*\"" + NSRegularExpression.escapedPattern(for: controlID) + "\""
+            )
             let matches = anchors.matches(in: renderedHTML, range: NSRange(renderedHTML.startIndex..., in: renderedHTML))
                 .compactMap { match -> String? in
                     guard let range = Range(match.range, in: renderedHTML) else { return nil }
                     let anchor = String(renderedHTML[range])
-                    return anchor.contains("id=\"\(controlID)\"") ? anchor : nil
+                    return id.firstMatch(in: anchor, range: NSRange(anchor.startIndex..., in: anchor)) != nil ? anchor : nil
                 }
             XCTAssertEqual(matches.count, 1, "The fallback control \(controlID) must exist exactly once")
             let anchor = try XCTUnwrap(matches.first)

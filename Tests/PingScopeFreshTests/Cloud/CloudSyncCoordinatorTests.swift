@@ -1152,6 +1152,62 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(stats.stopCount, 1)
     }
 
+    func testSupersededDisablePreservesNewerEnableRecoveryHandler() async throws {
+        let history = OutboxHistoryStore()
+        let boundary = AccountChangingCloudSyncBoundary(availability: .privateAccount)
+        let gate = DeferredCancellationGate()
+        let suite = "CloudSyncSupersededDisableRecovery.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let service = PingScopeCloudSyncService(
+            historyStore: history,
+            hostStore: LockedSharedHostStore(state: SharedHostStoreState(hosts: [])),
+            boundary: boundary,
+            recordBuilder: DefaultCloudSyncRecordBuilder(),
+            registrySuiteName: suite,
+            beforeDisableCoordinatorTeardown: { await gate.run() }
+        )
+        addTeardownBlock {
+            await gate.release()
+            let stopped = await TimeoutRace.run(.seconds(3)) {
+                await service.setEnabled(false, hosts: [])
+                return true
+            }
+            guard case .success(true) = stopped else { return XCTFail("service cleanup must finish") }
+        }
+        await service.setEnabled(true, hosts: [])
+        let disabling = Task { await service.setEnabled(false, hosts: []) }
+        defer { disabling.cancel() }
+        try await waitUntil { await gate.hasStarted() }
+        guard await gate.hasStarted() else { return }
+
+        // The new enable installs its recovery callback before the old
+        // disable resumes its coordinator teardown.
+        await service.setEnabled(true, hosts: [])
+        await gate.release()
+        let disabled = await TimeoutRace.run(.seconds(3)) {
+            await disabling.value
+            return true
+        }
+        guard case .success(true) = disabled else { return XCTFail("the superseded disable must finish") }
+
+        await boundary.emitAccountChange(availability: .unavailable)
+        let unavailable = await service.status()
+        XCTAssertEqual(unavailable, .accountUnavailable)
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(8))
+        try await history.appendAndWait([sample])
+        let recovered = await TimeoutRace.run(.seconds(3)) {
+            await boundary.emitAccountChange(availability: .privateAccount)
+            return true
+        }
+        guard case .success(true) = recovered else { return XCTFail("account recovery must finish") }
+        let status = await service.status()
+        let pending = await history.unsyncedIDs()
+        let stats = await boundary.stats()
+        XCTAssertEqual(status, .idle)
+        XCTAssertEqual(pending, [], "the current recovery callback must resume the service's durable outbox")
+        XCTAssertEqual(stats.uploadedRecordCount, 1)
+    }
+
     func testAuthorizationTeardownDoesNotFailOpenBeforeCoordinatorDisable() async throws {
         let historyStore = InMemoryHistoryStore()
         let boundary = AccountChangingCloudSyncBoundary(availability: .privateAccount)
@@ -2624,25 +2680,28 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let original = HostConfig(displayName: "Accepted", address: "original.example")
+        let otherOriginal = HostConfig(displayName: "Other accepted host", address: "other.example")
+        var otherPeerEdit = otherOriginal
+        otherPeerEdit.displayName = "Eligible peer edit during startup"
         var firstEdit = original
         firstEdit.displayName = "Server save with lost acknowledgement"
         var latestEdit = original
         latestEdit.displayName = "Latest durable local edit"
         let firstHostStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
-        try firstHostStore.save(SharedHostStoreState(hosts: [original]))
+        try firstHostStore.save(SharedHostStoreState(hosts: [original, otherOriginal]))
         let firstBoundary = RecordingCloudSyncBoundary(failingUploadAttempts: [2, 3])
         let firstService = PingScopeCloudSyncService(
             historyStore: InMemoryHistoryStore(), hostStore: firstHostStore,
             boundary: firstBoundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
         )
-        await firstService.setEnabled(true, hosts: [original])
+        await firstService.setEnabled(true, hosts: [original, otherOriginal])
 
         let firstModifiedAt = Date().addingTimeInterval(3_600)
         let latestModifiedAt = firstModifiedAt.addingTimeInterval(1)
-        try firstHostStore.save(SharedHostStoreState(hosts: [firstEdit]))
+        try firstHostStore.save(SharedHostStoreState(hosts: [firstEdit, otherOriginal]))
         let firstConfirmed = await firstService.uploadHosts([firstEdit], modifiedAt: firstModifiedAt)
         XCTAssertFalse(firstConfirmed)
-        try firstHostStore.save(SharedHostStoreState(hosts: [latestEdit]))
+        try firstHostStore.save(SharedHostStoreState(hosts: [latestEdit, otherOriginal]))
         let latestConfirmed = await firstService.uploadHosts([latestEdit], modifiedAt: latestModifiedAt)
         XCTAssertFalse(latestConfirmed)
         await firstService.setEnabled(false, hosts: [])
@@ -2650,24 +2709,31 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         // Recreate both persistence consumers. The server retained the first
         // edit, but the latest local edit was never acknowledged or uploaded.
         let restoredHosts = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
-        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit])
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit, otherOriginal])
         let restoredBoundary = RecordingCloudSyncBoundary(failingUploadAttempts: [])
         let restoredService = PingScopeCloudSyncService(
             historyStore: InMemoryHistoryStore(), hostStore: restoredHosts,
             boundary: restoredBoundary, recordBuilder: DefaultCloudSyncRecordBuilder(), registrySuiteName: suite
         )
         let olderServerRecord = try MonitoredHostRecordMapper.record(from: firstEdit, modifiedAt: firstModifiedAt)
+        let eligiblePeerRecord = try MonitoredHostRecordMapper.record(from: otherPeerEdit, modifiedAt: firstModifiedAt)
         await restoredBoundary.setStartHandler { [weak restoredService] in
-            _ = await restoredService?.applyRemoteChanges(records: [olderServerRecord])
+            guard let restoredService,
+                  await restoredService.applyRemoteChanges(records: [olderServerRecord, eligiblePeerRecord]) else {
+                throw CloudSyncBoundaryError.remoteApplyFailed
+            }
         }
 
-        await restoredService.setEnabled(true, hosts: [latestEdit])
+        await restoredService.setEnabled(true, hosts: [latestEdit, otherOriginal])
 
-        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit], "startup fetch must not erase a newer durable local edit")
+        let restoredStatus = await restoredService.status()
+        XCTAssertEqual(restoredStatus, .idle)
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit, otherPeerEdit], "startup must apply an eligible peer edit while preserving the newer durable local edit")
         let uploadedVersions = await restoredBoundary.uploadedHostVersions()
-        let uploaded = try XCTUnwrap(uploadedVersions.last)
+        let uploaded = try XCTUnwrap(uploadedVersions.first { $0.config.id == original.id })
         XCTAssertEqual(uploaded.config, latestEdit)
         XCTAssertGreaterThan(uploaded.modifiedAt, latestModifiedAt)
+        XCTAssertEqual(uploadedVersions.first { $0.config.id == otherOriginal.id }?.config, otherPeerEdit)
 
         var newerPeerEdit = original
         newerPeerEdit.displayName = "Newer peer edit"
@@ -2676,7 +2742,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         )
         let appliedNewer = await restoredService.applyRemoteChanges(records: [newerRecord])
         XCTAssertTrue(appliedNewer)
-        XCTAssertEqual(restoredHosts.load().state?.hosts, [newerPeerEdit], "a genuinely newer peer version must still win")
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [newerPeerEdit, otherPeerEdit], "a genuinely newer peer version must still win")
         await restoredService.setEnabled(false, hosts: [])
     }
 
@@ -2687,11 +2753,14 @@ final class CloudSyncCoordinatorTests: XCTestCase {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         let original = HostConfig(displayName: "Accepted", address: "original.example")
+        let otherOriginal = HostConfig(displayName: "Other accepted host", address: "other.example")
+        var otherPeerEdit = otherOriginal
+        otherPeerEdit.displayName = "Eligible peer edit during startup"
         let earlierEdit = HostConfig(id: original.id, displayName: "Earlier upload", address: original.address)
         let peerEdit = HostConfig(id: original.id, displayName: "Peer edit", address: original.address)
         let latestEdit = HostConfig(id: original.id, displayName: "Latest durable local edit", address: original.address)
         let firstHostStore = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
-        try firstHostStore.save(SharedHostStoreState(hosts: [original]))
+        try firstHostStore.save(SharedHostStoreState(hosts: [original, otherOriginal]))
         let firstBoundary = RecordingCloudSyncBoundary(failingUploadAttempts: [2])
         let firstService = PingScopeCloudSyncService(
             historyStore: InMemoryHistoryStore(), hostStore: firstHostStore,
@@ -2706,7 +2775,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
                 return XCTFail("first service cleanup must finish")
             }
         }
-        await firstService.setEnabled(true, hosts: [original])
+        await firstService.setEnabled(true, hosts: [original, otherOriginal])
 
         let earlierModifiedAt = Date().addingTimeInterval(3_600)
         let peerModifiedAt = earlierModifiedAt.addingTimeInterval(1)
@@ -2714,7 +2783,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let uploadGate = DeferredCancellationGate()
         addTeardownBlock { await uploadGate.release() }
         await firstBoundary.setUploadHandler { await uploadGate.run() }
-        try firstHostStore.save(SharedHostStoreState(hosts: [earlierEdit]))
+        try firstHostStore.save(SharedHostStoreState(hosts: [earlierEdit, otherOriginal]))
         let earlierUpload = Task {
             await firstService.uploadHosts([earlierEdit], modifiedAt: earlierModifiedAt)
         }
@@ -2724,7 +2793,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         // The app persists C and reserves it before waiting for the earlier
         // upload. The peer's B is newer than that held upload, but older than C.
-        try firstHostStore.save(SharedHostStoreState(hosts: [latestEdit]))
+        try firstHostStore.save(SharedHostStoreState(hosts: [latestEdit, otherOriginal]))
         let reserved = await TimeoutRace.run(.seconds(3)) {
             await firstService.reserveHostEdits([latestEdit], modifiedAt: latestModifiedAt)
             return true
@@ -2766,7 +2835,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         // Recreate both persistence consumers before the startup fetch of B.
         let restoredHosts = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
-        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit])
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit, otherOriginal])
         let restoredBoundary = RecordingCloudSyncBoundary(failingUploadAttempts: [])
         let restoredService = PingScopeCloudSyncService(
             historyStore: InMemoryHistoryStore(), hostStore: restoredHosts,
@@ -2782,17 +2851,24 @@ final class CloudSyncCoordinatorTests: XCTestCase {
             }
         }
         let olderServerRecord = try MonitoredHostRecordMapper.record(from: peerEdit, modifiedAt: peerModifiedAt)
+        let eligiblePeerRecord = try MonitoredHostRecordMapper.record(from: otherPeerEdit, modifiedAt: peerModifiedAt)
         await restoredBoundary.setStartHandler { [weak restoredService] in
-            _ = await restoredService?.applyRemoteChanges(records: [olderServerRecord])
+            guard let restoredService,
+                  await restoredService.applyRemoteChanges(records: [olderServerRecord, eligiblePeerRecord]) else {
+                throw CloudSyncBoundaryError.remoteApplyFailed
+            }
         }
 
-        await restoredService.setEnabled(true, hosts: [latestEdit])
+        await restoredService.setEnabled(true, hosts: [latestEdit, otherOriginal])
 
-        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit], "startup fetch must not erase a newer durable local edit")
+        let restoredStatus = await restoredService.status()
+        XCTAssertEqual(restoredStatus, .idle)
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [latestEdit, otherPeerEdit], "startup must apply an eligible peer edit while preserving the newer durable local edit")
         let uploadedVersions = await restoredBoundary.uploadedHostVersions()
-        let uploaded = try XCTUnwrap(uploadedVersions.last)
+        let uploaded = try XCTUnwrap(uploadedVersions.first { $0.config.id == original.id })
         XCTAssertEqual(uploaded.config, latestEdit)
         XCTAssertGreaterThan(uploaded.modifiedAt, latestModifiedAt)
+        XCTAssertEqual(uploadedVersions.first { $0.config.id == otherOriginal.id }?.config, otherPeerEdit)
 
         var newerPeerEdit = original
         newerPeerEdit.displayName = "Newer peer edit"
@@ -2801,7 +2877,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         )
         let appliedNewer = await restoredService.applyRemoteChanges(records: [newerRecord])
         XCTAssertTrue(appliedNewer)
-        XCTAssertEqual(restoredHosts.load().state?.hosts, [newerPeerEdit], "a genuinely newer peer version must still win")
+        XCTAssertEqual(restoredHosts.load().state?.hosts, [newerPeerEdit, otherPeerEdit], "a genuinely newer peer version must still win")
     }
 
     func testPoisonedFutureRemoteCannotBlockLaterSaneEditOrOverwriteIt() async throws {
@@ -2870,24 +2946,36 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let host = HostConfig(id: UUID(), displayName: "Local", address: "local.example")
         let firstRemote = HostConfig(id: host.id, displayName: "Remote 1", address: "one.example")
         let secondRemote = HostConfig(id: host.id, displayName: "Remote 2", address: "two.example")
-        let fixture = makeServiceFixture(hosts: [host])
+        let clock = LockedCloudReceiverClock()
+        let fixture = makeServiceFixture(hosts: [host], receiverNow: { clock.now() })
         defer { fixture.cleanup() }
         await fixture.service.setEnabled(true, hosts: [host])
 
-        let base = Date().addingTimeInterval(1_000)
-        await fixture.service.applyRemoteChanges(records: [
-            try MonitoredHostRecordMapper.record(from: firstRemote, modifiedAt: base)
-        ])
-        XCTAssertEqual(fixture.hostStore.load().state?.hosts.first?.displayName, "Remote 1")
+        let receivedAt = Date()
+        clock.set(receivedAt)
+        let rejectedModifiedAt = receivedAt.addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew + 1)
+        let rejectedRecord = try MonitoredHostRecordMapper.record(from: firstRemote, modifiedAt: rejectedModifiedAt)
+        let rejectedApply = await fixture.service.applyRemoteChanges(records: [rejectedRecord])
+        XCTAssertTrue(rejectedApply)
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [host], "the first wire version is outside the skew horizon")
 
-        await fixture.service.applyRemoteChanges(records: [
-            try MonitoredHostRecordMapper.record(from: secondRemote, modifiedAt: base.addingTimeInterval(100))
+        // Move the receiver's horizon past both wire versions. The original
+        // rejection remains anchored, while the distinct newer edit is sane.
+        clock.set(receivedAt.addingTimeInterval(2))
+        let repeatedApply = await fixture.service.applyRemoteChanges(records: [rejectedRecord])
+        XCTAssertTrue(repeatedApply)
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [host], "the same rejected timestamp must not become acceptable after clock correction")
+        let eligibleModifiedAt = rejectedModifiedAt.addingTimeInterval(0.5)
+        let eligibleApply = await fixture.service.applyRemoteChanges(records: [
+            try MonitoredHostRecordMapper.record(from: secondRemote, modifiedAt: eligibleModifiedAt)
         ])
+        XCTAssertTrue(eligibleApply)
         XCTAssertEqual(
-            fixture.hostStore.load().state?.hosts.first?.displayName,
-            "Remote 2",
-            "A newer far-future remote edit must not tie with the stored local timestamp after clamping."
+            fixture.hostStore.load().state?.hosts,
+            [secondRemote],
+            "a distinct peer edit now inside the corrected horizon must not inherit the prior version's rejection"
         )
+        await fixture.service.setEnabled(false, hosts: [])
     }
 
     func testConcurrentUnrelatedHostEditDoesNotOverwriteNewerPeerHostVersion() async throws {
@@ -3609,7 +3697,7 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
     private var successfulUploads: [[CKRecord]] = []
     private var successfulDeletions: [[CKRecord.ID]] = []
     private var attemptedDeletions: [[CKRecord.ID]] = []
-    private var startHandler: (@Sendable () async -> Void)?
+    private var startHandler: (@Sendable () async throws -> Void)?
     private var uploadHandler: (@Sendable () async -> Void)?
 
     init(
@@ -3621,10 +3709,10 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
     }
 
     func accountAvailability() async -> CloudSyncAccountAvailability { .privateAccount }
-    func start() async throws { await startHandler?() }
+    func start() async throws { try await startHandler?() }
     func stop() async {}
 
-    func setStartHandler(_ handler: @escaping @Sendable () async -> Void) {
+    func setStartHandler(_ handler: @escaping @Sendable () async throws -> Void) {
         startHandler = handler
     }
 

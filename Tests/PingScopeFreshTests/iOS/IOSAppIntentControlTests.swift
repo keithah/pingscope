@@ -44,6 +44,52 @@ final class IOSAppIntentControlTests: XCTestCase {
         )
     }
 
+    func testStartHostResolutionRejectsUnsavedFallbacksAndPreservesPersistedFallbackIDsReadOnly() throws {
+        for unreadableLegacy in [true, false] {
+            for hasPersistedFallback in [true, false] {
+                let sharedSuite = "IntentFallback.shared.\(UUID().uuidString)"
+                let legacySuite = "IntentFallback.legacy.\(UUID().uuidString)"
+                let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+                let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+                defer {
+                    shared.removePersistentDomain(forName: sharedSuite)
+                    legacy.removePersistentDomain(forName: legacySuite)
+                }
+                let unreadable = Data("future host format".utf8)
+                (unreadableLegacy ? legacy : shared).set(unreadable, forKey: SharedHostStoreKeys.current)
+                let savedFallback = HostConfig(displayName: "Fallback", address: "example.com")
+                if hasPersistedFallback {
+                    _ = PingScopeIOSHostStore(
+                        defaults: shared, defaultHosts: [savedFallback],
+                        migratesFromStandard: true, legacyDefaults: legacy
+                    ).load()
+                }
+                let intentDefault = HostConfig(displayName: "Fallback", address: "example.com")
+                let intentStore = PingScopeIOSHostStore(
+                    defaults: shared, defaultHosts: [intentDefault],
+                    migratesFromStandard: true, legacyDefaults: legacy
+                )
+                let sharedBefore = NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:])
+                let legacyBefore = NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:])
+                let hosts = intentStore.loadHostsReadOnly()
+                let expected = hasPersistedFallback
+                    ? PingScopeIOSIntentHostResolution.found(savedFallback)
+                    : .notFound
+                let requested = hasPersistedFallback ? savedFallback : intentDefault
+
+                XCTAssertEqual(hosts, hasPersistedFallback ? [savedFallback] : [])
+                XCTAssertEqual(PingScopeIOSIntentHostResolver.resolve(
+                    PingScopeIOSIntentHostReference(id: requested.id, name: requested.displayName), in: hosts
+                ), expected)
+                XCTAssertEqual(PingScopeIOSIntentHostResolver.resolve(
+                    PingScopeIOSIntentHostReference(name: requested.displayName), in: hosts
+                ), expected)
+                XCTAssertEqual(NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:]), sharedBefore)
+                XCTAssertEqual(NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:]), legacyBefore)
+            }
+        }
+    }
+
     func testStatusProjectionRepresentsFocusedAndAllHostsSnapshots() {
         let homeID = UUID()
         let serviceID = UUID()

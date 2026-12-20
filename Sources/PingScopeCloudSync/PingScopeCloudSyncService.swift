@@ -904,6 +904,7 @@ public actor PingScopeCloudSyncService {
         guard enabled else {
             let cancelledDrain = beginStoppingSampleDrain()
             await beforeDisableCoordinatorTeardown()
+            guard isCurrentTransition(transition) else { return }
             await coordinator.setRecoveryHandler(nil)
             guard isCurrentTransition(transition) else { return }
             await coordinator.setAccountRecoveryAuthorizationHandler { false }

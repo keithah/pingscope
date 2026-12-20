@@ -220,6 +220,7 @@ final class StatusPopoverControllerTests: XCTestCase {
         replacement.orderFrontRegardless()
         XCTAssertFalse(popover.isDetached, "replacement windows do not use the popover's detach flag")
         fixture.registry.clickInAnotherApp()
+        fixture.settle()
         XCTAssertTrue(replacement.isVisible)
 
         fixture.controller.show(relativeTo: fixture.anchorView)

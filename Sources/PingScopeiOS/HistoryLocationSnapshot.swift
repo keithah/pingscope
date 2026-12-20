@@ -184,21 +184,32 @@ public enum PingScopeIOSHistoryLocationFixReducer {
     public static func latestValidFixWithTimestamp(
         from candidates: [PingScopeIOSHistoryLocationFixCandidate],
         preserving previous: SampleLocation?,
-        preservingTimestamp: Date? = nil
+        preservingTimestamp: Date? = nil,
+        now: Date = Date()
     ) -> (fix: SampleLocation?, timestamp: Date?) {
         var resolved = (fix: previous, timestamp: preservingTimestamp)
+        let latestAcceptable = now.addingTimeInterval(60)
         for candidate in candidates {
+            // A cached fix from before a backward clock correction must not
+            // replace a current fix or reintroduce an unusable future date.
+            if let timestamp = candidate.timestamp, timestamp > latestAcceptable { continue }
             if let fix = SampleLocation(
                 latitude: candidate.latitude,
                 longitude: candidate.longitude,
                 horizontalAccuracy: candidate.horizontalAccuracy
             ) {
-                // Cached callbacks can arrive after a newer fix. Once an
-                // age is known, an older or undated candidate cannot replace
-                // it. Untimestamped legacy batches still use input order.
+                // Cached callbacks can arrive after a newer fix. Normally an
+                // older or undated candidate cannot replace a known-age fix.
+                // Untimestamped legacy batches still use input order.
                 if resolved.fix != nil, let timestamp = resolved.timestamp {
-                    guard let candidateTimestamp = candidate.timestamp,
-                          candidateTimestamp > timestamp else { continue }
+                    guard let candidateTimestamp = candidate.timestamp else { continue }
+                    if timestamp > latestAcceptable {
+                        // Only a fix inside the existing freshness window can
+                        // recover from a retained timestamp on the old clock.
+                        guard candidateTimestamp >= now.addingTimeInterval(-300) else { continue }
+                    } else {
+                        guard candidateTimestamp > timestamp else { continue }
+                    }
                 }
                 resolved = (fix, candidate.timestamp)
             }

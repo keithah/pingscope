@@ -287,6 +287,7 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         let host = HostConfig(displayName: "Same endpoint", address: "example.com")
         let oldStart = Date(timeIntervalSince1970: 20_000)
         let newStart = oldStart.addingTimeInterval(100)
+        let publication = newStart.addingTimeInterval(20)
         let oldFailure = PingResult.failure(
             hostID: host.id, reason: .timeout, timestamp: newStart.addingTimeInterval(10)
         ).withHostMetadata(from: host)
@@ -299,7 +300,7 @@ final class IOSResourceEfficiencyTests: XCTestCase {
             let result = PingScopeIOSWidgetSnapshotBuilder.make(
                 savedHosts: [host], liveSnapshots: snapshots,
                 rememberedPrimaryHostID: host.id, scope: .allHosts,
-                generatedAt: newStart, isMonitoringActive: true,
+                generatedAt: publication, isMonitoringActive: true,
                 allHostsSessionStartedAt: newStart
             )
             XCTAssertEqual(result.monitoring, WidgetMonitoringContext(isActive: true, scope: .allHosts))
@@ -317,7 +318,7 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         let current = PingScopeIOSWidgetSnapshotBuilder.make(
             savedHosts: [host], liveSnapshots: [oldSnapshot, currentSnapshot],
             rememberedPrimaryHostID: host.id, scope: .allHosts,
-            generatedAt: newStart, isMonitoringActive: true,
+            generatedAt: publication, isMonitoringActive: true,
             allHostsSessionStartedAt: newStart
         )
         XCTAssertEqual(current.recentSamples.map(\.id), [currentResult.id])

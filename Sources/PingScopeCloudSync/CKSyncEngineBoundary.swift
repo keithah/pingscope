@@ -712,6 +712,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
 actor PingScopeCKSyncEngineDelegateState {
     private var active = false
     private var remoteApplyFailed = false
+    private var zoneFetchFailed = false
     private var acceptsDeferredCancellation = true
     private var deferredCancellation: Task<Void, Never>?
     private var stagedRecords: [CKRecord.ID: CKRecord] = [:]
@@ -732,6 +733,9 @@ actor PingScopeCKSyncEngineDelegateState {
 
     func recordRemoteApplyFailure() { remoteApplyFailed = true }
     func hasRemoteApplyFailure() -> Bool { remoteApplyFailed }
+    func beginFetchSession() { zoneFetchFailed = false }
+    func recordZoneFetchFailure() { zoneFetchFailed = true }
+    func hasZoneFetchFailure() -> Bool { zoneFetchFailed }
 
     func scheduleCancellation(operation: @escaping @Sendable () async -> Void) {
         active = false
@@ -928,6 +932,12 @@ private struct CKSyncEngineStateRemover: @unchecked Sendable {
 }
 
 final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Sendable {
+    enum FetchCheckpointEvent: Sendable {
+        case willFetchChanges
+        case didFetchRecordZoneChanges(error: CKError?)
+        case didFetchChanges
+    }
+
     private let state = PingScopeCKSyncEngineDelegateState()
     private let stateKey: String
     private let onRemoteChanges: CKSyncEngineBoundary.RemoteChangeHandler
@@ -985,6 +995,21 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         guard succeeded, !(await state.hasRemoteApplyFailure()) else { return }
         UserDefaults.standard.removeObject(forKey: stateKey + ".RequiresReplay")
         UserDefaults.standard.removeObject(forKey: stateKey + ".FetchCheckpoint")
+    }
+
+    func handleFetchCheckpointEvent(_ event: FetchCheckpointEvent) async {
+        // CloudKit delivers these events serially. The final didFetchChanges
+        // signals completion, while each zone's completion carries its error.
+        switch event {
+        case .willFetchChanges:
+            await state.beginFetchSession()
+            beginFetchCheckpoint()
+        case let .didFetchRecordZoneChanges(error):
+            if error != nil { await state.recordZoneFetchFailure() }
+        case .didFetchChanges:
+            let succeeded = !(await state.hasZoneFetchFailure())
+            await finishFetchCheckpoint(succeeded: succeeded)
+        }
     }
 
     func hasRemoteApplyFailure() async -> Bool { await state.hasRemoteApplyFailure() }
@@ -1056,9 +1081,11 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         guard await state.isActive() else { return }
         switch event {
         case .willFetchChanges:
-            beginFetchCheckpoint()
+            await handleFetchCheckpointEvent(.willFetchChanges)
+        case let .didFetchRecordZoneChanges(changes):
+            await handleFetchCheckpointEvent(.didFetchRecordZoneChanges(error: changes.error))
         case .didFetchChanges:
-            await finishFetchCheckpoint(succeeded: true)
+            await handleFetchCheckpointEvent(.didFetchChanges)
         case let .stateUpdate(update):
             guard !(await state.hasRemoteApplyFailure()) else { return }
             if let data = try? JSONEncoder().encode(update.stateSerialization) {

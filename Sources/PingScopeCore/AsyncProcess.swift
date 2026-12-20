@@ -149,13 +149,13 @@ public enum AsyncProcess {
             // Atomically close the operation boundary and join any cleanup
             // installed by a cancellation handler before returning to caller.
             await box.finishOperationAndWaitForTermination()
-            if let waitError {
-                throw waitError
-            }
             // Cancellation after launch must surface as CancellationError, not
             // as a plausible-looking result: callers distinguish "cancelled"
             // from "ran and failed" (a signal death looks identical otherwise).
             try Task.checkCancellation()
+            if let waitError {
+                throw waitError
+            }
             return result
         } onCancel: {
             box.terminateDetached()

@@ -1765,6 +1765,52 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(legacy.timestamp)
     }
 
+    func testHistoryLocationFixRecoversAfterBackwardClockCorrectionWithoutAcceptingCachedFixes() throws {
+        let now = Date(timeIntervalSince1970: 20_000)
+        let previous = try XCTUnwrap(SampleLocation(latitude: 1, longitude: 2))
+        let previousTimestamp = now.addingTimeInterval(180)
+        let current = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 10, longitude: 20, timestamp: now
+        )
+        let cachedFuture = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 30, longitude: 40, timestamp: now.addingTimeInterval(120)
+        )
+        let stale = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 50, longitude: 60, timestamp: now.addingTimeInterval(-301)
+        )
+        let undated = PingScopeIOSHistoryLocationFixCandidate(latitude: 70, longitude: 80)
+        for candidates in [[current], [cachedFuture, stale, undated, current], [current, cachedFuture]] {
+            let resolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+                from: candidates, preserving: previous,
+                preservingTimestamp: previousTimestamp, now: now
+            )
+            XCTAssertEqual(resolved.fix, SampleLocation(latitude: 10, longitude: 20))
+            XCTAssertEqual(resolved.timestamp, now)
+
+            let store = PingScopeIOSHistoryLocationSnapshotStore()
+            store.update(PingScopeIOSHistoryLocationSnapshot(
+                isTaggingEnabled: true, isAuthorized: true, fix: resolved.fix, fixTimestamp: resolved.timestamp
+            ))
+            let result = PingResult.success(hostID: UUID(), latency: .milliseconds(8), timestamp: now)
+            XCTAssertEqual(store.makeHistorySampleEnricher()(result).location?.latitude, 10)
+        }
+
+        let unresolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+            from: [cachedFuture, stale, undated], preserving: previous,
+            preservingTimestamp: previousTimestamp, now: now
+        )
+        XCTAssertEqual(unresolved.fix, previous, "without a fresh replacement, keep the retained fix for later recovery")
+        XCTAssertEqual(unresolved.timestamp, previousTimestamp)
+        let older = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 30, longitude: 40, timestamp: now.addingTimeInterval(-1)
+        )
+        let ordinary = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+            from: [older, undated], preserving: previous, preservingTimestamp: now, now: now
+        )
+        XCTAssertEqual(ordinary.fix, previous, "normal cached callbacks must still be rejected")
+        XCTAssertEqual(ordinary.timestamp, now)
+    }
+
     func testHistoryLocationProviderReadsCoherentSnapshotsDuringConcurrentUpdates() async throws {
         let store = PingScopeIOSHistoryLocationSnapshotStore()
         let first = try XCTUnwrap(SampleLocation(latitude: 10, longitude: 20))
@@ -2576,6 +2622,65 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         )
     }
 
+    func testIOSHostStorePrefersCurrentLegacyHostsOverStashedBackupWhenSharedStateIsMissing() throws {
+        for legacyEnvelope in [true, false] {
+            for backupEnvelope in [true, false] {
+                let sharedSuite = "CurrentLegacy.shared.\(UUID().uuidString)"
+                let legacySuite = "CurrentLegacy.legacy.\(UUID().uuidString)"
+                let shared = try XCTUnwrap(DroppingHostWritesDefaults(suiteName: sharedSuite))
+                let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+                defer {
+                    shared.removePersistentDomain(forName: sharedSuite)
+                    legacy.removePersistentDomain(forName: legacySuite)
+                }
+                let currentHosts = [
+                    HostConfig(displayName: "Current first", address: "first.example"),
+                    HostConfig(displayName: "Current second", address: "second.example"),
+                ]
+                let currentState = SharedHostStoreState(
+                    hosts: currentHosts,
+                    primaryHostID: legacyEnvelope ? currentHosts[1].id : nil,
+                    selectedHostID: currentHosts[1].id
+                )
+                if legacyEnvelope {
+                    legacy.set(try SharedHostStoreCodec.encode(currentState), forKey: SharedHostStoreKeys.current)
+                } else {
+                    legacy.set(try JSONEncoder().encode(currentHosts), forKey: SharedHostStoreKeys.iOSHosts)
+                    legacy.set(currentHosts[1].id.uuidString, forKey: SharedHostStoreKeys.iOSSelectedHostID)
+                }
+                let oldHost = HostConfig(displayName: "Older backup", address: "old.example")
+                let backupKey = backupEnvelope
+                    ? "PingScope.iOS.hostStore.legacyBackup.current"
+                    : "PingScope.iOS.hostStore.legacyBackup.hosts"
+                let backup = backupEnvelope
+                    ? try SharedHostStoreCodec.encode(SharedHostStoreState(hosts: [oldHost], selectedHostID: oldHost.id))
+                    : try JSONEncoder().encode([oldHost])
+                shared.set(backup, forKey: backupKey)
+                shared.set(oldHost.id.uuidString, forKey: "PingScope.iOS.hostStore.legacyBackup.selectedHostID")
+                let sharedBefore = NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:])
+                let legacyBefore = NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:])
+                let store = PingScopeIOSHostStore(
+                    defaults: shared, migratesFromStandard: true, legacyDefaults: legacy
+                )
+
+                XCTAssertEqual(store.loadHostsReadOnly(), currentHosts)
+                XCTAssertEqual(NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:]), sharedBefore)
+                XCTAssertEqual(NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:]), legacyBefore)
+                shared.dropsHostWrites = true
+                XCTAssertEqual(store.load().hosts, currentHosts)
+                XCTAssertNil(shared.data(forKey: SharedHostStoreKeys.current))
+                XCTAssertEqual(shared.data(forKey: backupKey), backup, "failed migration must retain the older recovery copy")
+                shared.dropsHostWrites = false
+                let loaded = store.load()
+                XCTAssertEqual(loaded.hosts, currentHosts)
+                XCTAssertEqual(loaded.selectedHost.id, currentHosts[1].id)
+                XCTAssertEqual(UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS).load().state, currentState)
+                XCTAssertNil(shared.data(forKey: backupKey), "verified current legacy migration can retire its older backup")
+                XCTAssertEqual(NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:]), legacyBefore)
+            }
+        }
+    }
+
     func testIOSHostStoreMigratesHostsFromLegacyStandardSuite() {
         let legacySuite = "PingScopeIOSHostStoreLegacy.\(UUID().uuidString)"
         let sharedSuite = "PingScopeIOSHostStoreShared.\(UUID().uuidString)"
@@ -2625,7 +2730,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(shared.object(forKey: SharedHostStoreKeys.current))
         let unreadable = Data("not a host envelope".utf8)
         shared.set(unreadable, forKey: SharedHostStoreKeys.current)
-        XCTAssertEqual(store.loadHostsReadOnly(), defaults)
+        XCTAssertTrue(store.loadHostsReadOnly().isEmpty, "unsaved fallback IDs cannot be offered to intents")
         XCTAssertEqual(shared.data(forKey: SharedHostStoreKeys.current), unreadable)
     }
 
@@ -2697,8 +2802,14 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS).load().state, changed)
         let unreadable = Data("future shared format".utf8)
         defaults.set(unreadable, forKey: SharedHostStoreKeys.current)
-        XCTAssertEqual(store.loadHostsReadOnly(), fallback)
+        XCTAssertEqual(UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS).load().source, .legacy)
+        XCTAssertEqual(store.loadHostsReadOnly(), fallback, "the saved legacy mirror still contains valid stable IDs")
+        let unreadableMirror = Data("future legacy format".utf8)
+        defaults.set(unreadableMirror, forKey: SharedHostStoreKeys.iOSHosts)
+        XCTAssertEqual(UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS).load().source, .unreadable)
+        XCTAssertTrue(store.loadHostsReadOnly().isEmpty, "neither an ineligible backup nor unsaved defaults can resolve a Start request")
         XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.current), unreadable)
+        XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.iOSHosts), unreadableMirror)
         XCTAssertEqual(defaults.data(forKey: "PingScope.iOS.hostStore.legacyBackup.current"), backup)
     }
 

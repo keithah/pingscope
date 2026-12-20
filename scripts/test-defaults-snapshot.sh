@@ -47,7 +47,10 @@ defaults write com.hadm.PingScope original -string changed
 defaults write com.hadm.PingScope $'QA key with spaces\nand newline' -bool true
 restore_pingscope_defaults
 [[ "$(defaults read com.hadm.PingScope original)" == kept ]]
-! defaults read com.hadm.PingScope $'QA key with spaces\nand newline' >/dev/null 2>&1
+if defaults read com.hadm.PingScope $'QA key with spaces\nand newline' >/dev/null 2>&1; then
+  echo 'FAIL: restore did not remove the QA key with whitespace' >&2
+  exit 1
+fi
 [[ ! -e "$qa_snapshot" ]]
 
 snapshot_pingscope_defaults
@@ -64,7 +67,10 @@ restore_pingscope_defaults
 [[ -f "$qa_snapshot" ]]
 qa_delete_failure=0
 restore_pingscope_defaults
-! defaults read com.hadm.PingScope qaOnly >/dev/null 2>&1
+if defaults read com.hadm.PingScope qaOnly >/dev/null 2>&1; then
+  echo 'FAIL: restore retry did not remove the QA-only key' >&2
+  exit 1
+fi
 [[ "$(defaults read com.hadm.PingScope original)" == kept ]]
 [[ ! -e "$qa_snapshot" ]]
 

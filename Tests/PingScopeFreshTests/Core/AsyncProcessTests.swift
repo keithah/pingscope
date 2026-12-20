@@ -75,6 +75,70 @@ final class AsyncProcessTests: XCTestCase {
 #endif
     }
 
+    func testCancellationWinsAfterTimeoutWhileOutputDrainIsStillPending() async throws {
+#if os(macOS)
+        let resources = AsyncProcessExecutionResources(maxConcurrentRuns: 1)
+        let readersBlocked = expectation(description: "Both reader workers are held")
+        readersBlocked.expectedFulfillmentCount = 2
+        let workersFinished = XCTestExpectation(description: "Reader workers released")
+        workersFinished.expectedFulfillmentCount = 2
+        let release = DispatchSemaphore(value: 0)
+        let workers = (0..<2).map { _ in
+            Task {
+                await resources.readerWorkerPool.run {
+                    readersBlocked.fulfill()
+                    release.wait()
+                }
+                workersFinished.fulfill()
+            }
+        }
+        addTeardownBlock {
+            release.signal()
+            release.signal()
+            let result = await XCTWaiter.fulfillment(of: [workersFinished], timeout: 5)
+            XCTAssertEqual(result, .completed)
+            workers.forEach { $0.cancel() }
+        }
+        await fulfillment(of: [readersBlocked], timeout: 5)
+        let pidFileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pingscope-timeout-cancel-\(UUID().uuidString).pid")
+        defer { try? FileManager.default.removeItem(at: pidFileURL) }
+        let finished = expectation(description: "Cancelled process result finishes")
+        let task = Task {
+            defer { finished.fulfill() }
+            do {
+                _ = try await AsyncProcess.run(
+                    executablePath: "/usr/bin/perl",
+                    arguments: [
+                        "-e",
+                        "$SIG{TERM} = 'IGNORE'; open(my $fh, '>', $ARGV[0]) or die $!; print $fh $$; close($fh); while (1) { select(undef, undef, undef, 60); }",
+                        pidFileURL.path,
+                    ],
+                    timeout: .seconds(1),
+                    executionResources: resources
+                )
+                XCTFail("a cancelled run must not return a process result")
+            } catch is CancellationError {
+            } catch {
+                XCTFail("cancellation must take precedence over the completed timeout: \(error)")
+            }
+        }
+        defer { task.cancel() }
+        let pid = try await waitForProcessID(in: pidFileURL, timeout: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while processIsAlive(pid), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(processIsAlive(pid), "the timeout must finish process cleanup before cancellation")
+        // Timeout already owns the wait result. Holding both pipe workers
+        // keeps final delivery pending without relying on a cancellation race.
+        task.cancel()
+        release.signal()
+        release.signal()
+        await fulfillment(of: [finished], timeout: 5)
+#endif
+    }
+
     func testRepeatedMidReadCancellationDoesNotRaceReaderClosure() async throws {
 #if os(macOS)
         for _ in 0..<4 {

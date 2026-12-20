@@ -537,7 +537,12 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
     func testConcurrentDeletionDrainsCoalesceAndStopAtTheFirstFailure() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
-        let service = makeService(history: history, boundary: boundary)
+        let retrySleeper = GatedBackoffRecordingSleeper()
+        defer { retrySleeper.cancelAll() }
+        let service = makeService(
+            history: history, boundary: boundary,
+            sleep: { try await retrySleeper.sleep(for: $0) }
+        )
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let ids = (0..<501).map { _ in UUID() }
@@ -556,11 +561,13 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         try await gate.waitForSleepStart()
         try await waitForDrain { await service.sampleDeletionDrainRequested }
         XCTAssertTrue(gate.releaseNext())
-        try await waitForCloudCompletion([finished])
+        try await retrySleeper.waitForBackoffCount(1)
         let failedBatches = await boundary.deletionBatches()
         XCTAssertEqual(failedBatches.map(\.count), [200], "failure must park the entire deletion drain")
 
-        await service.drainPendingSampleDeletions()
+        XCTAssertTrue(retrySleeper.releaseNext())
+        try await waitForCloudCompletion([finished])
+        try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
         let recoveredBatches = await boundary.deletionBatches()
         XCTAssertEqual(recoveredBatches.dropFirst().map(\.count), [200, 200, 101])
         XCTAssertEqual(Set(recoveredBatches.dropFirst().flatMap { $0 }), Set(ids))
