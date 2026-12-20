@@ -1066,7 +1066,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             } else {
                 self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)
             }
-            self.gatewayDetectionText = "\(gatewayHost.address) detected — review and tap Save Host"
+            self.gatewayDetectionText = "\(gatewayHost.address) detected — review and save the host"
         } else {
             self.gatewayDetectionText = "\(gatewayHost.address) detected — save or cancel the open editor first"
         }

@@ -608,7 +608,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(model.draftHost.id, configured.id)
         XCTAssertEqual(model.draftHost.address, movedGateway.address)
         XCTAssertEqual(model.draftHost, edited)
-        XCTAssertTrue(model.gatewayDetectionText?.contains("review and tap Save Host") == true)
+        XCTAssertTrue(model.gatewayDetectionText?.contains("review and save the host") == true)
         model.addDraftHost()
         XCTAssertEqual(model.snapshot.hosts.map(\.id), [configured.id], "Save must replace the existing host, not add a duplicate")
         XCTAssertTrue(model.allowsLocalNetworkProbes)

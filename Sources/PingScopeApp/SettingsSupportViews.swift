@@ -301,7 +301,7 @@ struct UnitNumberField: View {
     let width: CGFloat
     @State private var text: String
     @State private var showsValidationError = false
-    @FocusState private var isFocused: Bool
+    @State private var isEditing = false
     private let validationMessage = "Enter a finite number between -1,000,000,000 and 1,000,000,000. The previous value was kept."
 
     init(value: Binding<Double>, unit: String, width: CGFloat) {
@@ -313,13 +313,16 @@ struct UnitNumberField: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            TextField(unit, text: $text)
-                .frame(width: width)
-                .monospacedDigit()
-                .focused($isFocused)
-                .onSubmit {
+            TextField(unit, text: $text, onEditingChanged: { editing in
+                isEditing = editing
+                if !editing {
+                    // Commit before makeFirstResponder(nil) returns to Test or Save.
+                    // FocusState onChange arrives during a later SwiftUI update.
                     finishEditing()
                 }
+            })
+                .frame(width: width)
+                .monospacedDigit()
             Text(unit)
                 .foregroundStyle(.secondary)
             if showsValidationError {
@@ -335,14 +338,10 @@ struct UnitNumberField: View {
                 text = formatted
             }
         }
-        .onChange(of: isFocused) { _, focused in
-            if !focused {
-                finishEditing()
-            }
-        }
     }
 
     private func finishEditing() {
+        let editedText = text
         if let number = Self.number(from: text) {
             showsValidationError = false
             // Never write an unvalidated Double into a binding: callers turn
@@ -352,7 +351,16 @@ struct UnitNumberField: View {
         } else {
             showsValidationError = true
         }
-        text = Self.text(for: value)
+        let committedValue = value
+        let normalizedText = Self.text(for: committedValue)
+        text = normalizedText
+        // SwiftUI can restore raw text while finishing its native callback.
+        // Reapply formatting only while the completed edit and value are unchanged.
+        DispatchQueue.main.async {
+            if !self.isEditing, self.value == committedValue, self.text == editedText {
+                self.text = normalizedText
+            }
+        }
     }
 
     private static func text(for value: Double) -> String {
