@@ -1009,6 +1009,143 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testSameIDGatewaySaveKeepsAutomaticEndpointQueuedBeforeCommit() async throws {
+        for usesManualDetection in [false, true] {
+            try await assertSameIDGatewaySaveWhileDetectionQueued(
+                usesManualDetection: usesManualDetection,
+                automaticMatchesSaved: false
+            )
+        }
+    }
+
+    func testSameIDGatewaySaveUsesEqualAutomaticObservationAfterManualDraft() async throws {
+        try await assertSameIDGatewaySaveWhileDetectionQueued(
+            usesManualDetection: true,
+            automaticMatchesSaved: true
+        )
+    }
+
+    func testSameIDGatewaySavePreservesPartialUserEndpointEdits() async throws {
+        for editedEndpoint in ["address", "method", "port", "tier"] {
+            try await assertSameIDGatewaySaveWhileDetectionQueued(
+                usesManualDetection: true,
+                automaticMatchesSaved: false,
+                editedEndpoint: editedEndpoint
+            )
+        }
+    }
+
+    func testSameIDManualGatewaySaveWithoutNewAutomaticObservationKeepsManualEndpoint() async throws {
+        try await assertSameIDGatewaySaveWhileDetectionQueued(
+            usesManualDetection: true,
+            automaticMatchesSaved: false,
+            queuesAutomaticObservation: false,
+            completesObservationBeforeDraft: true
+        )
+    }
+
+    private func assertSameIDGatewaySaveWhileDetectionQueued(
+        usesManualDetection: Bool,
+        automaticMatchesSaved: Bool,
+        editedEndpoint: String? = nil,
+        queuesAutomaticObservation: Bool = true,
+        completesObservationBeforeDraft: Bool = false
+    ) async throws {
+        try await withDetectedHostFixture(isStarlink: false, verifiesPersistedHosts: true) { model, runtime, configured in
+            model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+            if completesObservationBeforeDraft {
+                model.syncDefaultGatewayHost(configured)
+                let completed = XCTestExpectation(description: "prior automatic observation completes")
+                let prior = Task { @MainActor in
+                    await model.waitForHostMutationCommits()
+                    completed.fulfill()
+                }
+                let priorResult = await XCTWaiter.fulfillment(of: [completed], timeout: 2)
+                prior.cancel()
+                XCTAssertEqual(priorResult, .completed)
+            }
+            var manual = configured
+            manual.address = "192.168.2.1"
+            manual.method = .tcp
+            manual.port = 80
+            manual.tier = .ispEdge
+            if usesManualDetection {
+                model.presentDetectedGatewayDraft(manual)
+            } else {
+                model.loadDraft(from: configured)
+            }
+            XCTAssertEqual(model.editingHostID, configured.id)
+            XCTAssertEqual(model.pendingDraftEnablesLocalNetworkProbes, usesManualDetection)
+            model.draftHostName = "My queued router"
+            model.draftIntervalMilliseconds = 31_000
+            model.draftTimeoutMilliseconds = 1_500
+            model.draftDegradedThresholdMilliseconds = 250
+            model.draftDownAfterFailures = 5
+            model.draftNotificationPolicy = .enabled
+            model.draftDisplayColor = HostDisplayColor(red: 0.3, green: 0.5, blue: 0.7)
+            if editedEndpoint == "address" {
+                model.draftHostAddress = "192.168.9.1"
+            }
+            if editedEndpoint == "method" {
+                model.draftMethod = .https
+            }
+            if editedEndpoint == "port" {
+                model.draftPort = 8443
+            }
+            if editedEndpoint == "tier" {
+                model.draftNetworkTier = nil
+            }
+            var expected = model.draftHost
+            let gate = PresentationHostMutationGate()
+            let entered = XCTestExpectation(description: "earlier gateway mutation is held")
+            model.performAutomaticHostMutation { _ in
+                entered.fulfill()
+                await gate.wait()
+            }
+            let entryResult = await XCTWaiter.fulfillment(of: [entered], timeout: 2)
+            XCTAssertEqual(entryResult, .completed)
+            var automatic = configured
+            if !automaticMatchesSaved {
+                automatic.address = "192.168.3.1"
+                automatic.method = .udp
+                automatic.port = 53
+                automatic.tier = .upstream
+            }
+            if queuesAutomaticObservation {
+                model.syncDefaultGatewayHost(automatic)
+                if editedEndpoint != "address" {
+                    expected.address = automatic.address
+                }
+                if editedEndpoint != "method", editedEndpoint != "port" {
+                    expected.method = automatic.method
+                    expected.port = automatic.port
+                }
+                if editedEndpoint != "tier" {
+                    expected.tier = automatic.tier
+                }
+            }
+            model.draftTestResultText = "12ms"
+            model.addDraftHost()
+            XCTAssertNil(model.editingHostID)
+            XCTAssertNil(model.draftTestResultText)
+            // The fixture body cannot throw, and every assertion is nonfatal:
+            // release even after an entry/behavior failure, including late entry.
+            await gate.release()
+            let completed = XCTestExpectation(description: "queued detection and Save finish")
+            let completion = Task { @MainActor in
+                await model.waitForHostMutationCommits()
+                completed.fulfill()
+            }
+            let completionResult = await XCTWaiter.fulfillment(of: [completed], timeout: 2)
+            completion.cancel()
+            XCTAssertEqual(completionResult, .completed)
+            let saved = await runtime.currentSnapshot()
+            XCTAssertEqual(saved.hosts, [expected], "the queued Save must preserve current automatic endpoint ownership and all user edits")
+            XCTAssertEqual(saved.hosts.map(\.id), [configured.id])
+            XCTAssertEqual(model.configuredHosts, [expected])
+        }
+    }
+
     func testPendingGatewaySaveKeepsIdentityWhenAutomaticMutationHasNotStarted() async throws {
         try await assertPendingGatewaySaveWhileDetectionQueued(automaticBeforeDraft: false)
     }
@@ -1318,6 +1455,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
     private func withDetectedHostFixture(
         isStarlink: Bool,
         includesConfiguredHost: Bool = true,
+        verifiesPersistedHosts: Bool = false,
         _ body: @MainActor (PingScopeModel, PingRuntime, HostConfig) async -> Void
     ) async throws {
         let previous = UserDefaults.standard.allowsLocalNetworkProbes
@@ -1345,6 +1483,10 @@ final class PingScopePresentationViewModelTests: XCTestCase {
             historyDatabaseURL: directory.appendingPathComponent("History.sqlite")
         )
         await body(model, runtime, configured)
+        if verifiesPersistedHosts {
+            let committed = await runtime.currentSnapshot()
+            XCTAssertEqual(sharedStore.load().state?.hosts, committed.hosts)
+        }
         await runtime.stop()
     }
 

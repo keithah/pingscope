@@ -149,6 +149,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     // Endpoint values last loaded or applied by a detector for this draft.
     // Intentional edits must not become detector-owned on a later match.
     var detectedDraftEndpointBaseline: HostConfig?
+    // A completed automatic observation can advance an untouched endpoint
+    // after Save captures the draft, even when its saved values did not change.
+    var completedAutomaticGatewayObservation: (id: UUID, hostID: UUID)?
     @Published var showsAdvancedHostFields = false
     @Published private(set) var gatewayDetectionText: String?
     @Published var notificationRules: NotificationRuleSet {
@@ -802,6 +805,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // insertion may still be queued, including one enqueued before this
         // manual draft was opened.
         let gatewayDraft = pendingDetectedGatewayDraftBaseline
+        let gatewayEndpointBaseline = managedGatewayDraftEndpointBaseline
+        let gatewayObservationID = completedAutomaticGatewayObservation?.id
         if pendingDraftEnablesLocalNetworkProbes && savedHost.requiresLocalNetworkPermission {
             allowsLocalNetworkProbes = true
         }
@@ -811,23 +816,32 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             applyHostOptimistically(savedHost)
         }
         clearDraftHost()
-        performUserHostMutation { runtime in
+        performUserHostMutation { [weak self] runtime in
             var committedHost = savedHost
-            if let gatewayDraft,
-               let gateway = await runtime.currentSnapshot().hosts.first(where: \.isManagedDefaultGateway),
-               gateway.id != gatewayDraft.id {
-                committedHost.id = gateway.id
-                if savedHost.address == gatewayDraft.address {
-                    committedHost.address = gateway.address
-                }
-                if savedHost.method == gatewayDraft.method,
-                   (savedHost.port ?? savedHost.method.defaultPort ?? 0)
-                    == (gatewayDraft.port ?? gatewayDraft.method.defaultPort ?? 0) {
-                    committedHost.method = gateway.method
-                    committedHost.port = gateway.port
-                }
-                if savedHost.tier == gatewayDraft.tier {
-                    committedHost.tier = gateway.tier
+            if let gatewayEndpointBaseline,
+               let gateway = await runtime.currentSnapshot().hosts.first(where: \.isManagedDefaultGateway) {
+                let observation = self?.completedAutomaticGatewayObservation
+                let resolvesPendingIdentity = gatewayDraft != nil && gateway.id != gatewayEndpointBaseline.id
+                let hasNewAutomaticObservation = gateway.id == gatewayEndpointBaseline.id
+                    && observation?.hostID == gateway.id
+                    && observation?.id != gatewayObservationID
+                // A same-ID saved gateway can predate a manual detection.
+                // Only an automatic observation completed after Save may
+                // replace that draft's untouched endpoint with the current one.
+                if resolvesPendingIdentity || hasNewAutomaticObservation {
+                    committedHost.id = gateway.id
+                    if savedHost.address == gatewayEndpointBaseline.address {
+                        committedHost.address = gateway.address
+                    }
+                    if savedHost.method == gatewayEndpointBaseline.method,
+                       (savedHost.port ?? savedHost.method.defaultPort ?? 0)
+                        == (gatewayEndpointBaseline.port ?? gatewayEndpointBaseline.method.defaultPort ?? 0) {
+                        committedHost.method = gateway.method
+                        committedHost.port = gateway.port
+                    }
+                    if savedHost.tier == gatewayEndpointBaseline.tier {
+                        committedHost.tier = gateway.tier
+                    }
                 }
             }
             await runtime.upsertHost(committedHost)

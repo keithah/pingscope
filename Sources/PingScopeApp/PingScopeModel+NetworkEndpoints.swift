@@ -167,13 +167,17 @@ extension PingScopeModel {
         }
     }
 
-    var pendingDetectedGatewayDraftBaseline: HostConfig? {
-        guard pendingDraftEnablesLocalNetworkProbes,
-              let baseline = detectedDraftEndpointBaseline,
+    var managedGatewayDraftEndpointBaseline: HostConfig? {
+        guard let baseline = detectedDraftEndpointBaseline,
               baseline.isManagedDefaultGateway,
               baseline.id == draftHostID,
               baseline.id == editingHostID else { return nil }
         return baseline
+    }
+
+    var pendingDetectedGatewayDraftBaseline: HostConfig? {
+        guard pendingDraftEnablesLocalNetworkProbes else { return nil }
+        return managedGatewayDraftEndpointBaseline
     }
 
     func syncDefaultGatewayHost(_ resolvedHost: HostConfig) {
@@ -191,6 +195,7 @@ extension PingScopeModel {
             updated.method = resolvedHost.method
             updated.port = resolvedHost.port
             if let existing, existing == updated {
+                self.completedAutomaticGatewayObservation = (UUID(), updated.id)
                 self.updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
                 self.reconcilePendingGatewayDraft(with: updated)
                 return
@@ -206,6 +211,7 @@ extension PingScopeModel {
             // explicitly selected another host while this was queued.
             let wasPrimary = await runtime.currentSnapshot().primaryHost?.id == updated.id
             await runtime.upsertHost(updated)
+            self.completedAutomaticGatewayObservation = (UUID(), updated.id)
             // Deliberately no loadDraft for an in-progress edit of this host:
             // reloading would discard the user's unsaved draft. The detected
             // endpoint fields (address, method, port, tier) follow the resolver
