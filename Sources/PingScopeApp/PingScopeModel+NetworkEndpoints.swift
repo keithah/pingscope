@@ -191,6 +191,7 @@ extension PingScopeModel {
             updated.method = resolvedHost.method
             updated.port = resolvedHost.port
             if let existing, existing == updated {
+                self.updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
                 self.reconcilePendingGatewayDraft(with: updated)
                 return
             }

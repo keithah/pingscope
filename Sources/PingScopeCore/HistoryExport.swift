@@ -150,7 +150,7 @@ public enum HistoryExporter {
         // Some spreadsheet engines trim leading whitespace before evaluating,
         // so inspect the first non-whitespace scalar (incl. BOM).
         let significant = value.unicodeScalars.drop { scalar in
-            scalar == " " || scalar == "\t" || scalar == "\r" || scalar == "\u{FEFF}"
+            CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar == "\u{FEFF}"
         }
         guard let first = significant.first,
               ["=", "+", "-", "@"].contains(String(first)) else {

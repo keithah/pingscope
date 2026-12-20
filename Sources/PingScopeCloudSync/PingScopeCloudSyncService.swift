@@ -96,6 +96,15 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     /// wall clock. This process-local order survives clock corrections but
     /// is not persisted: queued app snapshots cannot survive a relaunch.
     private var remoteAcceptedOrderByID: [UUID: CloudSyncHostSnapshotOrder]
+    /// A remote operation may suspend before acceptance. Local deletions
+    /// captured after its receipt still own their tombstones, even if their
+    /// actor hop arrives after that acceptance. Saves keep the separate,
+    /// later acceptance cutoff above.
+    private var deletionSupersessionOrderByID: [UUID: CloudSyncHostSnapshotOrder] = [:]
+    /// Clearing a positively acknowledged tombstone does not make an older
+    /// in-flight receipt current. These process-local orders also protect a
+    /// later recreation until every older receive operation has finished.
+    private var confirmedDeletionOrderByID: [UUID: CloudSyncHostSnapshotOrder] = [:]
     private var pendingDeletionIDs: Set<UUID>
     private var pendingDeletionOrdersByID: [UUID: CloudSyncHostSnapshotOrder]
     // Nonpersistent history stores use this in-memory fallback. Production
@@ -443,7 +452,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         let order = snapshotOrder ?? pendingDeletionOrdersByID[id] ?? CloudSyncHostSnapshotOrder()
         // Retired deletion tasks retain their old order. They must not recreate
         // a tombstone after its acknowledgement or a newer remote acceptance.
-        if let accepted = remoteAcceptedOrderByID[id], !accepted.precedes(order) { return order }
+        if let accepted = deletionSupersessionOrderByID[id], !accepted.precedes(order) { return order }
         if let current = pendingDeletionOrdersByID[id], order.precedes(current) { return order }
         pendingDeletionIDs.insert(id)
         pendingDeletionOrdersByID[id] = order
@@ -495,10 +504,70 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         persist()
     }
 
+    /// Admission, the synchronous host-store write, and accepted metadata
+    /// commit share one registry turn. A local deletion cannot slip between
+    /// the final tombstone check and retirement of older remote state.
+    func commitRemoteHostState(
+        _ proposedState: SharedHostStoreState,
+        replacing originalState: SharedHostStoreState,
+        versions: [CloudSyncHostVersion],
+        confirmingDeletions deletionIDs: Set<UUID>,
+        capturedOrder: CloudSyncHostSnapshotOrder,
+        hostStore: any SharedHostStoring
+    ) async throws -> SharedHostStoreState? {
+        let protectedIDs = Set(pendingDeletionOrdersByID.compactMap { id, order in
+            capturedOrder.precedes(order) ? id : nil
+        }).union(confirmedDeletionOrderByID.compactMap { id, order in
+            capturedOrder.precedes(order) ? id : nil
+        })
+        var state = proposedState
+        if !protectedIDs.isEmpty {
+            // Ignore this receipt's edits to a later local incarnation. Rebase
+            // the remaining remote changes onto current storage so an absent
+            // host stays absent, while a saved restoration and unrelated edits
+            // survive. Merely removing protected IDs would erase that restore.
+            let baselineHosts = HostConfig.sanitizedHosts(originalState.hosts, limit: 64)
+            let baselineByID = Dictionary(uniqueKeysWithValues: baselineHosts.map { ($0.id, $0) })
+            var desiredByID = Dictionary(uniqueKeysWithValues: state.hosts.map { ($0.id, $0) })
+            for id in protectedIDs { desiredByID[id] = baselineByID[id] }
+            let baselineIDs = Set(baselineByID.keys)
+            let desiredOrder = baselineHosts.map(\.id) + state.hosts.map(\.id).filter { !baselineIDs.contains($0) }
+            state.hosts = desiredOrder.compactMap { desiredByID[$0] }
+            if let id = originalState.primaryHostID, protectedIDs.contains(id) { state.primaryHostID = id }
+            if let id = originalState.selectedHostID, protectedIDs.contains(id) { state.selectedHostID = id }
+            let latest = hostStore.load().state ?? SharedHostStoreState(hosts: [])
+            state = SharedHostStoreReconciliation.mergingLocalChanges(from: originalState, desired: state, into: latest)
+        }
+        let hostIDs = Set(state.hosts.map(\.id))
+        let acceptedVersions = versions.filter { hostIDs.contains($0.config.id) && !protectedIDs.contains($0.config.id) }
+        let acceptedDeletionIDs = deletionIDs.subtracting(protectedIDs)
+        let didChange = state != originalState
+        // A failed write leaves all registry metadata and tombstones intact.
+        if didChange { try hostStore.save(state) }
+        applyBatchMetadata(acceptedVersions, confirmingDeletions: acceptedDeletionIDs, capturedOrder: capturedOrder)
+        for id in acceptedDeletionIDs { await removeRejectedHostVersions(for: id) }
+        return didChange ? state : nil
+    }
+
     func applyBatch(
         _ versions: [CloudSyncHostVersion],
         confirmingDeletions deletionIDs: Set<UUID>
     ) async {
+        applyBatchMetadata(versions, confirmingDeletions: deletionIDs, capturedOrder: CloudSyncHostSnapshotOrder())
+        for id in deletionIDs { await removeRejectedHostVersions(for: id) }
+    }
+
+    private func advanceDeletionSupersessionOrder(_ order: CloudSyncHostSnapshotOrder, for id: UUID) {
+        if deletionSupersessionOrderByID[id].map({ $0.precedes(order) }) ?? true {
+            deletionSupersessionOrderByID[id] = order
+        }
+    }
+
+    private func applyBatchMetadata(
+        _ versions: [CloudSyncHostVersion],
+        confirmingDeletions deletionIDs: Set<UUID>,
+        capturedOrder: CloudSyncHostSnapshotOrder
+    ) {
         guard !versions.isEmpty || !deletionIDs.isEmpty else { return }
         let acceptedAt = Date()
         let acceptedOrder = CloudSyncHostSnapshotOrder()
@@ -513,42 +582,50 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             )
             configByID[version.config.id] = version.config
             remoteAcceptedOrderByID[version.config.id] = acceptedOrder
+            advanceDeletionSupersessionOrder(capturedOrder, for: version.config.id)
             hostEditReservationsByID[version.config.id]?.isSuperseded = true
             // Remote acceptance can finish after the receiver's pending-delete
-            // check. It supersedes older captured deletes as well as saves.
+            // check. Only deletes captured before that remote operation retire;
+            // saves retain their distinct acceptance-time supersession above.
             if let deletionOrder = pendingDeletionOrdersByID[version.config.id],
-               deletionOrder.precedes(acceptedOrder) {
+               deletionOrder.precedes(capturedOrder) {
                 pendingDeletionIDs.remove(version.config.id)
                 pendingDeletionOrdersByID[version.config.id] = nil
             }
         }
         for id in deletionIDs {
-            pendingDeletionIDs.remove(id)
-            pendingDeletionOrdersByID[id] = nil
+            if pendingDeletionOrdersByID[id].map({ capturedOrder.precedes($0) }) != true {
+                pendingDeletionIDs.remove(id)
+                pendingDeletionOrdersByID[id] = nil
+            }
             modifiedAtByID[id] = nil
             configByID[id] = nil
             // A confirmed deletion supersedes saves queued before it, just
             // like an accepted edit. A later explicit recreation remains valid.
             remoteAcceptedOrderByID[id] = acceptedOrder
+            advanceDeletionSupersessionOrder(capturedOrder, for: id)
+            if confirmedDeletionOrderByID[id].map({ $0.precedes(capturedOrder) }) ?? true {
+                confirmedDeletionOrderByID[id] = capturedOrder
+            }
             hostEditReservationsByID[id]?.isSuperseded = true
             retiredQueuedModifiedAtByID[id] = queuedModifiedAtByID[id]
             farFutureAnchorsByID[id] = nil
         }
         persist()
-        for id in deletionIDs { await removeRejectedHostVersions(for: id) }
     }
 
-    func confirmDeletion(_ id: UUID, snapshotOrder: CloudSyncHostSnapshotOrder? = nil) async {
+    @discardableResult
+    func confirmDeletion(_ id: UUID, snapshotOrder: CloudSyncHostSnapshotOrder? = nil) async -> CloudSyncHostVersion? {
         let order = snapshotOrder ?? pendingDeletionOrdersByID[id] ?? CloudSyncHostSnapshotOrder()
         // A delayed D1 send cannot acknowledge a newer D2 request, or clear
         // a restored host after another send already retired its tombstone.
-        if snapshotOrder != nil, pendingDeletionOrdersByID[id] != order { return }
+        if snapshotOrder != nil, pendingDeletionOrdersByID[id] != order { return nil }
         pendingDeletionIDs.remove(id)
         pendingDeletionOrdersByID[id] = nil
         // An actual later remote accept retains its configuration and cutoff.
-        if let accepted = remoteAcceptedOrderByID[id], order.precedes(accepted) {
+        if let accepted = deletionSupersessionOrderByID[id], order.precedes(accepted) {
             persist()
-            return
+            return nil
         }
         // Restart loses reservation ordering. An unconfirmed persisted floor
         // may belong to a later restore, so retain it when no reservation can
@@ -556,13 +633,23 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         // accepted metadata, which distinguishes acknowledged old floors.
         let hasUnorderedRestoration = hostEditReservationsByID[id] == nil
             && hasUnconfirmedVersion(for: id)
-        let hasNewerRestoration = hostEditReservationsByID[id].map { reservation in
-            !reservation.isSuperseded
-                && reservation.version.snapshotOrder.map { order.precedes($0) } == true
-        } ?? false
+        let restoration = hostEditReservationsByID[id].flatMap { reservation -> CloudSyncHostVersion? in
+            guard !reservation.isSuperseded,
+                  reservation.version.snapshotOrder.map({ order.precedes($0) }) == true else { return nil }
+            return reservation.version
+        }
+        let hasNewerRestoration = restoration != nil
         modifiedAtByID[id] = nil
         configByID[id] = nil
-        remoteAcceptedOrderByID[id] = order
+        // D can be newer than receipt but older than acceptance. Clearing its
+        // deleted config must not reopen saves captured before that acceptance.
+        if remoteAcceptedOrderByID[id].map({ $0.precedes(order) }) ?? true {
+            remoteAcceptedOrderByID[id] = order
+        }
+        advanceDeletionSupersessionOrder(order, for: id)
+        if confirmedDeletionOrderByID[id].map({ $0.precedes(order) }) ?? true {
+            confirmedDeletionOrderByID[id] = order
+        }
         if !hasNewerRestoration && !hasUnorderedRestoration {
             retiredQueuedModifiedAtByID[id] = queuedModifiedAtByID[id]
         }
@@ -573,6 +660,11 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         farFutureAnchorsByID[id] = nil
         persist()
         await removeRejectedHostVersions(for: id)
+        // Cleanup may suspend. Offer only the reservation released by this
+        // acknowledgement, still current and not acknowledged by another caller.
+        guard let restoration, isNotSuperseded(restoration),
+              configByID[id] != restoration.config || hasUnconfirmedVersion(for: id) else { return nil }
+        return restoration
     }
 
     private func removeRejectedHostVersions(for id: UUID) async {
@@ -674,6 +766,7 @@ private actor CloudSyncRemoteReceiver {
 
     @discardableResult
     func apply(records: [CKRecord], deletions: [CloudSyncRemoteDeletion]) async -> Bool {
+        let capturedHostOrder = CloudSyncHostSnapshotOrder()
         // Defense in depth: only ever apply our own zone's changes, even if
         // a database subscription delivers another zone's records.
         let records = records.filter { $0.recordID.zoneID == PingScopeCloudKitModel.zoneID }
@@ -842,18 +935,20 @@ private actor CloudSyncRemoteReceiver {
         }
         let acceptedVersions = finalHostIDs.compactMap { acceptedVersionsByID[$0] }
 
-        let didChangeHostState = hostState != originalHostState
-        if didChangeHostState {
-            do {
-                try hostStore.save(hostState)
-            } catch {
-                DebugLog.write("CloudKit remote host save failed: \(cloudSyncErrorSummary(error))")
-                return false
+        do {
+            if let committedState = try await versions.commitRemoteHostState(
+                hostState,
+                replacing: originalHostState,
+                versions: acceptedVersions,
+                confirmingDeletions: confirmedDeletionIDs,
+                capturedOrder: capturedHostOrder,
+                hostStore: hostStore
+            ) {
+                await acceptedHostStateHandler?(committedState)
             }
-        }
-        await versions.applyBatch(acceptedVersions, confirmingDeletions: confirmedDeletionIDs)
-        if didChangeHostState {
-            await acceptedHostStateHandler?(hostState)
+        } catch {
+            DebugLog.write("CloudKit remote host save failed: \(cloudSyncErrorSummary(error))")
+            return false
         }
         return appliedSuccessfully
     }
@@ -1209,17 +1304,41 @@ public actor PingScopeCloudSyncService {
         let changedVersions = await versions.changedVersions(
             for: hosts, modifiedAt: modifiedAt, snapshotOrder: snapshotOrder
         )
+        return await uploadHostVersions(changedVersions)
+    }
+
+    private func uploadHostVersions(
+        _ changedVersions: [CloudSyncHostVersion],
+        lifecycle: UInt? = nil
+    ) async -> Bool {
         guard !changedVersions.isEmpty else { return true }
         let confirmation = try? await coordinator.uploadWithConfirmation(
             samples: [],
             hosts: changedVersions
         ) { candidateVersions in
-            await self.versions.filterStillCurrent(candidateVersions)
+            await self.currentHostVersions(candidateVersions, lifecycle: lifecycle)
         }
         guard let confirmation else { return false }
+        if let lifecycle {
+            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return false }
+        }
         let confirmedVersions = confirmedHostVersions(changedVersions, in: confirmation)
         await versions.recordIfNotSuperseded(confirmedVersions)
         return confirmation.allRecordsConfirmed
+    }
+
+    private func currentHostVersions(
+        _ candidates: [CloudSyncHostVersion],
+        lifecycle: UInt?
+    ) async -> [CloudSyncHostVersion] {
+        if let lifecycle {
+            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return [] }
+        }
+        let current = await versions.filterStillCurrent(candidates)
+        if let lifecycle {
+            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return [] }
+        }
+        return current
     }
 
     private func uploadInitialHosts(
@@ -1740,15 +1859,32 @@ public actor PingScopeCloudSyncService {
             let result = await uploadHostDeletions(batch, orders: pendingOrders, lifecycle: lifecycle)
             guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return }
             if let confirmedIDs = result.confirmedIDs {
-                for id in confirmedIDs {
-                    guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return }
-                    await versions.confirmDeletion(id, snapshotOrder: pendingOrders[id])
-                }
+                await confirmHostDeletions(confirmedIDs, orders: pendingOrders, lifecycle: lifecycle)
             }
             // A whole-send hint pauses this host pass. Per-record hints only
             // defer its unconfirmed IDs; other pages can still progress.
             if hostDeletionRetryBlocksAll { return }
         }
+    }
+
+    private func confirmHostDeletions(
+        _ ids: Set<UUID>,
+        orders: [UUID: CloudSyncHostSnapshotOrder],
+        lifecycle: UInt
+    ) async {
+        var restorations: [CloudSyncHostVersion] = []
+        for id in ids {
+            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return }
+            guard let order = orders[id] else { continue }
+            if let restoration = await versions.confirmDeletion(id, snapshotOrder: order) {
+                restorations.append(restoration)
+            }
+        }
+        guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return }
+        // Reuse the original reservation, execution-time validator and positive
+        // acknowledgement path. No new timestamp or app edit is needed after
+        // a delayed deletion finally releases a current restoration.
+        _ = await uploadHostVersions(restorations, lifecycle: lifecycle)
     }
 
     private func uploadHostDeletions(
@@ -1928,7 +2064,7 @@ public actor PingScopeCloudSyncService {
         let result = await uploadHostDeletions([id], orders: [id: deletionOrder], lifecycle: lifecycle)
         guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled,
               result.confirmedIDs?.contains(id) == true else { return }
-        await versions.confirmDeletion(id, snapshotOrder: deletionOrder)
+        await confirmHostDeletions([id], orders: [id: deletionOrder], lifecycle: lifecycle)
     }
 
     /// Records sample deletions durably before attempting upload, mirroring

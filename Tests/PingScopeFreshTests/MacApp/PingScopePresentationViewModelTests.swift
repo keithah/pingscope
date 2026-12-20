@@ -833,6 +833,133 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testUnchangedAutomaticGatewayRefreshRestoresUntouchedManualDraftBeforeSave() async throws {
+        for opensExistingEditor in [false, true] {
+            try await withDetectedHostFixture(isStarlink: false) { model, runtime, configured in
+                let initial = await runtime.currentSnapshot()
+                model.liveDisplay.updateSnapshot(initial)
+                model.allowsLocalNetworkProbes = true
+                if opensExistingEditor {
+                    model.loadDraft(from: configured)
+                }
+                var manual = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+                manual.method = .https
+                manual.port = 443
+                manual.tier = .ispEdge
+                model.presentDetectedGatewayDraft(manual)
+                XCTAssertEqual(model.editingHostID, configured.id)
+                XCTAssertEqual(model.draftHostAddress, manual.address)
+                model.draftIntervalMilliseconds = 31_000
+                model.draftNotificationPolicy = .enabled
+                model.draftTestResultText = "12ms"
+                var expected = configured
+                expected.interval = .seconds(31)
+                expected.notifications = .enabled
+                var automatic = configured
+                automatic.id = UUID()
+
+                // The saved endpoint is still A, but the manual draft moved to B.
+                model.syncDefaultGatewayHost(automatic)
+                await model.waitForHostMutationCommits()
+
+                XCTAssertEqual(model.draftHost, expected, "an unchanged saved host must still refresh detector-owned draft fields")
+                XCTAssertNil(model.draftTestResultText, "the result for manual endpoint B no longer describes the draft")
+                let beforeSave = await runtime.currentSnapshot()
+                XCTAssertEqual(beforeSave.hosts, initial.hosts, "refreshing this draft must not change the committed host")
+                XCTAssertEqual(beforeSave.primaryHost?.id, initial.primaryHost?.id)
+                XCTAssertEqual(model.configuredHosts, initial.hosts)
+
+                model.draftTestResultText = "18ms"
+                model.syncDefaultGatewayHost(automatic)
+                await model.waitForHostMutationCommits()
+                XCTAssertEqual(model.draftHost, expected)
+                XCTAssertEqual(model.draftTestResultText, "18ms", "a repeated unchanged endpoint preserves its current result")
+
+                model.addDraftHost()
+                await model.waitForHostMutationCommits()
+
+                let saved = await runtime.currentSnapshot()
+                XCTAssertEqual(saved.hosts, [expected], "Save must not restore the earlier manual endpoint B")
+                XCTAssertEqual(model.configuredHosts, [expected])
+                XCTAssertNil(model.editingHostID)
+            }
+        }
+    }
+
+    func testUnchangedAutomaticGatewayRefreshPreservesUserOwnedDraftFields() async throws {
+        for editsEveryEndpointField in [false, true] {
+            try await withDetectedHostFixture(isStarlink: false) { model, runtime, configured in
+                model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+                model.allowsLocalNetworkProbes = true
+                model.loadDraft(from: configured)
+                var manual = DefaultGatewayDetector.gatewayHost(address: "192.168.2.1")
+                manual.method = .https
+                manual.port = 443
+                manual.tier = .ispEdge
+                model.presentDetectedGatewayDraft(manual)
+                model.draftHostName = "My router"
+                model.draftHostAddress = "192.168.9.1"
+                model.draftPort = 8443
+                if editsEveryEndpointField {
+                    model.draftMethod = .tcp
+                    model.draftNetworkTier = .upstream
+                }
+                var expected = model.draftHost
+                if !editsEveryEndpointField {
+                    expected.tier = configured.tier
+                }
+                model.draftTestResultText = "12ms"
+                var automatic = configured
+                automatic.id = UUID()
+
+                model.syncDefaultGatewayHost(automatic)
+                await model.waitForHostMutationCommits()
+
+                XCTAssertEqual(model.draftHost, expected, "user-owned address and method/port survive while untouched tier follows the resolver")
+                XCTAssertEqual(model.draftTestResultText, editsEveryEndpointField ? "12ms" : nil)
+                let unchanged = await runtime.currentSnapshot()
+                XCTAssertEqual(unchanged.hosts, [configured])
+                XCTAssertEqual(model.configuredHosts, [configured])
+
+                model.clearDraftHost()
+                XCTAssertNil(model.editingHostID)
+                XCTAssertNil(model.pendingDetectedGatewayDraftBaseline)
+                let afterCancel = await runtime.currentSnapshot()
+                XCTAssertEqual(afterCancel.hosts, [configured], "Cancel must leave the saved gateway untouched")
+            }
+        }
+    }
+
+    func testUnchangedAutomaticGatewayRefreshLeavesReplacementDraftUntouched() async throws {
+        try await withDetectedHostFixture(isStarlink: false) { model, runtime, configured in
+            model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+            model.allowsLocalNetworkProbes = true
+            model.loadDraft(from: configured)
+            var manual = configured
+            manual.address = "192.168.2.1"
+            model.presentDetectedGatewayDraft(manual)
+
+            model.syncDefaultGatewayHost(configured)
+            // Cancel and replace the editor before the queued observation runs.
+            model.clearDraftHost()
+            model.beginAddingHost()
+            model.draftHostName = "New service"
+            model.draftHostAddress = "new.example"
+            model.draftTestResultText = "18ms"
+            let replacement = model.draftHost
+            await model.waitForHostMutationCommits()
+
+            XCTAssertEqual(model.draftHost, replacement)
+            XCTAssertTrue(model.isCreatingHost)
+            XCTAssertNil(model.editingHostID)
+            XCTAssertNil(model.pendingDetectedGatewayDraftBaseline)
+            XCTAssertEqual(model.draftTestResultText, "18ms")
+            let unchanged = await runtime.currentSnapshot()
+            XCTAssertEqual(unchanged.hosts, [configured])
+            XCTAssertEqual(model.configuredHosts, [configured])
+        }
+    }
+
     func testPendingManualGatewayDraftReconcilesAutomaticIdentityBeforeSave() async throws {
         for editsEndpoint in [false, true] {
             try await withDetectedHostFixture(isStarlink: false, includesConfiguredHost: false) { model, runtime, manual in

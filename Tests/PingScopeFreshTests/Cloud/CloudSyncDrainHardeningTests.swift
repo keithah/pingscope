@@ -6,6 +6,304 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testRemoteReceiptCannotRestoreHostDeletedAndConfirmedDuringApply() async throws {
+        let receiptGate = ManualCloudSleeper()
+        defer { receiptGate.cancelAll() }
+        let history = HostDeletionCleanupHistoryStore(receiptGate: receiptGate)
+        let boundary = DrainHardeningBoundary()
+        let original = HostConfig(displayName: "Original", address: "1.1.1.1")
+        var remote = original
+        remote.displayName = "Older in-flight remote record"
+        let hostStore = MutableDrainHostStore(hosts: [original])
+        let service = makeService(history: history, boundary: boundary, hostStore: hostStore)
+        await service.setEnabled(true, hosts: [original])
+        let record = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: Date().addingTimeInterval(10))
+        let finished = expectation(description: "remote apply resumes after positive deletion acknowledgement")
+        let apply = Task {
+            let result = await service.applyRemoteChanges(records: [record])
+            finished.fulfill()
+            return result
+        }
+        registerCleanup(for: apply, service: service, gate: receiptGate)
+        try await receiptGate.waitForSleepStart()
+        try hostStore.save(SharedHostStoreState(hosts: []))
+        await service.deleteHost(id: original.id)
+        let deleted = await boundary.deletionBatches()
+        XCTAssertEqual(deleted, [[original.id]])
+        XCTAssertTrue(receiptGate.releaseNext())
+        try await waitForCloudCompletion([finished])
+        let applied = await apply.value
+        XCTAssertTrue(applied)
+        XCTAssertEqual(hostStore.load().state?.hosts, [], "clearing the acknowledged outbox entry must not admit an older in-flight remote record")
+    }
+
+    func testRemoteReceiptKeepsLaterLocalRestorationAcrossDeletionConfirmation() async throws {
+        for confirmBeforeRestore in [false, true] {
+            let receiptGate = ManualCloudSleeper()
+            defer { receiptGate.cancelAll() }
+            let history = HostDeletionCleanupHistoryStore(receiptGate: receiptGate)
+            let boundary = DrainHardeningBoundary()
+            let original = HostConfig(displayName: "Original", address: "1.1.1.1")
+            let sibling = HostConfig(displayName: "Sibling", address: "8.8.8.8")
+            var remote = original
+            remote.displayName = "Remote before local incarnation changed"
+            var restored = original
+            restored.displayName = "Current local restoration"
+            var editedSibling = sibling
+            editedSibling.displayName = "Unrelated saved edit"
+            let hostStore = MutableDrainHostStore(hosts: [original, sibling])
+            let service = makeService(history: history, boundary: boundary, hostStore: hostStore)
+            await service.setEnabled(true, hosts: [original, sibling])
+            let restoredAt = Date().addingTimeInterval(1)
+            let record = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: restoredAt.addingTimeInterval(3_600))
+            let finished = expectation(description: "old remote apply preserves current local incarnation")
+            let apply = Task {
+                let result = await service.applyRemoteChanges(records: [record])
+                finished.fulfill()
+                return result
+            }
+            registerCleanup(for: apply, service: service, gate: receiptGate)
+            try await receiptGate.waitForSleepStart()
+            let deletionOrder = CloudSyncHostSnapshotOrder()
+            await service.markHostDeletion(original.id, snapshotOrder: deletionOrder)
+            try hostStore.save(SharedHostStoreState(hosts: [sibling]))
+            if confirmBeforeRestore {
+                await service.deleteHost(id: original.id, snapshotOrder: deletionOrder)
+            }
+            let restoreOrder = CloudSyncHostSnapshotOrder()
+            try hostStore.save(SharedHostStoreState(hosts: [restored, editedSibling]))
+            await service.reserveHostEdits([restored], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+            _ = await service.uploadHosts([restored], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+            XCTAssertTrue(receiptGate.releaseNext())
+            try await waitForCloudCompletion([finished])
+            let applied = await apply.value
+            XCTAssertTrue(applied)
+            XCTAssertEqual(hostStore.load().state?.hosts, [restored, editedSibling], "rejected remote state must preserve the current local restore and unrelated saved changes")
+            await service.deleteHost(id: original.id, snapshotOrder: deletionOrder)
+            _ = await service.uploadHosts([restored], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+            let deletions = await boundary.deletionBatches()
+            XCTAssertEqual(deletions, [[original.id]], "D is confirmed once, without an old receipt retiring or reviving it")
+            let uploads = await boundary.hostRecords().filter { $0.config.id == original.id }
+            XCTAssertEqual(uploads.last, MonitoredHostRecord(config: restored, modifiedAt: restoredAt), "the rejected receipt must not supersede R's original reservation")
+        }
+    }
+
+    func testRemoteHostApplyPreservesDeletionMarkedDuringMetadataRead() async throws {
+        let receiptGate = ManualCloudSleeper()
+        defer { receiptGate.cancelAll() }
+        let history = HostDeletionCleanupHistoryStore(receiptGate: receiptGate)
+        let boundary = DrainHardeningBoundary()
+        let original = HostConfig(displayName: "Original", address: "1.1.1.1")
+        var remote = original
+        remote.displayName = "Remote edit"
+        let hostStore = MutableDrainHostStore(hosts: [original])
+        let service = makeService(history: history, boundary: boundary, hostStore: hostStore)
+        await service.setEnabled(true, hosts: [original])
+        let record = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: Date().addingTimeInterval(10))
+        let finished = expectation(description: "remote apply finishes after local deletion")
+        let apply = Task {
+            let result = await service.applyRemoteChanges(records: [record])
+            finished.fulfill()
+            return result
+        }
+        registerCleanup(for: apply, service: service, gate: receiptGate)
+        try await receiptGate.waitForSleepStart()
+        let deletionOrder = CloudSyncHostSnapshotOrder()
+        await service.markHostDeletion(original.id, snapshotOrder: deletionOrder)
+        try hostStore.save(SharedHostStoreState(hosts: []))
+        XCTAssertTrue(receiptGate.releaseNext())
+        try await waitForCloudCompletion([finished])
+        let applied = await apply.value
+        XCTAssertTrue(applied)
+        XCTAssertEqual(hostStore.load().state?.hosts, [], "a receipt that began before deletion must not restore the deleted host")
+        await service.deleteHost(id: original.id, snapshotOrder: deletionOrder)
+        let deletions = await boundary.deletionBatches()
+        XCTAssertEqual(deletions, [[original.id]], "remote acceptance must not consume the newer local tombstone")
+    }
+
+    func testDeletionCapturedDuringRemoteApplyCanMarkAndConfirmAfterAcceptance() async throws {
+        let receiptGate = ManualCloudSleeper()
+        defer { receiptGate.cancelAll() }
+        let history = HostDeletionCleanupHistoryStore(receiptGate: receiptGate)
+        let boundary = DrainHardeningBoundary()
+        let hostStore = MutableDrainHostStore(hosts: [])
+        let service = makeService(history: history, boundary: boundary, hostStore: hostStore)
+        await service.setEnabled(true, hosts: [])
+        let host = HostConfig(displayName: "Remote host", address: "1.1.1.1")
+        let modifiedAt = Date()
+        let record = try MonitoredHostRecordMapper.record(from: host, modifiedAt: modifiedAt)
+        let finished = expectation(description: "remote apply commits before the delayed mark")
+        let apply = Task {
+            let result = await service.applyRemoteChanges(records: [record])
+            finished.fulfill()
+            return result
+        }
+        registerCleanup(for: apply, service: service, gate: receiptGate)
+        try await receiptGate.waitForSleepStart()
+        // App work captures D now, but its reservation tail can delay the
+        // actor hop until after the remote operation has committed.
+        let deletionOrder = CloudSyncHostSnapshotOrder()
+        let staleSaveOrder = CloudSyncHostSnapshotOrder()
+        XCTAssertTrue(receiptGate.releaseNext())
+        try await waitForCloudCompletion([finished])
+        let applied = await apply.value
+        XCTAssertTrue(applied)
+        try hostStore.save(SharedHostStoreState(hosts: []))
+        await service.deleteHost(id: host.id, snapshotOrder: deletionOrder)
+        let deletions = await boundary.deletionBatches()
+        XCTAssertEqual(deletions, [[host.id]], "capture after remote receipt must remain eligible even when mark arrives after acceptance")
+
+        // D may retire the remote configuration, but cannot move its later
+        // save-acceptance cutoff backward and revive a pre-acceptance save.
+        var staleHost = host
+        staleHost.displayName = "Stale queued save"
+        _ = await service.uploadHosts([staleHost], modifiedAt: modifiedAt.addingTimeInterval(2), snapshotOrder: staleSaveOrder)
+        let staleUploads = await boundary.hostConfigs()
+        XCTAssertTrue(staleUploads.isEmpty)
+
+        // A positive deletion must also clear accepted configuration metadata.
+        // Otherwise this legitimate same-config recreation is mistaken for an
+        // already acknowledged upload and silently omitted.
+        let restored = await service.uploadHosts([host], modifiedAt: modifiedAt.addingTimeInterval(1))
+        XCTAssertTrue(restored)
+        let uploads = await boundary.hostConfigs()
+        XCTAssertEqual(uploads, [host])
+        await service.deleteHost(id: host.id, snapshotOrder: deletionOrder)
+        let afterRetiredCall = await boundary.deletionBatches()
+        XCTAssertEqual(afterRetiredCall, deletions, "the acknowledged old D cannot delete its later recreation")
+    }
+
+    func testOlderCapturedDeletionRetiresOnlyAfterSuccessfulRemoteHostSave() async throws {
+        for failsSave in [true, false] {
+            let boundary = DrainHardeningBoundary()
+            let hostStore = MutableDrainHostStore(hosts: [], failsSave: failsSave)
+            let service = makeService(history: DrainHardeningOutbox(), boundary: boundary, hostStore: hostStore)
+            await service.setEnabled(true, hosts: [])
+            let host = HostConfig(displayName: "Remote host", address: "1.1.1.1")
+            let olderDeletion = CloudSyncHostSnapshotOrder()
+            let record = try MonitoredHostRecordMapper.record(from: host, modifiedAt: Date())
+            let applied = await service.applyRemoteChanges(records: [record])
+            XCTAssertEqual(applied, !failsSave)
+            XCTAssertEqual(hostStore.load().state?.hosts, failsSave ? [] : [host])
+            await service.deleteHost(id: host.id, snapshotOrder: olderDeletion)
+            let deletions = await boundary.deletionBatches()
+            XCTAssertEqual(deletions, failsSave ? [[host.id]] : [], "only a committed newer remote operation retires the older captured delete")
+        }
+    }
+
+    func testHostDeletionRetryAutomaticallyUploadsCurrentReservedRestoration() async throws {
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: DrainHardeningOutbox(), boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        let host = HostConfig(displayName: "Restored host", address: "1.1.1.1")
+        let deletionOrder = CloudSyncHostSnapshotOrder()
+        await boundary.failWholeUploads(count: 1, error: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]))
+        await service.deleteHost(id: host.id, snapshotOrder: deletionOrder)
+        try await sleeper.waitForBackoffCount(1)
+        let restoreOrder = CloudSyncHostSnapshotOrder()
+        let restoredAt = Date()
+        await service.reserveHostEdits([host], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+        let queued = await service.uploadHosts([host], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+        XCTAssertTrue(queued)
+        let beforeRetry = await boundary.hostRecords()
+        XCTAssertTrue(beforeRetry.isEmpty, "R1 must wait for the positive D1 acknowledgement")
+        XCTAssertTrue(sleeper.releaseNext())
+        do { try await waitForDrain { await boundary.hostRecords().count == 1 } } catch DrainHardeningWaitError.timedOut {}
+        let afterRetry = await boundary.hostRecords()
+        XCTAssertEqual(afterRetry, [MonitoredHostRecord(config: host, modifiedAt: restoredAt)], "the retry continuation must offer the original reservation without another app edit or upload call")
+    }
+
+    func testPartialHostDeletionConfirmationReoffersOnlyItsCurrentRestorations() async throws {
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        let sendGate = ManualCloudSleeper()
+        defer { sleeper.cancelAll(); sendGate.cancelAll() }
+        let service = makeService(history: DrainHardeningOutbox(), boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        let first = HostConfig(displayName: "First restore", address: "1.1.1.1")
+        let second = HostConfig(displayName: "Second restore", address: "8.8.8.8")
+        await service.markHostDeletion(first.id)
+        await service.markHostDeletion(second.id)
+        let failedID = CKRecord.ID(recordName: second.id.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        await boundary.setDeletionFailures([failedID: CKError(.zoneBusy, userInfo: [CKErrorRetryAfterKey: 120.0])])
+        await boundary.setNextDeletionUploadHook { try? await sendGate.sleep(for: .seconds(1)) }
+        let finished = expectation(description: "partial deletion drain finishes")
+        let drain = Task {
+            let result = await service.uploadSamples([])
+            finished.fulfill()
+            return result
+        }
+        registerCleanup(for: drain, service: service, gate: sendGate)
+        try await sendGate.waitForSleepStart()
+        let restoreOrder = CloudSyncHostSnapshotOrder()
+        let restoredAt = Date()
+        await service.reserveHostEdits([first, second], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+        _ = await service.uploadHosts([first, second], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+        XCTAssertTrue(sendGate.releaseNext())
+        try await waitForCloudCompletion([finished])
+        _ = await drain.value
+        let firstPass = await boundary.hostRecords()
+        XCTAssertEqual(firstPass, [MonitoredHostRecord(config: first, modifiedAt: restoredAt)], "a failed deletion cannot release its restore alongside a positively acknowledged sibling")
+        try await sleeper.waitForBackoffCount(1)
+        await boundary.setDeletionFailures([:])
+        XCTAssertTrue(sleeper.releaseNext())
+        do { try await waitForDrain { await boundary.hostRecords().count == 2 } } catch DrainHardeningWaitError.timedOut {}
+        let afterRetry = await boundary.hostRecords()
+        XCTAssertEqual(afterRetry, [
+            MonitoredHostRecord(config: first, modifiedAt: restoredAt),
+            MonitoredHostRecord(config: second, modifiedAt: restoredAt)
+        ])
+    }
+
+    func testDirectDeletionCompletionRevalidatesRestorationAfterMetadataCleanup() async throws {
+        for supersession in ["none", "newer deletion", "remote edit", "disable", "account change"] {
+            let sendGate = ManualCloudSleeper()
+            let cleanupGate = ManualCloudSleeper()
+            defer { sendGate.cancelAll(); cleanupGate.cancelAll() }
+            let history = HostDeletionCleanupHistoryStore(cleanupGate: cleanupGate)
+            let boundary = DrainHardeningBoundary()
+            let service = makeService(history: history, boundary: boundary)
+            await service.setEnabled(true, hosts: [])
+            let host = HostConfig(displayName: "Restored host", address: "1.1.1.1")
+            await boundary.setNextDeletionUploadHook { try? await sendGate.sleep(for: .seconds(1)) }
+            let finished = expectation(description: "direct deletion finishes after \(supersession)")
+            let deletion = Task {
+                await service.deleteHost(id: host.id)
+                finished.fulfill()
+                return true
+            }
+            registerCleanup(for: deletion, service: service, gate: cleanupGate)
+            try await sendGate.waitForSleepStart()
+            let restoreOrder = CloudSyncHostSnapshotOrder()
+            let restoredAt = Date()
+            await service.reserveHostEdits([host], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+            _ = await service.uploadHosts([host], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+            XCTAssertTrue(sendGate.releaseNext())
+            try await cleanupGate.waitForSleepStart()
+            switch supersession {
+            case "newer deletion": await service.markHostDeletion(host.id)
+            case "remote edit":
+                var remote = host
+                remote.displayName = "Newer remote"
+                let record = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: restoredAt.addingTimeInterval(10))
+                let applied = await service.applyRemoteChanges(records: [record])
+                XCTAssertTrue(applied)
+            case "disable": await service.setEnabled(false, hosts: [])
+            case "account change":
+                await boundary.setAvailability(.unavailable)
+                await boundary.emitAccountChange()
+            default: break
+            }
+            XCTAssertTrue(cleanupGate.releaseNext())
+            try await waitForCloudCompletion([finished])
+            _ = await deletion.value
+            let uploads = await boundary.hostRecords()
+            XCTAssertEqual(uploads, supersession == "none" ? [MonitoredHostRecord(config: host, modifiedAt: restoredAt)] : [], "continuation must use current authorization and reservation after \(supersession)")
+        }
+    }
+
     func testWholeHostDeletionHintDefersLaterPagesAndConcurrentCallers() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -2141,13 +2439,14 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         history: any PingHistoryStore,
         boundary: DrainHardeningBoundary,
         hosts: [HostConfig] = [],
+        hostStore: (any SharedHostStoring)? = nil,
         sleep: @escaping @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
         }
     ) -> PingScopeCloudSyncService {
         let service = PingScopeCloudSyncService(
             historyStore: history,
-            hostStore: DrainHardeningHostStore(hosts: hosts),
+            hostStore: hostStore ?? DrainHardeningHostStore(hosts: hosts),
             boundary: boundary,
             recordBuilder: DefaultCloudSyncRecordBuilder(),
             registrySuiteName: "CloudSyncDrainHardening-\(UUID().uuidString)",
@@ -2215,11 +2514,16 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
 }
 
 private actor HostDeletionCleanupHistoryStore: PingHistoryStore, CloudSyncHistoryMetadataStoring {
-    let cleanupGate: ManualCloudSleeper
+    let cleanupGate: ManualCloudSleeper?
+    private let receiptGate: ManualCloudSleeper?
+    private var hasGatedReceipt = false
     private var hasGatedCleanup = false
     private var sampleDeletions: Set<UUID> = []
 
-    init(cleanupGate: ManualCloudSleeper) { self.cleanupGate = cleanupGate }
+    init(cleanupGate: ManualCloudSleeper? = nil, receiptGate: ManualCloudSleeper? = nil) {
+        self.cleanupGate = cleanupGate
+        self.receiptGate = receiptGate
+    }
     func append(_ result: PingResult) async {}
     func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
     func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
@@ -2237,9 +2541,15 @@ private actor HostDeletionCleanupHistoryStore: PingHistoryStore, CloudSyncHistor
     }
     func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> { sampleDeletions.intersection(ids) }
     func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws { sampleDeletions.formUnion(ids) }
-    func rejectedHostVersionReceipt(hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?) async throws -> Date? { nil }
+    func rejectedHostVersionReceipt(hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?) async throws -> Date? {
+        if !hasGatedReceipt, let receiptGate {
+            hasGatedReceipt = true
+            try await receiptGate.sleep(for: .seconds(1))
+        }
+        return nil
+    }
     func removeRejectedHostVersions(hostID: UUID) async throws {
-        guard !hasGatedCleanup else { return }
+        guard !hasGatedCleanup, let cleanupGate else { return }
         hasGatedCleanup = true
         try await cleanupGate.sleep(for: .seconds(1))
     }
@@ -2335,6 +2645,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     private var deletionBatchesStorage: [[UUID]] = []
     private var sampleAttemptDatesStorage: [Date] = []
     private var hostConfigsStorage: [HostConfig] = []
+    private var hostRecordsStorage: [MonitoredHostRecord] = []
     private var remainingWholeUploadFailures = 0
     private var wholeUploadError: Error = DrainHardeningBoundaryError.forced
     private var unknownSampleIDs: Set<UUID> = []
@@ -2374,8 +2685,9 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
             throw wholeUploadError
         }
         for record in records where record.recordType == PingScopeCloudKitModel.RecordType.monitoredHost {
-            if let host = MonitoredHostRecordMapper.monitoredHost(from: record)?.config {
-                hostConfigsStorage.append(host)
+            if let host = MonitoredHostRecordMapper.monitoredHost(from: record) {
+                hostConfigsStorage.append(host.config)
+                hostRecordsStorage.append(host)
             }
         }
 
@@ -2426,6 +2738,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     }
     func sampleAttemptDates() -> [Date] { sampleAttemptDatesStorage }
     func hostConfigs() -> [HostConfig] { hostConfigsStorage }
+    func hostRecords() -> [MonitoredHostRecord] { hostRecordsStorage }
 }
 
 private enum DrainHardeningBoundaryError: Error {
@@ -2669,6 +2982,28 @@ private actor RecoveryDrainBoundary: CloudSyncEngineBoundary {
 
     func sampleBatches() -> [[UUID]] { batches }
     func hostConfigs() -> [HostConfig] { uploadedHosts }
+}
+
+private final class MutableDrainHostStore: SharedHostStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: SharedHostStoreState
+    private let failsSave: Bool
+
+    init(hosts: [HostConfig], failsSave: Bool = false) {
+        state = SharedHostStoreState(hosts: hosts)
+        self.failsSave = failsSave
+    }
+
+    func load() -> SharedHostStoreLoadResult {
+        lock.withLock { SharedHostStoreLoadResult(state: state, source: .shared) }
+    }
+
+    func save(_ state: SharedHostStoreState) throws {
+        try lock.withLock {
+            if failsSave { throw DrainHardeningBoundaryError.forced }
+            self.state = state
+        }
+    }
 }
 
 private final class DrainHardeningHostStore: SharedHostStoring, @unchecked Sendable {

@@ -1528,6 +1528,93 @@ final class HistoryStoreTests: XCTestCase {
         }
     }
 
+    func testHistoryExporterEscapesFormulaCellsAfterNewlinesAndUnicodeWhitespace() {
+        let fixtures: [(text: String, cell: String)] = [
+            ("\n=1", "\"'\n=1\""),
+            ("\n+1", "\"'\n+1\""),
+            ("\n-1", "\"'\n-1\""),
+            ("\n@text", "\"'\n@text\""),
+            (" \u{FEFF}\n\t=1", "\"' \u{FEFF}\n\t=1\""),
+            ("\u{00A0}=1", "'\u{00A0}=1"),
+            ("\u{000B}+1", "'\u{000B}+1"),
+            ("\u{000C}-1", "'\u{000C}-1"),
+            ("\u{0085}@text", "'\u{0085}@text"),
+            ("\u{2028}=1", "'\u{2028}=1"),
+            ("\u{2029}+1", "'\u{2029}+1")
+        ]
+        for fixture in fixtures {
+            let host = HostConfig(displayName: fixture.text, address: "example.com")
+            let sample = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(12),
+                metadata: ProbeMetadata(note: fixture.text)
+            ).withHostMetadata(from: host)
+
+            let csv = HistoryExporter.csv(samples: [sample], host: host)
+
+            // Check complete adjacent cells without splitting a quoted newline.
+            XCTAssertTrue(csv.contains(
+                ",\(fixture.cell),example.com,TCP,443,OK,12,,\(fixture.cell),"
+            ), fixture.text.debugDescription)
+        }
+    }
+
+    func testHistoryExporterPreservesNonFormulaWhitespaceAndEmbeddedNewlines() {
+        let host = HostConfig(displayName: "-00123", address: "example.com")
+        let fixtures: [(note: String, cell: String)] = [
+            ("\nordinary text", "\"\nordinary text\""),
+            ("ordinary\n=1", "\"ordinary\n=1\""),
+            ("\u{00A0}ordinary text", "\u{00A0}ordinary text"),
+            (" \n\u{FEFF}", "\" \n\u{FEFF}\""),
+            ("line,\n\"quoted\"", "\"line,\n\"\"quoted\"\"\""),
+            ("\u{FEFF}ordinary text", "\u{FEFF}ordinary text")
+        ]
+        for fixture in fixtures {
+            let sample = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(-12),
+                metadata: ProbeMetadata(note: fixture.note)
+            ).withHostMetadata(from: host)
+
+            let csv = HistoryExporter.csv(samples: [sample], host: host)
+
+            XCTAssertTrue(csv.contains(
+                ",'\(host.displayName),example.com,TCP,443,OK,-12,,\(fixture.cell),"
+            ), fixture.note.debugDescription)
+        }
+    }
+
+    func testSQLiteCSVExportEscapesStoredLeadingNewlineNotesAcrossWriters() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        let sample = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(12),
+            metadata: ProbeMetadata(note: " \u{FEFF}\n=1")
+        ).withHostMetadata(from: host)
+        try await store.appendAndWait([sample])
+        let readback = await store.samples(hostID: host.id, since: sample.timestamp, limit: 10)
+        XCTAssertEqual(readback.map(\.metadata.note), [sample.metadata.note])
+        let arrayURL = directory.appendingPathComponent("array.csv")
+        let streamingURL = directory.appendingPathComponent("streaming.csv")
+
+        try HistoryExporter.write(samples: [sample], host: host, format: .csv, to: arrayURL)
+        let count = try await store.exportSamples(host: host, since: sample.timestamp, format: .csv, to: streamingURL)
+
+        XCTAssertEqual(count, 1)
+        let memory = HistoryExporter.csv(samples: [sample], host: host)
+        let arrayFile = try String(contentsOf: arrayURL, encoding: .utf8)
+        let streamingFile = try String(contentsOf: streamingURL, encoding: .utf8)
+        XCTAssertEqual(arrayFile, memory)
+        XCTAssertEqual(streamingFile, memory)
+        for (writer, csv) in [("memory", memory), ("array", arrayFile), ("SQLite", streamingFile)] {
+            XCTAssertTrue(csv.contains(",OK,12,,\"' \u{FEFF}\n=1\","), writer)
+        }
+    }
+
     func testHistoryExporterWriteMatchesInMemoryFormats() throws {
         let host = HostConfig(displayName: "Export Host", address: "example.com")
         let samples = [
