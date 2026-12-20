@@ -375,7 +375,13 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         // failed local send is waiting to retry.
         try await history.confirmSampleDeletions([id])
         XCTAssertTrue(sleeper.releaseNext())
-        try await Task.sleep(for: .milliseconds(20))
+        let emptyDrain = await TimeoutRace.run(.seconds(3)) {
+            await service.drainPendingSampleDeletions()
+        }
+        guard case .success = emptyDrain else {
+            XCTFail("the retry must finish its empty scan before another deletion is queued")
+            return
+        }
         let batches = await boundary.deletionBatches()
         XCTAssertEqual(batches, [[id]])
         XCTAssertEqual(sleeper.pendingBackoffCount(), 0)

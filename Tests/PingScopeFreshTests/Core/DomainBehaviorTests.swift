@@ -36,7 +36,7 @@ final class DomainBehaviorTests: XCTestCase {
             from: JSONSerialization.data(withJSONObject: object)
         )
 
-        // Coerced for running only; never dropped and never rewritten.
+        // Retained for display and storage, without executing a fallback protocol.
         XCTAssertEqual(decoded.method, .tcp)
         XCTAssertNil(decoded.tier)
         XCTAssertEqual(decoded.notifications, .inherit)
@@ -81,6 +81,30 @@ final class DomainBehaviorTests: XCTestCase {
         }
     }
 
+    func testForeignMethodIsDistinctFromKnownFallbackProbeConfiguration() throws {
+        let known = HostConfig(displayName: "Future Host", address: "future.example")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(known)) as? [String: Any])
+        object["method"] = "quic"
+        object["tier"] = "satellite"
+        object["notifications"] = "digest"
+        let foreign = try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: object))
+
+        XCTAssertTrue(known.hasSupportedMethod)
+        XCTAssertFalse(foreign.hasSupportedMethod)
+        XCTAssertTrue(foreign.isEnabled, "unsupported methods remain enabled in persisted configuration")
+        XCTAssertFalse(known.hasSameProbeConfiguration(as: foreign))
+        XCTAssertFalse(foreign.hasSameProbeConfiguration(as: known))
+
+        for flavor in [BuildFlavor.developerID, .appStore] {
+            let normalized = flavor.normalizedHost(foreign)
+            let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(normalized)) as? [String: Any])
+            XCTAssertFalse(normalized.hasSupportedMethod)
+            XCTAssertEqual(encoded["method"] as? String, "quic")
+            XCTAssertEqual(encoded["tier"] as? String, "satellite")
+            XCTAssertEqual(encoded["notifications"] as? String, "digest")
+        }
+    }
+
     func testHostConfigDefaultsAbsentLegacyFields() throws {
         let host = HostConfig(displayName: "DNS", address: "1.1.1.1")
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
@@ -96,7 +120,7 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertNil(decoded.tier)
         XCTAssertEqual(decoded.method, .tcp)
         XCTAssertNil(decoded.port)
-        XCTAssertEqual(decoded.interval, .seconds(5))
+        XCTAssertEqual(decoded.interval, host.interval)
         XCTAssertEqual(decoded.timeout, .seconds(2))
         XCTAssertEqual(decoded.thresholds, .defaults)
         XCTAssertTrue(decoded.isEnabled)

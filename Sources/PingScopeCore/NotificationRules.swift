@@ -35,14 +35,14 @@ public struct NotificationRuleSet: Codable, Equatable, Sendable {
     public var isEnabled: Bool
     /// Lower-clamped on every assignment: a negative cooldown makes
     /// `shouldSend` permanently true (alert flood). The ceiling is applied
-    /// at init/decode only — clamping it here on every assignment would
+    /// at init/decode and edit commit — clamping it here on every assignment would
     /// rewrite the settings text field mid-typing.
     public var cooldown: Duration {
         didSet { cooldown = max(cooldown, .zero) }
     }
     public var alertTypes: Set<AlertType>
     /// Lower-clamped on every assignment: a zero/negative threshold makes
-    /// every successful sample count as high-latency. Ceiling at init/decode.
+    /// every successful sample count as high-latency. Ceiling at init/decode/commit.
     public var latencyThreshold: Duration {
         didSet { latencyThreshold = max(latencyThreshold, .milliseconds(1)) }
     }
@@ -85,6 +85,17 @@ public struct NotificationRuleSet: Codable, Equatable, Sendable {
 
     public init(style: NotificationAlertStyle) {
         self = Self.rules(for: style)
+    }
+
+    /// Commits a completed cooldown edit. Draft assignments remain independent
+    /// of the persistence bounds so text entry is not rewritten mid-edit.
+    public mutating func commitCooldown(_ value: Duration) {
+        cooldown = Self.clampedCooldown(value)
+    }
+
+    /// Commits a completed latency-threshold edit.
+    public mutating func commitLatencyThreshold(_ value: Duration) {
+        latencyThreshold = Self.clampedLatencyThreshold(value)
     }
 
     public var alertStyle: NotificationAlertStyle {
@@ -254,13 +265,18 @@ public struct AlertDecisionEngine: Sendable {
         let hostID: UUID?
     }
 
+    private struct HighLatencyStreak: Sendable {
+        let id = UUID()
+        var count = 0
+    }
+
     public var rules: NotificationRuleSet
     private var lastSentAt: [CooldownKey: Date] = [:]
     private var lastDiagnosisSignature: String?
     private var lastAlertedDiagnosisSignature: String?
     private var diagnosisStreakSignature: String?
     private var diagnosisStreakCount = 0
-    private var consecutiveHighLatencyCounts: [UUID: Int] = [:]
+    private var highLatencyStreaks: [UUID: HighLatencyStreak] = [:]
 
     public init(rules: NotificationRuleSet = NotificationRuleSet()) {
         self.rules = rules
@@ -270,7 +286,7 @@ public struct AlertDecisionEngine: Sendable {
         lastSentAt = lastSentAt.filter { key, _ in
             key.hostID.map(activeHostIDs.contains) ?? true
         }
-        consecutiveHighLatencyCounts = consecutiveHighLatencyCounts.filter { hostID, _ in
+        highLatencyStreaks = highLatencyStreaks.filter { hostID, _ in
             activeHostIDs.contains(hostID)
         }
     }
@@ -284,7 +300,7 @@ public struct AlertDecisionEngine: Sendable {
         lastAlertedDiagnosisSignature = nil
         diagnosisStreakSignature = nil
         diagnosisStreakCount = 0
-        consecutiveHighLatencyCounts = [:]
+        highLatencyStreaks = [:]
     }
 
     /// A per-host transition alert that passed every gate except delivery.
@@ -297,6 +313,8 @@ public struct AlertDecisionEngine: Sendable {
         public let type: AlertType
         public let hostID: UUID
         public let date: Date
+        fileprivate let highLatencyStreakID: UUID?
+        fileprivate let highLatencySampleCount: Int
     }
 
     /// Evaluates and immediately commits. Use
@@ -330,16 +348,16 @@ public struct AlertDecisionEngine: Sendable {
         let candidate: (AlertType, AlertDecision)?
         let isHighLatency = result.latency.map { $0 >= rules.latencyThreshold } ?? false
         if isHighLatency {
-            consecutiveHighLatencyCounts[result.hostID, default: 0] += 1
+            highLatencyStreaks[result.hostID, default: HighLatencyStreak()].count += 1
         } else {
-            consecutiveHighLatencyCounts[result.hostID] = nil
+            highLatencyStreaks[result.hostID] = nil
         }
 
         if currentStatus == .down, previousStatus != .down {
             candidate = (.hostDown, .hostDown(hostID: result.hostID))
         } else if previousStatus == .down, currentStatus != .down, rules.notifyOnRecovery {
             candidate = (.recovered, .recovered(hostID: result.hostID))
-        } else if isHighLatency, consecutiveHighLatencyCounts[result.hostID, default: 0] >= rules.highLatencyConsecutiveSamples {
+        } else if isHighLatency, highLatencyStreaks[result.hostID, default: HighLatencyStreak()].count >= rules.highLatencyConsecutiveSamples {
             candidate = (.highLatency, .highLatency(hostID: result.hostID))
         } else {
             candidate = nil
@@ -355,7 +373,9 @@ public struct AlertDecisionEngine: Sendable {
             decision: decision,
             type: type,
             hostID: result.hostID,
-            date: result.timestamp
+            date: result.timestamp,
+            highLatencyStreakID: highLatencyStreaks[result.hostID]?.id,
+            highLatencySampleCount: highLatencyStreaks[result.hostID]?.count ?? 0
         )
     }
 
@@ -365,11 +385,14 @@ public struct AlertDecisionEngine: Sendable {
     /// inside the window.
     public mutating func commit(_ candidate: TransitionAlertCandidate) {
         lastSentAt[CooldownKey(type: candidate.type, hostID: candidate.hostID)] = candidate.date
-        if candidate.type == .highLatency {
-            // Re-arm the streak: without this, a delivered high-latency alert
-            // refires on every subsequent sample whenever the cooldown is 0
-            // (and every cooldown period during a sustained episode).
-            consecutiveHighLatencyCounts[candidate.hostID] = nil
+        if candidate.type == .highLatency,
+           var streak = highLatencyStreaks[candidate.hostID],
+           streak.id == candidate.highLatencyStreakID {
+            // Delivery may suspend while more samples arrive. Consume only
+            // the prefix that produced this candidate; a healthy sample may
+            // also have started an entirely new streak in the meantime.
+            streak.count = max(0, streak.count - candidate.highLatencySampleCount)
+            highLatencyStreaks[candidate.hostID] = streak.count > 0 ? streak : nil
         }
     }
 

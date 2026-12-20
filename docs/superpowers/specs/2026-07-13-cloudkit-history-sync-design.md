@@ -82,6 +82,6 @@ Manual: two-device (or device+simulator, same iCloud account) sync of a seeded s
 
 ## §12 Open questions (defaults chosen)
 - **Sync default:** off (opt-in) — safer for a privacy-affecting iCloud feature; flip to on only if you want it enabled out of the box. (Human call.)
-- **CloudKit record cleanup for aged-out samples:** deferred (accept bounded growth within the 30-day producing window).
+- **Independent server-side cleanup of aged-out samples:** deferred. Local retention prunes still propagate CloudKit deletes while sync is on, as required by §6; this deferral applies only to a separate server-side sweep.
 - **DeveloperID macOS CloudKit:** confirm the direct-distribution build can be signed with the iCloud container (App Store build is straightforward; DeveloperID needs the capability on the profile). (Human/provisioning call.)
 - **If "all raw 30 days" proves impractical in testing:** fall back to a bounded window or roll-ups — a separate follow-up, not this change.

@@ -870,7 +870,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 // exist to reclaim — an empty prune runs every interval.
                 let hasExpired = try self.hasSamples(olderThan: cutoff)
                 try self.withImmediateTransaction {
-                    _ = try self.pruneSync(olderThan: cutoff)
+                    _ = try self.pruneSync(olderThan: cutoff, collectIDsForHandler: false)
                 }
                 if hasExpired {
                     _ = try? self.execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -1564,14 +1564,20 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    private func pruneSync(olderThan cutoff: Date, excludingIDs: [UUID] = []) throws -> [UUID] {
+    private func pruneSync(
+        olderThan cutoff: Date,
+        excludingIDs: [UUID] = [],
+        collectIDsForHandler: Bool = true
+    ) throws -> [UUID] {
         // Collect IDs about to be deleted when a retention-prune handler is
-        // installed, so sync layers can mirror the deletions. The handler
-        // fires only after the surrounding transaction commits.
+        // installed for append callbacks or durable mirroring. Explicit
+        // pruning discards callback IDs, so it can skip that scan when sync
+        // is off. Mirroring stays inside the surrounding delete transaction.
         var prunedIDs: [UUID] = []
-        if retentionPruneHandler != nil {
+        let shouldMirror = retentionPruneHandler != nil && shouldMirrorRetentionDeletions()
+        if retentionPruneHandler != nil, collectIDsForHandler || shouldMirror {
             prunedIDs = try prunedSampleIDs(olderThan: cutoff, excludingIDs: excludingIDs)
-            if shouldMirrorRetentionDeletions() {
+            if shouldMirror {
                 try markPendingSampleDeletionsSync(prunedIDs)
             }
         }

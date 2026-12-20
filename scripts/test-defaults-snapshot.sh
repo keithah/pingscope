@@ -57,13 +57,19 @@ snapshot_pingscope_defaults
 qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
 defaults write com.hadm.PingScope original -string changed
 qa_import_failure=1
-restore_pingscope_defaults
+if restore_pingscope_defaults; then
+  echo 'FAIL: failed defaults import reported success' >&2
+  exit 1
+fi
 [[ -f "$qa_snapshot" ]]
 [[ "$(defaults read com.hadm.PingScope original)" == changed ]]
 qa_import_failure=0
 defaults write com.hadm.PingScope qaOnly -bool true
 qa_delete_failure=1
-restore_pingscope_defaults
+if restore_pingscope_defaults; then
+  echo 'FAIL: failed extra-key deletion reported success' >&2
+  exit 1
+fi
 [[ -f "$qa_snapshot" ]]
 qa_delete_failure=0
 restore_pingscope_defaults
@@ -82,7 +88,10 @@ qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
 defaults write com.hadm.PingScope qaOnly -bool true
 qa_restore_log="$(mktemp)"
 qa_domain_delete_failure=1
-restore_pingscope_defaults 2> "$qa_restore_log"
+if restore_pingscope_defaults 2> "$qa_restore_log"; then
+  echo 'FAIL: failed domain deletion reported success' >&2
+  exit 1
+fi
 [[ -f "$qa_snapshot" && "$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE" == "$qa_snapshot" ]] || {
   echo 'FAIL: failed domain deletion discarded the defaults retry state' >&2
   exit 1
@@ -120,7 +129,10 @@ printf '%s\n' 'saved log' > "$PINGSCOPE_SMOKE_LOG_BACKUP"
 # Neither restore may consume its backup while the app is still running.
 qa_stop_attempts=0
 qa_stop_success_on_attempt=3
-restore_smoke_state
+if restore_smoke_state; then
+  echo 'FAIL: skipped smoke cleanup reported success' >&2
+  exit 1
+fi
 [[ "$(defaults read com.hadm.PingScope original)" == changed ]]
 [[ "$(cat "$LOG_PATH")" == 'smoke log' ]]
 [[ -f "$qa_snapshot" && -f "$PINGSCOPE_SMOKE_LOG_BACKUP" ]]
@@ -135,4 +147,26 @@ restore_smoke_state
 }
 [[ "$(cat "$LOG_PATH")" == 'saved log' ]]
 [[ ! -e "$qa_snapshot" && ! -e "$PINGSCOPE_SMOKE_LOG_BACKUP" ]]
-printf '%s\n' 'PASS: restore preserves values and failure backups, retries failed domain deletion and delayed shutdown, and accepts already absent domains.'
+
+# Exercise the actual EXIT trap from each caller without launching apps or
+# changing their defaults. Cleanup failure must not hide the original error.
+for qa_script in capture-readme-screenshots.sh validate-roadmap.sh validate-app-smoke.sh validate-mac-manual-qa.sh; do
+  qa_exit_trap="$(sed -n '/^trap .* EXIT$/p' "$(dirname "${BASH_SOURCE[0]}")/$qa_script")"
+  [[ -n "$qa_exit_trap" ]]
+  for qa_case in '0 0 0' '0 1 1' '7 0 7' '7 1 7'; do
+    read -r qa_original_status qa_cleanup_status qa_expected_status <<< "$qa_case"
+    qa_observed_status=0
+    (
+      restore_pingscope_defaults() { return "$qa_cleanup_status"; }
+      restore_smoke_state() { return "$qa_cleanup_status"; }
+      cleanup_fullscreen_app() { return "$qa_cleanup_status"; }
+      eval "$qa_exit_trap"
+      exit "$qa_original_status"
+    ) || qa_observed_status=$?
+    if [[ "$qa_observed_status" != "$qa_expected_status" ]]; then
+      echo "FAIL: $qa_script exited $qa_observed_status; expected $qa_expected_status for cleanup case $qa_case" >&2
+      exit 1
+    fi
+  done
+done
+printf '%s\n' 'PASS: restore preserves values and failure backups, retries failed domain deletion and delayed shutdown, accepts absent domains, and propagates cleanup failures without hiding prior errors.'

@@ -16,6 +16,13 @@ public struct HostTester: Sendable {
     }
 
     public func test(_ host: HostConfig) async -> PingResult {
+        guard host.hasSupportedMethod else {
+            return .failure(
+                hostID: host.id,
+                reason: .unknown,
+                metadata: ProbeMetadata(note: "Probe method is unsupported by this version")
+            ).withHostMetadata(from: host)
+        }
         guard host.validationErrors.isEmpty else {
             return .failure(
                 hostID: host.id,
@@ -475,6 +482,7 @@ public actor MeasurementScheduler {
 
         var measurableHosts: [HostConfig] = []
         var disabledCount = 0
+        var unsupportedCount = 0
         var localSuppressedCount = 0
         // Sanitize like HostTester: an unvalidated zero/negative interval
         // would otherwise busy-loop the scheduler.
@@ -482,13 +490,15 @@ public actor MeasurementScheduler {
         for host in sanitizedHosts {
             if !host.isEnabled {
                 disabledCount += 1
+            } else if !host.hasSupportedMethod {
+                unsupportedCount += 1
             } else if !allowsLocalNetworkProbes, host.requiresLocalNetworkPermission {
                 localSuppressedCount += 1
             } else {
                 measurableHosts.append(host)
             }
         }
-        logger?("scheduler start generation=\(runGeneration) hosts=\(hosts.count) measurable=\(measurableHosts.count) disabled=\(disabledCount) localSuppressed=\(localSuppressedCount) allowsLocal=\(allowsLocalNetworkProbes)")
+        logger?("scheduler start generation=\(runGeneration) hosts=\(hosts.count) measurable=\(measurableHosts.count) disabled=\(disabledCount) unsupported=\(unsupportedCount) localSuppressed=\(localSuppressedCount) allowsLocal=\(allowsLocalNetworkProbes)")
 
         for host in measurableHosts {
             let task = BoundedTaskLifetime { [weak self] in
@@ -850,6 +860,10 @@ public actor PingRuntime {
         let generation = lifecycleGeneration
         if isDestructiveReset {
             measurementRequestDuringReset = .stopMeasurements
+            // The reset owns probe cleanup and the deferred lifecycle handoff.
+            // It clears the reset flag before replaying this request, so this
+            // join cannot await itself; a later explicit start still wins.
+            await resetTask?.value
             return
         }
         await stopMeasurementSession()
@@ -1222,7 +1236,7 @@ public actor PingRuntime {
 
 private extension HostConfig {
     var measurementEndpoint: String {
-        "\(method.rawValue)|\(address)|\(port.map(String.init) ?? "")"
+        "\(hasSupportedMethod)|\(method.rawValue)|\(address)|\(port.map(String.init) ?? "")"
     }
 }
 

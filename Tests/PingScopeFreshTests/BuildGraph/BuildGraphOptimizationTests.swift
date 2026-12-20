@@ -180,13 +180,16 @@ final class BuildGraphOptimizationTests: XCTestCase {
         let publish = try XCTUnwrap(handler.range(of: "await model.publishWidgetSnapshot()", range: refresh.upperBound..<handler.endIndex))
         XCTAssertLessThan(satisfiedGuard.lowerBound, refresh.lowerBound)
         XCTAssertLessThan(refresh.lowerBound, publish.lowerBound)
+        let satisfiedRefreshPattern = #"if isSatisfied\s*\{\s*_ = await model\.refreshDefaultGatewayHost\(\s*shouldCreateIfMissing: false,\s*shouldSelect: false,\s*statusVerb: "updated",\s*context: context\s*\)\s*guard model\.isCurrentLifecycle\(context\) else \{ return \}"#
+        XCTAssertNotNil(handler.range(of: satisfiedRefreshPattern, options: .regularExpression))
 
         let decisionStart = try XCTUnwrap(source.range(of: "private func refreshDefaultGatewayHost("))
         let decisionEnd = try XCTUnwrap(
             source.range(of: "private var defaultGatewayHostIndex:", range: decisionStart.upperBound..<source.endIndex)
         )
         let decisionRoute = source[decisionStart.lowerBound..<decisionEnd.lowerBound]
-        XCTAssertTrue(decisionRoute.contains("sessionModel.gatewayHostUpdate("))
+        let decisionPattern = #"sessionModel\.gatewayHostUpdate\(\s*hosts: hosts,\s*selectedHostID: snapshot\.host\.id,\s*detectedHost: normalizedDetectedHost,\s*shouldCreateIfMissing: shouldCreateIfMissing,\s*shouldSelect: shouldSelect\s*\)"#
+        XCTAssertNotNil(decisionRoute.range(of: decisionPattern, options: .regularExpression))
         XCTAssertFalse(decisionRoute.contains("detectedHost.address != lastGatewayAddress"))
     }
 

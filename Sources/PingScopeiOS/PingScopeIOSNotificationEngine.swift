@@ -167,7 +167,7 @@ public actor PingScopeIOSNotificationEngine {
         currentStatus: HealthStatus
     ) async {
         guard await permitsScheduling() else { return }
-        guard let host = hostByID[result.hostID], host.notifications != .muted else { return }
+        guard let host = hostByID[result.hostID], host.hasSupportedMethod, host.notifications != .muted else { return }
 
         latestResultByHostID[result.hostID] = result
         let transitionCandidate = decisionEngine.transitionAlertCandidate(
@@ -214,7 +214,7 @@ public actor PingScopeIOSNotificationEngine {
 
     private func internetLossDecision(at date: Date) -> AlertDecision? {
         guard includesAllHosts else { return nil }
-        let alertableHosts = hosts.filter { $0.isEnabled && $0.notifications != .muted }
+        let alertableHosts = hosts.filter { $0.isEnabled && $0.hasSupportedMethod && $0.notifications != .muted }
         guard !alertableHosts.isEmpty else { return nil }
         let latestResults = alertableHosts.compactMap { latestResultByHostID[$0.id] }
         guard latestResults.count == alertableHosts.count else { return nil }

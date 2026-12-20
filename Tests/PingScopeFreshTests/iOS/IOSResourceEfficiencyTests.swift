@@ -348,7 +348,11 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         )
         let publisher = appSource[publisherStart.lowerBound..<publisherEnd.lowerBound]
 
-        XCTAssertTrue(publisher.contains("liveSnapshots = await multiHostCoordinator.orderedSnapshots()"))
+        XCTAssertTrue(appSource.contains("let widgetInput = await multiHostCoordinator.widgetSnapshotInput()"))
+        XCTAssertTrue(appSource.contains("publishWidgetSnapshot(allHostsInput: widgetInput)"))
+        XCTAssertTrue(publisher.contains("multiHostCoordinator.widgetSnapshotInput(reusing: allHostsInput)"))
+        XCTAssertTrue(publisher.contains("liveSnapshots = input.snapshots"))
+        XCTAssertTrue(publisher.contains("currentAllHostsSession = input.session"))
         XCTAssertTrue(publisher.contains("liveSnapshots = [snapshot]"))
         XCTAssertTrue(publisher.contains("PingScopeIOSWidgetSnapshotBuilder.make("))
         XCTAssertTrue(publisher.contains("savedHosts: hosts"))

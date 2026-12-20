@@ -139,12 +139,12 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     }
 
     func hasAuthorization() async -> Bool {
-        guard let center = notificationCenterIfAvailable() else { return false }
-        let settings = await center.notificationSettings()
-        switch settings.authorizationStatus {
-        case .authorized, .provisional, .ephemeral:
+        let state = await permissionState()
+        switch state {
+        case .authorized, .provisional:
             return true
         default:
+            logger?("notification delivery skipped authorization=\(state.rawValue)")
             return false
         }
     }

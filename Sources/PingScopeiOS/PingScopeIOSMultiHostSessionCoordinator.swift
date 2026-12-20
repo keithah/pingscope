@@ -193,6 +193,15 @@ public struct PingScopeIOSMultiHostSessionState: Equatable, Sendable {
     }
 }
 
+/// Keeps a queued widget's rows tied to the run and controller lifetimes that
+/// produced them, even when distinct runs share a wall-clock start time.
+public struct PingScopeIOSMultiHostWidgetInput: Sendable {
+    public let session: PingScopeIOSMultiHostSessionState?
+    public let snapshots: [LiveMonitorSessionSnapshot]
+    fileprivate let sessionRevision: UInt
+    fileprivate let controllerGenerations: [UUID]
+}
+
 private actor PingScopeIOSMultiHostLifecycleTransactions {
     private var tail: Task<Void, Never>?
 
@@ -247,7 +256,11 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     /// not yet). Transaction-internal writers keep using
     /// controllers/orderedHostIDs directly.
     private var visibleEntries: [ControllerEntry] = []
-    private var aggregateSession: PingScopeIOSMultiHostSessionState?
+    private var aggregateSessionRevision: UInt = 0
+    private var aggregateSession: PingScopeIOSMultiHostSessionState? {
+        didSet { aggregateSessionRevision &+= 1 }
+    }
+    private var isStartingSession = false
     private var seriesPreservedForScopeRoundTrip: [UUID: SampleSeries] = [:]
     private var isSuspendedForScopeChange = false
     private var cadenceInputs: CadenceInputs = .default
@@ -333,6 +346,11 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
 
     private func startTransaction(duration: MonitorSessionDuration) async {
+        isStartingSession = true
+        defer {
+            isStartingSession = false
+            aggregateSessionRevision &+= 1
+        }
         if !isSuspendedForScopeChange {
             seriesPreservedForScopeRoundTrip.removeAll(keepingCapacity: true)
         }
@@ -412,6 +430,52 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     /// releases).
     public func orderedSnapshots() async -> [LiveMonitorSessionSnapshot] {
         await orderedSnapshotsLocked()
+    }
+
+    /// Resolves the measurements and aggregate state for a queued widget write.
+    /// A nil result defers a write while Start is incomplete or the run changes
+    /// during snapshot collection. Readers never join the lifecycle queue.
+    public func widgetSnapshotInput(
+        reusing suppliedInput: PingScopeIOSMultiHostWidgetInput? = nil
+    ) async -> PingScopeIOSMultiHostWidgetInput? {
+        guard !isStartingSession else { return nil }
+        let session = aggregateSession
+        let sessionRevision = aggregateSessionRevision
+        let entries = visibleEntries
+        let controllerGenerations = entries.map(\.generation)
+        func matchesCurrentRun(_ snapshots: [LiveMonitorSessionSnapshot]) -> Bool {
+            guard snapshots.count == entries.count else { return false }
+            return zip(snapshots, entries).allSatisfy { snapshot, entry in
+                guard snapshot.host.id == entry.host.id,
+                      snapshot.host.hasSameProbeConfiguration(as: entry.host) else { return false }
+                if snapshot.session?.startedAt == session?.startedAt { return true }
+                // A host added while stopped has no run yet. Its fresh empty
+                // state is valid alongside the previous run's ended rows.
+                return session?.endedAt != nil && snapshot.session == nil
+                    && snapshot.series.samples.isEmpty && snapshot.health.latestResult == nil
+            }
+        }
+        let snapshots: [LiveMonitorSessionSnapshot]
+        if let suppliedInput,
+           suppliedInput.sessionRevision == sessionRevision,
+           suppliedInput.controllerGenerations == controllerGenerations,
+           matchesCurrentRun(suppliedInput.snapshots) {
+            snapshots = suppliedInput.snapshots
+        } else {
+            snapshots = await orderedSnapshotsLocked()
+        }
+        // A Start may reuse a wall-clock timestamp, so revalidate the mutation
+        // revision as well as the controller topology after the fan-out.
+        guard !isStartingSession,
+              sessionRevision == aggregateSessionRevision,
+              controllerGenerations == visibleEntries.map(\.generation),
+              matchesCurrentRun(snapshots) else { return nil }
+        return PingScopeIOSMultiHostWidgetInput(
+            session: session,
+            snapshots: snapshots,
+            sessionRevision: sessionRevision,
+            controllerGenerations: controllerGenerations
+        )
     }
 
     private func orderedSnapshotsLocked() async -> [LiveMonitorSessionSnapshot] {
@@ -500,7 +564,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     ) async -> Bool {
         var desiredHostIDs = Set<UUID>()
         let enabledHosts = PingScopeIOSHostScopePresentation.enabledHosts(from: hosts).filter {
-            desiredHostIDs.insert($0.id).inserted
+            $0.hasSupportedMethod && desiredHostIDs.insert($0.id).inserted
         }
         let reconciledAt = now()
         let rollbackState: ReconciliationRollbackState?

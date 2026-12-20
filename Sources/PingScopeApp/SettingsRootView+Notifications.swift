@@ -146,7 +146,7 @@ extension SettingsRootView {
             SettingsRow(systemImage: "speedometer", tint: .yellow, title: "High latency") {
                 UnitNumberField(value: Binding(
                     get: { model.notificationRules.latencyThreshold.milliseconds },
-                    set: { model.notificationRules.latencyThreshold = .milliseconds($0) }
+                    set: { model.notificationRules.commitLatencyThreshold(.milliseconds($0)) }
                 ), unit: "ms", width: 82)
             }
             SettingsRow(systemImage: "number", tint: .yellow, title: "High latency after") {
@@ -163,7 +163,7 @@ extension SettingsRootView {
             SettingsRow(systemImage: "timer", tint: .blue, title: "Cooldown") {
                 UnitNumberField(value: Binding(
                     get: { model.notificationRules.cooldown.seconds },
-                    set: { model.notificationRules.cooldown = .seconds($0) }
+                    set: { model.notificationRules.commitCooldown(.seconds($0)) }
                 ), unit: "sec", width: 82)
             }
             SettingsRow(systemImage: "wifi.slash", tint: .orange, title: "Internet loss at") {

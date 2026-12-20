@@ -1325,15 +1325,38 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(afterFlush.session?.endReason, "foreground flushing must keep the session active")
         XCTAssertEqual(afterFlush.session?.phase(at: clock.currentDate), .live)
 
-        let stopped = expectation(description: "active-session stop waits for outstanding commit")
+        let afterFlushDiagnostics = await controller.historyWriterDiagnosticsForTesting()
+        XCTAssertEqual(afterFlushDiagnostics?.activeForcedFlushWaiterCount, 0)
+        let stopped = XCTestExpectation(description: "active-session stop waits for outstanding commit")
         stopped.isInverted = true
-        let stopFinished = expectation(description: "Active-session stop finishes after commit release")
+        let stopFinished = XCTestExpectation(description: "Active-session stop finishes after commit release")
+        let stopCleanupFinished = XCTestExpectation(description: "Active-session stop finishes after cleanup")
         let stop = Task {
             await controller.stop()
             stopped.fulfill()
             stopFinished.fulfill()
+            stopCleanupFinished.fulfill()
         }
         defer { stop.cancel() }
+        addTeardownBlock {
+            await gate.release()
+            let completion = await XCTWaiter.fulfillment(of: [stopCleanupFinished], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+        }
+        let waiting = XCTestExpectation(description: "Stop reaches the outstanding history-write wait")
+        let observation = Task {
+            while !Task.isCancelled {
+                if await controller.historyWriterDiagnosticsForTesting()?.activeForcedFlushWaiterCount == 1 {
+                    waiting.fulfill()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        defer { observation.cancel() }
+        guard await XCTWaiter.fulfillment(of: [waiting], timeout: 1) == .completed else {
+            throw IOSHistoryCommitWaitError.timedOut
+        }
         await fulfillment(of: [stopped], timeout: 0.1)
         await gate.release()
         await fulfillment(of: [stopFinished], timeout: 1)
@@ -2620,6 +2643,45 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
             UserDefaultsSharedHostStore(defaults: shared, legacyPlatform: .iOS).load().state?.hosts,
             [recovered]
         )
+    }
+
+    func testReadOnlyHostResolutionRetainsRecordedSeedAfterLegacyKeysDisappear() throws {
+        for retainsFallbackCache in [false, true] {
+            let legacySuite = "ReadOnlySeed.legacy.\(UUID().uuidString)"
+            let sharedSuite = "ReadOnlySeed.shared.\(UUID().uuidString)"
+            let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+            let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+            defer {
+                legacy.removePersistentDomain(forName: legacySuite)
+                shared.removePersistentDomain(forName: sharedSuite)
+            }
+            let originalDefaults = [HostConfig(displayName: "Saved fallback", address: "1.1.1.1")]
+            let originalStore = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: originalDefaults, migratesFromStandard: true, legacyDefaults: legacy
+            )
+            XCTAssertTrue(originalStore.loadHostsReadOnly().isEmpty, "a clean install has no saved host identity")
+            let unreadable = Data("future legacy host format".utf8)
+            legacy.set(unreadable, forKey: SharedHostStoreKeys.current)
+            let original = originalStore.load()
+            legacy.removeObject(forKey: SharedHostStoreKeys.current)
+            if !retainsFallbackCache {
+                shared.removeObject(forKey: "PingScope.iOS.hostStore.fallbackHosts")
+            }
+            let sharedBefore = NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:])
+            let legacyBefore = NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:])
+            let nextStore = PingScopeIOSHostStore(
+                defaults: shared, defaultHosts: [HostConfig(displayName: "New fallback", address: "8.8.8.8")],
+                migratesFromStandard: true, legacyDefaults: legacy
+            )
+
+            let intentHosts = nextStore.loadHostsReadOnly()
+            XCTAssertEqual(intentHosts, original.hosts, "Shortcuts must keep the seed IDs the app already showed")
+            XCTAssertEqual(NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:]), sharedBefore)
+            XCTAssertEqual(NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:]), legacyBefore)
+            XCTAssertNil(shared.data(forKey: SharedHostStoreKeys.current), "a read-only lookup must not persist the seed")
+            XCTAssertEqual(shared.data(forKey: "PingScope.iOS.hostStore.legacyBackup.current"), unreadable)
+            XCTAssertEqual(nextStore.load().hosts, intentHosts, "the next app launch must resolve the same identity")
+        }
     }
 
     func testIOSHostStorePrefersCurrentLegacyHostsOverStashedBackupWhenSharedStateIsMissing() throws {
@@ -4267,6 +4329,54 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         await fulfillment(of: [lateBeginFinished], timeout: 1)
     }
 
+    func testUnsupportedFocusedHostNeverReachesProbe() async throws {
+        let template = HostConfig(displayName: "Future protocol", address: "future.example")
+        var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(template)) as? [String: Any])
+        encoded["method"] = "future-datagram-v2"
+        let host = try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: encoded))
+        let clock = ManualClock()
+        let probe = RecordingProbe(results: [.success(hostID: host.id, latency: .milliseconds(10))])
+        let controller = LiveMonitorSessionController(
+            host: host, probeFactory: StaticProbeFactory(probe: probe), clock: clock, now: { clock.currentDate }
+        )
+        addTeardownBlock { await controller.stop() }
+        await controller.start(duration: .continuous, at: clock.baseDate)
+        let observationClock = ContinuousClock()
+        let deadline = observationClock.now.advanced(by: .seconds(1))
+        while await controller.snapshot().session?.endReason == nil {
+            if await probe.measurementCount > 0 { break }
+            guard observationClock.now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let measured = await probe.measurementCount
+        let snapshot = await controller.snapshot()
+        XCTAssertEqual(measured, 0, "an unsupported saved method must not become a TCP probe")
+        XCTAssertEqual(snapshot.session?.endReason, .completed)
+        XCTAssertTrue(snapshot.series.samples.isEmpty)
+    }
+
+    func testIOSAllHostsCoordinatorExcludesUnsupportedHostsWithoutChangingSavedConfiguration() async throws {
+        let supported = HostConfig(displayName: "Supported", address: "1.1.1.1")
+        let template = HostConfig(displayName: "Future protocol", address: "future.example")
+        var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(template)) as? [String: Any])
+        encoded["method"] = "future-datagram-v2"
+        let unsupported = try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: encoded))
+        let factory = RecordingIOSAllHostsControllerFactory()
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory)
+        addTeardownBlock { await coordinator.stop() }
+        await coordinator.reconcile(hosts: [unsupported, supported])
+        await coordinator.start(duration: .continuous)
+        let created = await factory.createdHostIDs
+        let started = await factory.startedHostIDs
+        let snapshots = await coordinator.orderedSnapshots()
+        XCTAssertEqual(created, [supported.id])
+        XCTAssertEqual(started, [supported.id])
+        XCTAssertEqual(snapshots.map(\.host.id), [supported.id])
+        XCTAssertTrue(unsupported.isEnabled, "eligibility must not rewrite the user's saved enabled flag")
+        let roundTrip = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(unsupported)) as? [String: Any])
+        XCTAssertEqual(roundTrip["method"] as? String, "future-datagram-v2")
+    }
+
     func testIOSAllHostsCoordinatorFansOutToEnabledHostsInSavedOrder() async {
         let enabledA = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
         let disabledB = HostConfig(id: UUID(), displayName: "Disabled", address: "8.8.8.8", isEnabled: false)
@@ -5026,6 +5136,213 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(stopRecords.map(\.date), [clock.baseDate.addingTimeInterval(12), clock.baseDate.addingTimeInterval(12)])
     }
 
+    func testIOSAllHostsWidgetInputRefreshesPreviousRunAndReusesCurrentRun() async throws {
+        let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 60_000))
+        let factory = RecordingIOSAllHostsControllerFactory(statuses: [host.id: .healthy], includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        addTeardownBlock { await coordinator.stop() }
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let oldFailure = PingResult.failure(
+            hostID: host.id, reason: .timeout, timestamp: clock.baseDate.addingTimeInterval(20)
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([oldFailure], for: host.id)
+        let queuedInput = await coordinator.widgetSnapshotInput()
+        let queued = try XCTUnwrap(queuedInput)
+        clock.advance(by: .seconds(10))
+        await coordinator.start(duration: .continuous)
+        let currentSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(25), timestamp: clock.currentDate
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([currentSample], for: host.id)
+
+        let refreshedInput = await coordinator.widgetSnapshotInput(reusing: queued)
+        let refreshed = try XCTUnwrap(refreshedInput)
+        XCTAssertEqual(refreshed.session?.startedAt, clock.currentDate)
+        XCTAssertEqual(refreshed.snapshots.first?.series.samples.map(\.id), [currentSample.id])
+        let widget = PingScopeIOSWidgetSnapshotBuilder.make(
+            savedHosts: [host], liveSnapshots: refreshed.snapshots, cachedRows: [], cachedSeries: [],
+            rememberedPrimaryHostID: host.id, scope: .allHosts,
+            generatedAt: clock.baseDate.addingTimeInterval(30), isMonitoringActive: true,
+            allHostsSessionStartedAt: refreshed.session?.startedAt
+        )
+        XCTAssertEqual(widget.health.first?.status, .healthy)
+        XCTAssertEqual(widget.health.first?.latencyMilliseconds, 25)
+        XCTAssertEqual(widget.recentSamples.map(\.id), [currentSample.id])
+
+        let readCount = await factory.snapshotCount
+        let reusedInput = await coordinator.widgetSnapshotInput(reusing: refreshed)
+        let reused = try XCTUnwrap(reusedInput)
+        let readCountAfterReuse = await factory.snapshotCount
+        XCTAssertEqual(readCountAfterReuse, readCount, "matching inputs must avoid another controller fan-out")
+        XCTAssertEqual(reused.snapshots.first?.series.samples.map(\.id), [currentSample.id])
+
+        await coordinator.stop()
+        let addedWhileStopped = HostConfig(displayName: "New stopped host", address: "new.example")
+        await coordinator.reconcile(hosts: [host, addedWhileStopped])
+        let stoppedInput = await coordinator.widgetSnapshotInput()
+        let stopped = try XCTUnwrap(stoppedInput)
+        XCTAssertEqual(stopped.snapshots.map(\.host.id), [host.id, addedWhileStopped.id])
+        XCTAssertEqual(stopped.session?.endReason, .userStopped)
+        XCTAssertNil(stopped.snapshots.last?.session, "a newly added stopped host has valid empty state")
+    }
+
+    func testIOSAllHostsWidgetInputRefreshesQueuedRunWithSameStartTime() async throws {
+        let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 60_100))
+        let factory = RecordingIOSAllHostsControllerFactory(statuses: [host.id: .healthy], includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        addTeardownBlock { await coordinator.stop() }
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let oldFailure = PingResult.failure(
+            hostID: host.id, reason: .timeout, timestamp: clock.baseDate.addingTimeInterval(20)
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([oldFailure], for: host.id)
+        let queuedInput = await coordinator.widgetSnapshotInput()
+        let queued = try XCTUnwrap(queuedInput)
+
+        // A wall-clock adjustment can give distinct runs identical public state.
+        await coordinator.start(duration: .continuous)
+        let currentSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(25), timestamp: clock.currentDate
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([currentSample], for: host.id)
+        let refreshedInput = await coordinator.widgetSnapshotInput(reusing: queued)
+        let refreshed = try XCTUnwrap(refreshedInput)
+        XCTAssertEqual(refreshed.session, queued.session)
+        XCTAssertEqual(refreshed.snapshots.first?.series.samples.map(\.id), [currentSample.id])
+        let widget = PingScopeIOSWidgetSnapshotBuilder.make(
+            savedHosts: [host], liveSnapshots: refreshed.snapshots, cachedRows: [], cachedSeries: [],
+            rememberedPrimaryHostID: host.id, scope: .allHosts,
+            generatedAt: clock.baseDate.addingTimeInterval(30), isMonitoringActive: true,
+            allHostsSessionStartedAt: refreshed.session?.startedAt
+        )
+        XCTAssertEqual(widget.health.first?.status, .healthy)
+        XCTAssertEqual(widget.health.first?.latencyMilliseconds, 25)
+        XCTAssertEqual(widget.recentSamples.map(\.id), [currentSample.id])
+    }
+
+    func testIOSAllHostsWidgetInputRefreshesQueuedRowsAfterControllerReadd() async throws {
+        let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 60_200))
+        let factory = RecordingIOSAllHostsControllerFactory(includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        addTeardownBlock { await coordinator.stop() }
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let oldSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(90), timestamp: clock.currentDate
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([oldSample], for: host.id)
+        let queuedInput = await coordinator.widgetSnapshotInput()
+        let queued = try XCTUnwrap(queuedInput)
+
+        // The aggregate run and endpoint stay the same, but the controller's
+        // lifetime changed while the widget write waited in the app queue.
+        await coordinator.reconcile(hosts: [])
+        await coordinator.reconcile(hosts: [host])
+        let currentSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(25), timestamp: clock.currentDate
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([currentSample], for: host.id)
+        let readsBeforeRefresh = await factory.snapshotCount
+        let refreshedInput = await coordinator.widgetSnapshotInput(reusing: queued)
+        let refreshed = try XCTUnwrap(refreshedInput)
+        let readsAfterRefresh = await factory.snapshotCount
+        let controllerTokens = await factory.createdControllerTokens
+        XCTAssertEqual(controllerTokens, [1, 2])
+        XCTAssertEqual(refreshed.session, queued.session)
+        XCTAssertGreaterThan(readsAfterRefresh, readsBeforeRefresh)
+        XCTAssertEqual(refreshed.snapshots.first?.series.samples.map(\.id), [currentSample.id])
+    }
+
+    func testIOSAllHostsWidgetInputDefersUntilStartCompletes() async throws {
+        let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 60_300))
+        let gate = IOSAllHostsStartGate()
+        let factory = RecordingIOSAllHostsControllerFactory(startGate: gate, includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        await coordinator.reconcile(hosts: [host])
+        let startFinished = XCTestExpectation(description: "Start finishes")
+        let startCleanupFinished = XCTestExpectation(description: "Start finishes after cleanup")
+        let start = Task {
+            await coordinator.start(duration: .continuous)
+            startFinished.fulfill()
+            startCleanupFinished.fulfill()
+        }
+        let readFinished = XCTestExpectation(description: "Widget read defers during Start")
+        let readCleanupFinished = XCTestExpectation(description: "Widget read finishes after cleanup")
+        var read: Task<Void, Never>?
+        defer {
+            start.cancel()
+            read?.cancel()
+        }
+        addTeardownBlock {
+            await gate.release()
+            let completion = await XCTWaiter.fulfillment(of: [startCleanupFinished], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+            if completion == .completed { await coordinator.stop() }
+        }
+        try await gate.waitForStart(timeout: .seconds(1))
+        read = Task {
+            let input = await coordinator.widgetSnapshotInput()
+            XCTAssertNil(input, "the aggregate state is provisional while controller Start is suspended")
+            readFinished.fulfill()
+            readCleanupFinished.fulfill()
+        }
+        addTeardownBlock {
+            await gate.release()
+            let completion = await XCTWaiter.fulfillment(of: [readCleanupFinished], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+        }
+        let readCompletion = await XCTWaiter.fulfillment(of: [readFinished], timeout: 1)
+        XCTAssertEqual(readCompletion, .completed, "widget reads must defer without joining the held Start")
+        await gate.release()
+        let startCompletion = await XCTWaiter.fulfillment(of: [startFinished], timeout: 1)
+        XCTAssertEqual(startCompletion, .completed)
+        let currentSample = PingResult.success(
+            hostID: host.id, latency: .milliseconds(25), timestamp: clock.currentDate
+        ).withHostMetadata(from: host)
+        await factory.setSnapshotSamples([currentSample], for: host.id)
+        let completedInput = await coordinator.widgetSnapshotInput()
+        let completed = try XCTUnwrap(completedInput)
+        XCTAssertEqual(completed.snapshots.first?.series.samples.map(\.id), [currentSample.id])
+    }
+
+    func testIOSAllHostsWidgetInputDefersWhenRunChangesDuringRefresh() async throws {
+        let host = HostConfig(displayName: "Widget host", address: "widget.example")
+        let clock = ManualClock(baseDate: Date(timeIntervalSince1970: 61_000))
+        let gate = IOSAllHostsFirstSnapshotGate()
+        let factory = RecordingIOSAllHostsControllerFactory(snapshotGate: gate, includesSessionState: true)
+        let coordinator = PingScopeIOSMultiHostSessionCoordinator(controllerFactory: factory, now: { clock.currentDate })
+        await coordinator.reconcile(hosts: [host])
+        await coordinator.start(duration: .continuous)
+        let finished = XCTestExpectation(description: "Widget snapshot refresh finishes")
+        let cleanupFinished = XCTestExpectation(description: "Widget snapshot refresh finishes after cleanup")
+        let read = Task {
+            let input = await coordinator.widgetSnapshotInput()
+            XCTAssertNil(input, "a snapshot read spanning Start must defer instead of pairing different runs")
+            finished.fulfill()
+            cleanupFinished.fulfill()
+        }
+        defer { read.cancel() }
+        addTeardownBlock {
+            await gate.release()
+            let completion = await XCTWaiter.fulfillment(of: [cleanupFinished], timeout: 1)
+            XCTAssertEqual(completion, .completed)
+            await coordinator.stop()
+        }
+        try await gate.waitForFirstSnapshot(timeout: .seconds(1))
+        // Deliberately retain the wall-clock timestamp: a new run still
+        // invalidates an in-flight read when its aggregate values compare equal.
+        await coordinator.start(duration: .continuous)
+        await gate.release()
+        let completion = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+        XCTAssertEqual(completion, .completed)
+    }
+
     func testIOSAllHostsCoordinatorSnapshotCollectionUsesSingleCapturedTopology() async {
         let hostA = HostConfig(id: UUID(), displayName: "Cloudflare", address: "1.1.1.1")
         let originalHostB = HostConfig(id: UUID(), displayName: "Gateway", address: "192.168.1.1")
@@ -5598,6 +5915,7 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
     private let firstStopGate: IOSAllHostsFirstStopGate?
     private let snapshotGate: IOSAllHostsFirstSnapshotGate?
     private let snapshotOrderGate: IOSAllHostsSnapshotOrderGate?
+    private let includesSessionState: Bool
     private var nextControllerToken = 0
     private var runningByControllerToken: [Int: Bool] = [:]
     private(set) var createdHostIDs: [UUID] = []
@@ -5612,6 +5930,8 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
     private(set) var events: [IOSAllHostsControllerEvent] = []
     private(set) var receivedEnrichedLocations: [SampleLocation?] = []
     private var snapshotSamples: [UUID: [PingResult]] = [:]
+    private var snapshotSessions: [UUID: MonitorSessionState] = [:]
+    private(set) var snapshotCount = 0
 
     init(
         statuses: [UUID: HealthStatus] = [:],
@@ -5620,7 +5940,8 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
         stopGate: IOSAllHostsStopGate? = nil,
         firstStopGate: IOSAllHostsFirstStopGate? = nil,
         snapshotGate: IOSAllHostsFirstSnapshotGate? = nil,
-        snapshotOrderGate: IOSAllHostsSnapshotOrderGate? = nil
+        snapshotOrderGate: IOSAllHostsSnapshotOrderGate? = nil,
+        includesSessionState: Bool = false
     ) {
         self.statuses = statuses
         self.snapshotHosts = snapshotHosts
@@ -5629,6 +5950,7 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
         self.firstStopGate = firstStopGate
         self.snapshotGate = snapshotGate
         self.snapshotOrderGate = snapshotOrderGate
+        self.includesSessionState = includesSessionState
     }
 
     func makeController(
@@ -5655,6 +5977,9 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
 
     func recordStart(hostID: UUID, controllerToken: Int, duration: MonitorSessionDuration, at date: Date) async {
         snapshotSamples[hostID] = []
+        if includesSessionState {
+            snapshotSessions[hostID] = MonitorSessionState(hostID: hostID, duration: duration, startedAt: date)
+        }
         startedHostIDs.append(hostID)
         startedDurations.append(duration)
         startRecords.append(IOSAllHostsStartRecord(hostID: hostID, duration: duration, date: date))
@@ -5693,7 +6018,9 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
     }
 
     func snapshot(for host: HostConfig) async -> LiveMonitorSessionSnapshot {
+        snapshotCount += 1
         let samples = snapshotSamples[host.id, default: []]
+        let session = snapshotSessions[host.id]
         if await snapshotGate?.recordSnapshot() == true {
             await snapshotGate?.waitForRelease()
         }
@@ -5702,12 +6029,15 @@ private actor RecordingIOSAllHostsControllerFactory: PingScopeIOSMultiHostSessio
         let snapshotHost = snapshotHosts[host.id] ?? host
         var health = HostHealth(hostID: snapshotHost.id, thresholds: snapshotHost.thresholds)
         health.status = statuses[host.id] ?? .noData
+        if includesSessionState {
+            health.latestResult = samples.max { $0.timestamp < $1.timestamp }
+        }
         await snapshotOrderGate?.recordCompletion(hostID: host.id)
         var series = SampleSeries(hostID: snapshotHost.id)
         for sample in samples {
             series.append(sample)
         }
-        return LiveMonitorSessionSnapshot(host: snapshotHost, session: nil, health: health, series: series)
+        return LiveMonitorSessionSnapshot(host: snapshotHost, session: session, health: health, series: series)
     }
 }
 
@@ -5818,6 +6148,15 @@ private actor IOSAllHostsStartGate {
         }
     }
 
+    func waitForStart(timeout: Duration) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while !startRecorded {
+            guard clock.now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     func waitForRelease() async {
         while !released {
             await withCheckedContinuation { continuation in
@@ -5892,6 +6231,15 @@ private actor IOSAllHostsFirstSnapshotGate {
             await withCheckedContinuation { continuation in
                 firstSnapshotWaiters.append(continuation)
             }
+        }
+    }
+
+    func waitForFirstSnapshot(timeout: Duration) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while snapshotCount == 0 {
+            guard clock.now < deadline else { throw IOSHistoryCommitWaitError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 

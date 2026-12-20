@@ -318,7 +318,8 @@ public actor LiveMonitorSessionController {
 
     func historyWriterDiagnosticsForTesting() async -> (
         pendingCount: Int,
-        consecutiveFailureCount: Int
+        consecutiveFailureCount: Int,
+        activeForcedFlushWaiterCount: Int
     )? {
         await historyWriter?.diagnosticsForTesting()
     }
@@ -377,7 +378,7 @@ public actor LiveMonitorSessionController {
         idleBackoff: ProbeIdleBackoffTracker
     ) async -> ProbeLoopStep? {
         guard generation == loopGeneration else { return nil }
-        guard host.isEnabled else {
+        guard host.isEnabled, host.hasSupportedMethod else {
             finish(reason: .completed, at: now())
             return nil
         }
@@ -448,6 +449,7 @@ private actor LiveHistoryWriteBuffer {
     private var forcedDrain: AsyncFirstResult<Bool>?
     private var consecutiveFailureCount = 0
     private var lastFailureLogAt: Date?
+    private var activeForcedFlushWaiterCount = 0
 
     init(
         store: any PingHistoryStore,
@@ -479,6 +481,8 @@ private actor LiveHistoryWriteBuffer {
         // Only the completion observer and deadline are cancelled; the
         // durable write continues and is never duplicated.
         let completion = startForcedDrain()
+        activeForcedFlushWaiterCount += 1
+        defer { activeForcedFlushWaiterCount -= 1 }
         let race = AsyncFirstResult<Bool>()
         let observer = Task { await race.finish((try? await completion.value()) ?? false) }
         let deadline = Task {
@@ -518,8 +522,8 @@ private actor LiveHistoryWriteBuffer {
         return completion
     }
 
-    func diagnosticsForTesting() -> (pendingCount: Int, consecutiveFailureCount: Int) {
-        (pending.count, consecutiveFailureCount)
+    func diagnosticsForTesting() -> (pendingCount: Int, consecutiveFailureCount: Int, activeForcedFlushWaiterCount: Int) {
+        (pending.count, consecutiveFailureCount, activeForcedFlushWaiterCount)
     }
 
     private func scheduleDelayedFlush() {

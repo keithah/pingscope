@@ -131,7 +131,8 @@ if [[ -f "$LOG_PATH" ]]; then
   cp "$LOG_PATH" "$PINGSCOPE_SMOKE_LOG_BACKUP"
 fi
 restore_smoke_state() {
-  restore_pingscope_defaults
+  local defaults_status=0
+  restore_pingscope_defaults || defaults_status=$?
   if [[ -n "${PINGSCOPE_SMOKE_LOG_BACKUP:-}" ]]; then
     # Stop the app first: its open debug-log handle seeks only on open, so
     # copying the backup over a file it holds open lets the next write
@@ -145,18 +146,21 @@ restore_smoke_state() {
     done
     if pgrep -x PingScope >/dev/null 2>&1; then
       echo "WARN: PingScope still running; debug-log restore skipped; backup kept at ${PINGSCOPE_SMOKE_LOG_BACKUP}" >&2
-      return 0
+      return 1
     fi
     # The first defaults restore may have timed out before this stop succeeded.
-    restore_pingscope_defaults
+    defaults_status=0
+    restore_pingscope_defaults || defaults_status=$?
     if cp "$PINGSCOPE_SMOKE_LOG_BACKUP" "$LOG_PATH" 2>/dev/null; then
       rm -f "$PINGSCOPE_SMOKE_LOG_BACKUP"
     else
       echo "WARN: debug-log restore failed; backup kept at ${PINGSCOPE_SMOKE_LOG_BACKUP}" >&2
+      return 1
     fi
   fi
+  return "$defaults_status"
 }
-trap restore_smoke_state EXIT
+trap 'run_pingscope_exit_cleanup restore_smoke_state' EXIT
 
 rm -f "$LOG_PATH"
 pkill -x PingScope 2>/dev/null || true

@@ -41,6 +41,29 @@ enum CloudSyncBoundaryError: Error, Equatable {
     case unconfirmedDeletions
 }
 
+struct CloudSyncStartupState {
+    private var hasCompleted = false
+    private var remoteApplyFailedDuringStartup = false
+
+    mutating func reset() {
+        hasCompleted = false
+        remoteApplyFailedDuringStartup = false
+    }
+
+    mutating func complete() throws {
+        guard !remoteApplyFailedDuringStartup else { throw CloudSyncBoundaryError.remoteApplyFailed }
+        hasCompleted = true
+    }
+
+    mutating func remoteApplyFailureNeedsRecovery() -> Bool {
+        guard !hasCompleted else { return true }
+        // This callback and complete() run on the boundary actor. Retain a
+        // failure arriving after its final awaited delegate failure check.
+        remoteApplyFailedDuringStartup = true
+        return false
+    }
+}
+
 struct CloudKitEngineHandle: Hashable, Sendable {
     fileprivate let id: UUID
 
@@ -403,7 +426,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
     private var isHandlingAccountChange = false
     private var hasPendingAccountChange = false
-    private var hasCompletedStartup = false
+    private var startupState = CloudSyncStartupState()
     private var remoteApplyRecoveryTask: Task<Void, Never>?
 
     public init(
@@ -463,7 +486,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
 
     public func start() async throws {
         guard engineHandle == nil else { return }
-        hasCompletedStartup = false
+        startupState.reset()
         try engineHost.prepareResources()
         resourcesInitialized = true
         let delegate = ensureDelegate()
@@ -505,20 +528,10 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
                 throw CloudSyncBoundaryError.remoteApplyFailed
             }
             guard self.engineHandle == engineHandle, await delegate.isActive() else {
-                // Startup aborted (account change retired the delegate):
-                // release the engine instead of orphaning it in the host
-                // with automaticallySync on and an inactive delegate
-                // silently dropping every fetched record.
-                await engineHost.cancelOperations(on: engineHandle)
-                engineHost.releaseEngine(engineHandle)
-                // Only clear/deactivate if this engine is still current: a
-                // newer start() may have installed its own handle (and
-                // re-activated the shared delegate) while we suspended.
-                if self.engineHandle == engineHandle {
-                    self.engineHandle = nil
-                    await delegate.setActive(false)
-                }
-                return
+                // Account change or a fetched apply failure can retire the
+                // delegate after the failure read above. Reuse failure
+                // cleanup; an aborted startup must never report success.
+                throw CloudSyncBoundaryError.inactive
             }
             DebugLog.write("CloudKit engine startup fetching changes")
             try await engineHost.fetchChanges(on: engineHandle)
@@ -528,16 +541,18 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             guard self.engineHandle == engineHandle, await delegate.isActive() else {
                 throw CloudSyncBoundaryError.inactive
             }
-            hasCompletedStartup = true
+            try startupState.complete()
             DebugLog.write("CloudKit engine startup finished fetching changes")
         } catch {
             DebugLog.write("CloudKit engine startup failed: \(cloudSyncErrorSummary(error))")
             await engineHost.cancelOperations(on: engineHandle)
             engineHost.releaseEngine(engineHandle)
-            // A newer start() may have installed its own handle while this
-            // startup was suspended; only clear/deactivate if still ours.
-            if self.engineHandle == engineHandle {
+            // Retire this activation before suspending so a retry cannot
+            // reuse its delegate and accept a delayed failure callback.
+            // A newer startup may already own a different handle/delegate.
+            if self.engineHandle == engineHandle, self.delegate === delegate {
                 self.engineHandle = nil
+                self.delegate = nil
                 await delegate.setActive(false)
             }
             throw error
@@ -545,7 +560,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     }
 
     public func stop() async {
-        hasCompletedStartup = false
+        startupState.reset()
         remoteApplyRecoveryTask?.cancel()
         remoteApplyRecoveryTask = nil
         guard resourcesInitialized || subscriptionTeardownPending else { return }
@@ -666,7 +681,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
                 Task.detached { await self?.accountDidChange() }
             },
             onRemoteApplyFailure: { [weak self] source in
-                Task.detached { await self?.scheduleRemoteApplyRecovery(from: source) }
+                Task.detached { await self?.handleRemoteApplyFailure(from: source) }
             },
             cancelSyncEngine: cancelSyncEngine
         )
@@ -674,13 +689,13 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         return delegate
     }
 
-    private func scheduleRemoteApplyRecovery(from source: PingScopeCKSyncEngineDelegate) {
-        guard delegate === source, hasCompletedStartup,
+    func handleRemoteApplyFailure(from source: PingScopeCKSyncEngineDelegate) {
+        guard delegate === source, startupState.remoteApplyFailureNeedsRecovery(),
               accountChangeHandler != nil, remoteApplyRecoveryTask == nil else { return }
         // Startup failures already surface through start(). A runtime failure
         // gets one deferred recovery; if its new startup also fails, the
         // coordinator reports that failure instead of creating a retry loop.
-        hasCompletedStartup = false
+        startupState.reset()
         remoteApplyRecoveryTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             await self?.recoverAfterRemoteApplyFailure(from: source)
@@ -1028,6 +1043,16 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         }
     }
 
+    func handleFetchedRecordZoneChanges(
+        records: [CKRecord],
+        deletions: [CloudSyncRemoteDeletion],
+        cancelOperations: @escaping @Sendable () async -> Void
+    ) async {
+        if !(await applyRemoteChanges(records: records, deletions: deletions)) {
+            await state.scheduleCancellation(operation: cancelOperations)
+        }
+    }
+
     func setActive(_ active: Bool) async { await state.setActive(active) }
     func awaitDeferredCancellation() async -> Bool {
         await state.deactivateAndAwaitDeferredCancellation()
@@ -1096,10 +1121,8 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
             let deletions = changes.deletions.map {
                 CloudSyncRemoteDeletion(recordID: $0.recordID, recordType: $0.recordType)
             }
-            if !(await applyRemoteChanges(records: records, deletions: deletions)) {
-                await state.scheduleCancellation(operation: { [cancelSyncEngine] in
-                    await cancelSyncEngine(syncEngine)
-                })
+            await handleFetchedRecordZoneChanges(records: records, deletions: deletions) { [cancelSyncEngine] in
+                await cancelSyncEngine(syncEngine)
             }
         case let .sentRecordZoneChanges(changes):
             await state.recordSaveResults(

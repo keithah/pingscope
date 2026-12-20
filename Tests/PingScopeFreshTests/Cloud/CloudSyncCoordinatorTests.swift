@@ -1505,6 +1505,35 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await coordinator.setEnabled(false)
     }
 
+    func testInactiveDelegateDuringStartupSendReportsFailedActivation() async throws {
+        let fixture = makeRealBoundaryFixture()
+        fixture.host.setSendHook { delegate in
+            // Exercise the inactive branch independently of the preceding
+            // apply-failure read. Native event timing is not driven here.
+            await delegate.setActive(false)
+        }
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: fixture.boundary)
+        let stateKey = fixture.stateKey
+        addTeardownBlock {
+            let stopped = await TimeoutRace.run(.seconds(3)) { await coordinator.setEnabled(false) }
+            guard case .success = stopped else { return XCTFail("coordinator cleanup must finish") }
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            UserDefaults.standard.removeObject(forKey: stateKey + ".SubscriptionMayExist")
+        }
+
+        let activated = await TimeoutRace.run(.seconds(3)) { await coordinator.setEnabled(true) }
+        guard case .success = activated else { return XCTFail("aborted startup must finish") }
+
+        let status = await coordinator.status
+        let activeHandles = await fixture.host.activeHandleCount()
+        let events = await fixture.host.events()
+        XCTAssertEqual(status, .failed("inactive"), "an aborted startup must not report idle without an engine")
+        XCTAssertEqual(activeHandles, 0)
+        XCTAssertFalse(events.contains(.fetchChanges))
+        XCTAssertEqual(events.filter { $0 == .cancel }.count, 1)
+        XCTAssertEqual(events.filter { $0 == .release }.count, 1)
+    }
+
     func testSubscriptionOwnershipSurvivesRelaunchAndFailedEngineConstruction() async throws {
         let stateKey = "CloudSyncSubscriptionOwnership.\(UUID().uuidString)"
         defer {

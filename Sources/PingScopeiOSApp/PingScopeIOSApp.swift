@@ -2078,7 +2078,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     private func refreshAllHostsSnapshot() async {
-        let snapshots = await multiHostCoordinator.orderedSnapshots()
+        guard let widgetInput = await multiHostCoordinator.widgetSnapshotInput() else { return }
+        let snapshots = widgetInput.snapshots
         // A scope switch may have landed while we were suspended; stale
         // all-hosts data must not overwrite the focused presentation.
         guard hostScope == .allHosts else { return }
@@ -2100,11 +2101,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
         }
         // The widget must keep updating in All Hosts scope too; without this the
         // app-group snapshot freezes at the moment of the scope switch.
-        // Fetch and install the session BEFORE publishing so the widget's
-        // monitoring flag reflects the current session rather than the
-        // previous one.
+        // Install the session captured with these rows before publishing. The
+        // queued writer revalidates their run and controller identities.
         guard hostScope == .allHosts else { return }
-        if let session = await multiHostCoordinator.session() {
+        if let session = widgetInput.session {
             guard hostScope == .allHosts else { return }
             let latestResult = snapshots.compactMap(\.health.latestResult).max { lhs, rhs in
                 lhs.timestamp < rhs.timestamp
@@ -2122,7 +2122,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             allHostsSession = nil
         }
         guard hostScope == .allHosts else { return }
-        await publishWidgetSnapshot(allHostsSnapshots: snapshots)
+        await publishWidgetSnapshot(allHostsInput: widgetInput)
     }
 
     private func refreshHistory(force: Bool = false) async {
@@ -2273,13 +2273,13 @@ private final class PingScopeIOSAppModel: ObservableObject {
         )
     }
 
-    private func publishWidgetSnapshot(allHostsSnapshots: [LiveMonitorSessionSnapshot]? = nil) async {
+    private func publishWidgetSnapshot(allHostsInput: PingScopeIOSMultiHostWidgetInput? = nil) async {
         let previous = widgetSnapshotPublishTask
         let token = UUID()
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self else { return }
-            await self.performWidgetSnapshotPublish(allHostsSnapshots: allHostsSnapshots)
+            await self.performWidgetSnapshotPublish(allHostsInput: allHostsInput)
         }
         widgetSnapshotPublishToken = token
         widgetSnapshotPublishTask = task
@@ -2289,21 +2289,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
         }
     }
 
-    private func performWidgetSnapshotPublish(allHostsSnapshots: [LiveMonitorSessionSnapshot]? = nil) async {
-        let generatedAt = Date()
+    private func performWidgetSnapshotPublish(allHostsInput: PingScopeIOSMultiHostWidgetInput? = nil) async {
         let scopeAtEntry = hostScope
         let liveSnapshots: [LiveMonitorSessionSnapshot]
         let currentAllHostsSession: PingScopeIOSMultiHostSessionState?
         if scopeAtEntry == .allHosts {
-            if let allHostsSnapshots {
-                liveSnapshots = allHostsSnapshots
-            } else {
-                liveSnapshots = await multiHostCoordinator.orderedSnapshots()
-            }
-            // Read aggregate state when this queued write executes. A Start
-            // may already have installed a new coordinator run while the
-            // app's cached presentation still describes the previous one.
-            currentAllHostsSession = await multiHostCoordinator.session()
+            guard let input = await multiHostCoordinator.widgetSnapshotInput(reusing: allHostsInput) else { return }
+            liveSnapshots = input.snapshots
+            currentAllHostsSession = input.session
         } else {
             liveSnapshots = [snapshot]
             currentAllHostsSession = nil
@@ -2312,6 +2305,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
         // snapshot (all-host rows paired with focused scope, or vice versa);
         // the next publish for the new scope will run instead.
         guard hostScope == scopeAtEntry else { return }
+        let generatedAt = Date()
         var widgetSnapshot = makeWidgetSnapshot(
             liveSnapshots: liveSnapshots,
             allHostsSession: currentAllHostsSession,

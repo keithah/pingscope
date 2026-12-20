@@ -83,13 +83,15 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             return hosts.isEmpty ? persistedFallbackHosts() ?? [] : hosts
         }
         guard loaded.source == .missing else { return persistedFallbackHosts() ?? [] }
-        guard migratesFromStandard else { return [] }
+        guard migratesFromStandard else { return recordedLegacySeedState()?.hosts ?? [] }
         let legacy = UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load()
         if let state = legacy.state {
             let hosts = HostConfig.sanitizedHosts(state.hosts)
             return hosts.isEmpty ? persistedFallbackHosts() ?? [] : hosts
         }
-        return legacy.source == .unreadable ? persistedFallbackHosts() ?? [] : []
+        return legacy.source == .unreadable
+            ? persistedFallbackHosts() ?? []
+            : recordedLegacySeedState()?.hosts ?? []
     }
 
     public func load() -> PingScopeIOSHostState {
@@ -203,6 +205,13 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         return nil
     }
 
+    private func recordedLegacySeedState() -> SharedHostStoreState? {
+        guard let data = defaults.data(forKey: Self.legacyBackupSeedKey),
+              let seed = try? SharedHostStoreCodec.decode(data),
+              !HostConfig.sanitizedHosts(seed.hosts).isEmpty else { return nil }
+        return Self.sanitizedSharedState(seed)
+    }
+
     private func loadHosts() -> (hosts: [HostConfig], primaryHostID: UUID?, selectedHostID: UUID?) {
         let loaded = sharedStore.load()
         if loaded.source == .missing, let legacyState = currentLegacyState() {
@@ -251,15 +260,11 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
                 }
                 return (hosts, nil, nil)
             }
-            var seed = SharedHostStoreState(hosts: defaultHosts, selectedHostID: defaultHosts.first?.id)
-            if let data = defaults.data(forKey: Self.legacyBackupSeedKey),
-               let recordedSeed = try? SharedHostStoreCodec.decode(data),
-               !HostConfig.sanitizedHosts(recordedSeed.hosts).isEmpty {
-                // The original legacy keys may disappear before the stashed
-                // backup becomes readable. Preserve its recorded fallback
-                // identity so a later recovery still recognizes this seed.
-                seed = Self.sanitizedSharedState(recordedSeed)
-            }
+            // The original legacy keys may disappear before the stashed
+            // backup becomes readable. Keep the same saved identity that
+            // read-only intent resolution exposes during this recovery.
+            let seed = recordedLegacySeedState()
+                ?? SharedHostStoreState(hosts: defaultHosts, selectedHostID: defaultHosts.first?.id)
             do {
                 try sharedStore.save(seed)
             } catch {

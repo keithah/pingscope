@@ -155,6 +155,6 @@ struct BroadOutageAlertCoordinator {
     }
 
     private static func alertableHostIDs(_ hosts: [HostConfig]) -> Set<UUID> {
-        Set(hosts.filter { $0.isEnabled && $0.notifications != .muted }.map(\.id))
+        Set(hosts.filter { $0.isEnabled && $0.hasSupportedMethod && $0.notifications != .muted }.map(\.id))
     }
 }

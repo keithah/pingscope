@@ -28,7 +28,7 @@ echo
 echo "== Widget bundle/shared data =="
 source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
 snapshot_pingscope_defaults
-trap restore_pingscope_defaults EXIT
+trap 'run_pingscope_exit_cleanup restore_pingscope_defaults' EXIT
 defaults write com.hadm.PingScope widgetsEnabled -bool true
 pkill -x PingScope 2>/dev/null || true
 open "${APP_PATH}"

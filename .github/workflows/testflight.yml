@@ -42,8 +42,8 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
-          printf '%s' "$ASC_PRIVATE_KEY" | base64 -d > $RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8
-          chmod 600 $RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8
+          printf '%s' "$ASC_PRIVATE_KEY" | base64 -d > "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
 
       - name: Build and Archive
         env:
@@ -56,7 +56,7 @@ jobs:
             -archivePath $RUNNER_TEMP/PingScope.xcarchive \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            -authenticationKeyPath $RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8" \
             -allowProvisioningUpdates
 
       - name: Export for App Store
@@ -89,20 +89,15 @@ jobs:
             -exportOptionsPlist $RUNNER_TEMP/ExportOptions.plist \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            -authenticationKeyPath $RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8" \
             -allowProvisioningUpdates
 
       - name: Upload to TestFlight
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          API_PRIVATE_KEYS_DIR: ${{ runner.temp }}
         run: |
-          mkdir -p ~/.private_keys
-          trap 'rm -f ~/.private_keys/AuthKey_${ASC_KEY_ID}.p8' EXIT
-          printf '%s' "$ASC_PRIVATE_KEY" | base64 -d > ~/.private_keys/AuthKey_${ASC_KEY_ID}.p8
-          chmod 600 ~/.private_keys/AuthKey_${ASC_KEY_ID}.p8
-
           xcrun altool --upload-app \
             --type macos \
             --file $RUNNER_TEMP/export/PingScope.pkg \
@@ -113,4 +108,4 @@ jobs:
         if: always()
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-        run: rm -f $RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8 ~/.private_keys/AuthKey_${ASC_KEY_ID}.p8
+        run: rm -f "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"

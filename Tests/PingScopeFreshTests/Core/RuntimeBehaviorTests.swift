@@ -1104,7 +1104,14 @@ final class RuntimeBehaviorTests: XCTestCase {
             await runtime.stop()
         }
         try await historyStore.waitUntilDeletionStarts()
-        await runtime.stopMeasurements()
+        let stopStarted = expectation(description: "measurement stop enters the reset owner")
+        let stopFinished = expectation(description: "deferred measurement stop finishes")
+        let stopTask = Task {
+            await stopRuntime(runtime, started: stopStarted, measurementsOnly: true)
+            stopFinished.fulfill()
+        }
+        defer { stopTask.cancel() }
+        await fulfillment(of: [stopStarted], timeout: 1)
         let secondCall = SchedulerCallState()
         let secondReset = Task {
             await runtime.reset()
@@ -1120,7 +1127,7 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(measurementsDuringDeletion, 0)
 
         await historyStore.releaseDeletions()
-        await fulfillment(of: [firstFinished, secondFinished], timeout: 1)
+        await fulfillment(of: [firstFinished, secondFinished, stopFinished], timeout: 1)
         for _ in 0..<100 { await Task.yield() }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
@@ -1130,6 +1137,14 @@ final class RuntimeBehaviorTests: XCTestCase {
     }
 
     func testOverlappingRuntimeResetsApplyLatestExplicitStartAfterDeletion() async throws {
+        try await assertOverlappingResetsApplyLatestStart(measurementsOnly: false)
+    }
+
+    func testOverlappingRuntimeResetsApplyLatestExplicitStartAfterMeasurementStop() async throws {
+        try await assertOverlappingResetsApplyLatestStart(measurementsOnly: true)
+    }
+
+    private func assertOverlappingResetsApplyLatestStart(measurementsOnly: Bool) async throws {
         let historyStore = SuspendedResetHistoryStore()
         let probeFactory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
         let runtime = PingRuntime(
@@ -1151,7 +1166,7 @@ final class RuntimeBehaviorTests: XCTestCase {
         let stopStarted = expectation(description: "stop enters the reset owner")
         let stopFinished = expectation(description: "deferred stop finishes")
         let stopTask = Task {
-            await stopRuntime(runtime, started: stopStarted)
+            await stopRuntime(runtime, started: stopStarted, measurementsOnly: measurementsOnly)
             stopFinished.fulfill()
         }
         defer { stopTask.cancel() }
@@ -1174,6 +1189,67 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(deletionCount, 1)
         XCTAssertGreaterThan(measurementsAfterReset, 0, "the latest explicit start must win over the earlier stop")
         await runtime.stop()
+    }
+
+    func testRuntimeStopMeasurementsDuringResetJoinsProbeCleanupAndDeletion() async throws {
+        let host = HostConfig(displayName: "Example", address: "example.com", interval: .seconds(60))
+        let probeStarted = expectation(description: "probe starts before reset")
+        let cancellationStarted = expectation(description: "reset cancels the active probe")
+        let cleanupGate = ResetProbeCleanupGate()
+        let cleanupFinished = SchedulerCallState()
+        let historyStore = SuspendedResetHistoryStore()
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [host]),
+            scheduler: MeasurementScheduler(probeFactory: ResetJoinProbeFactory(
+                started: probeStarted, cancellationStarted: cancellationStarted,
+                cleanupGate: cleanupGate, cleanupFinished: cleanupFinished
+            )),
+            historyStore: historyStore
+        )
+        addTeardownBlock {
+            await cleanupGate.release()
+            await historyStore.releaseDeletions()
+            let finished = XCTestExpectation(description: "measurement-stop cleanup finishes")
+            let cleanup = Task {
+                await runtime.stop()
+                finished.fulfill()
+            }
+            let result = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+            XCTAssertEqual(result, .completed, "released reset gates must permit teardown")
+            cleanup.cancel()
+        }
+        await runtime.start()
+        await fulfillment(of: [probeStarted], timeout: 1)
+        let resetFinished = expectation(description: "reset owner finishes")
+        let resetTask = Task {
+            await runtime.reset()
+            resetFinished.fulfill()
+        }
+        defer { resetTask.cancel() }
+        await fulfillment(of: [cancellationStarted], timeout: 1)
+        let stopStarted = expectation(description: "measurement stop enters the reset owner")
+        let stopFinished = expectation(description: "measurement stop joins the reset owner")
+        let prematureStop = expectation(description: "measurement stop cannot outlive active cleanup")
+        prematureStop.isInverted = true
+        let stopCall = SchedulerCallState()
+        let stopTask = Task {
+            await stopRuntime(runtime, started: stopStarted, measurementsOnly: true)
+            let joinedCleanup = await cleanupFinished.didReturn
+            if !joinedCleanup { prematureStop.fulfill() }
+            XCTAssertTrue(joinedCleanup, "awaiting measurement stop must join the existing probe's cleanup")
+            await stopCall.recordReturn()
+            stopFinished.fulfill()
+        }
+        defer { stopTask.cancel() }
+        await fulfillment(of: [stopStarted], timeout: 1)
+        await fulfillment(of: [prematureStop], timeout: 0.1)
+
+        await cleanupGate.release()
+        try await historyStore.waitUntilDeletionStarts()
+        let returnedDuringDeletion = await stopCall.didReturn
+        XCTAssertFalse(returnedDuringDeletion, "measurement stop must also join the reset's deferred handoff")
+        await historyStore.releaseDeletions()
+        await fulfillment(of: [resetFinished, stopFinished], timeout: 1)
     }
 
     func testRuntimeStopDuringResetWaitsForDeletionAndFinalHistoryFlush() async throws {
@@ -1980,11 +2056,67 @@ private actor SchedulerCallState {
     }
 }
 
-private func stopRuntime(_ runtime: isolated PingRuntime, started: XCTestExpectation) async {
+private func stopRuntime(
+    _ runtime: isolated PingRuntime,
+    started: XCTestExpectation,
+    measurementsOnly: Bool = false
+) async {
     // The signal and stop's synchronous prefix run on the same actor, so a
     // later lifecycle call cannot overtake the deferred stop request.
     started.fulfill()
-    await runtime.stop()
+    if measurementsOnly {
+        await runtime.stopMeasurements()
+    } else {
+        await runtime.stop()
+    }
+}
+
+private actor ResetProbeCleanupGate {
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
+    }
+}
+
+private struct ResetJoinProbeFactory: ProbeFactory {
+    let started: XCTestExpectation
+    let cancellationStarted: XCTestExpectation
+    let cleanupGate: ResetProbeCleanupGate
+    let cleanupFinished: SchedulerCallState
+
+    func makeProbe(for method: PingMethod) async -> any PingProbe {
+        ResetJoinProbe(
+            started: started, cancellationStarted: cancellationStarted,
+            cleanupGate: cleanupGate, cleanupFinished: cleanupFinished
+        )
+    }
+}
+
+private struct ResetJoinProbe: PingProbe {
+    let started: XCTestExpectation
+    let cancellationStarted: XCTestExpectation
+    let cleanupGate: ResetProbeCleanupGate
+    let cleanupFinished: SchedulerCallState
+
+    func measure(_ host: HostConfig) async -> PingResult {
+        started.fulfill()
+        await withTaskCancellationHandler {
+            await cleanupGate.wait()
+        } onCancel: {
+            cancellationStarted.fulfill()
+        }
+        await cleanupFinished.recordReturn()
+        return .failure(hostID: host.id, reason: .cancelled)
+    }
 }
 
 private func runtimeTestUncancellableSleep(for duration: Duration) async {

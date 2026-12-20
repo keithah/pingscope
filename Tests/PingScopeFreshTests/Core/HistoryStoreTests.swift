@@ -486,26 +486,60 @@ final class HistoryStoreTests: XCTestCase {
             func record(_ newIDs: [UUID]) { lock.withLock { ids.append(contentsOf: newIDs) } }
             var recorded: [UUID] { lock.withLock { ids } }
         }
-        let url = temporaryHistoryURL()
-        let hostID = UUID()
-        let host = HostConfig(id: hostID, displayName: "Example", address: "example.com")
-        let base = Date(timeIntervalSince1970: 2_000)
-        let store = SQLiteHistoryStore(url: url, retention: .seconds(60))
-        let recorder = IDRecorder()
-        store.setRetentionPruneHandler { ids in recorder.record(ids) }
+        for shouldMirror in [true, false] {
+            let url = temporaryHistoryURL()
+            let hostID = UUID()
+            let host = HostConfig(id: hostID, displayName: "Example", address: "example.com")
+            let base = Date(timeIntervalSince1970: 2_000)
+            let store = SQLiteHistoryStore(url: url, retention: .seconds(60))
+            let recorder = IDRecorder()
+            let callback = expectation(description: "Append retention reports pruned IDs, mirroring=\(shouldMirror)")
+            store.setRetentionPruneHandler(shouldMirrorDeletions: { shouldMirror }) { ids in
+                recorder.record(ids)
+                callback.fulfill()
+            }
 
-        let old = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: base).withHostMetadata(from: host)
-        await store.append(old)
-        await store.append(.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120)).withHostMetadata(from: host))
+            let old = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: base).withHostMetadata(from: host)
+            await store.append(old)
+            await store.append(.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120)).withHostMetadata(from: host))
 
-        let pending = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
-        XCTAssertTrue(pending.contains(old.id), "the deletion must be durable before its detached callback runs")
+            let pending = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+            XCTAssertEqual(pending, shouldMirror ? [old.id] : [], "only enabled mirroring persists a tombstone")
 
-        // Handler fires detached after commit; poll briefly.
-        for _ in 0..<50 where recorder.recorded.isEmpty {
-            try await Task.sleep(for: .milliseconds(20))
+            await fulfillment(of: [callback], timeout: 2)
+            XCTAssertEqual(recorder.recorded, [old.id], "append callbacks retain IDs even when mirroring is disabled")
         }
-        XCTAssertEqual(recorder.recorded, [old.id])
+    }
+
+    func testExplicitRetentionPrunePreservesMirroringPolicyAndTransactionRollback() async throws {
+        for shouldMirror in [false, true] {
+            let url = temporaryHistoryURL()
+            let host = HostConfig(displayName: "Example", address: "example.com")
+            let base = Date(timeIntervalSince1970: 2_000)
+            let expired = PingResult.success(hostID: host.id, latency: .milliseconds(10), timestamp: base)
+                .withHostMetadata(from: host)
+            let retained = PingResult.success(hostID: host.id, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120))
+                .withHostMetadata(from: host)
+            let store = SQLiteHistoryStore(url: url)
+            store.setRetentionPruneHandler(shouldMirrorDeletions: { shouldMirror }) { _ in }
+            try await store.upsertRemoteSamples([expired, retained])
+            try installFailingHistoryPruneTrigger(url: url)
+
+            await store.prune(olderThan: base.addingTimeInterval(60))
+
+            let afterFailure = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+            let pendingAfterFailure = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+            XCTAssertEqual(Set(afterFailure.map(\.id)), [expired.id, retained.id])
+            XCTAssertTrue(pendingAfterFailure.isEmpty, "a failed delete must roll back its mirroring tombstone")
+
+            try removeFailingHistoryPruneTrigger(url: url)
+            await store.prune(olderThan: base.addingTimeInterval(60))
+
+            let afterSuccess = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+            let pendingAfterSuccess = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+            XCTAssertEqual(afterSuccess.map(\.id), [retained.id])
+            XCTAssertEqual(pendingAfterSuccess, shouldMirror ? [expired.id] : [])
+        }
     }
 
     func testLocalBatchRetentionPrunePreservesBackfilledRowsInsertedInSameBatch() async throws {

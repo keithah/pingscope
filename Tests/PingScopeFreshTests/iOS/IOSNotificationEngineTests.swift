@@ -302,6 +302,34 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertFalse(requests.contains { $0.title == "Network changed" })
     }
 
+    func testUnsupportedHostsDoNotDelayInternetLossOrScheduleTransitions() async throws {
+        let first = makeHost(name: "First")
+        let second = makeHost(name: "Second")
+        let template = makeHost(name: "Future protocol")
+        var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(template)) as? [String: Any])
+        encoded["method"] = "future-datagram-v2"
+        let unsupported = try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: encoded))
+        let center = RecordingIOSNotificationCenter(authorization: .authorized)
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(alertTypes: [.internetLoss]),
+            hosts: [first, unsupported, second], includesAllHosts: true
+        )
+        let date = Date(timeIntervalSince1970: 2_400)
+        await engine.ingest(failure(host: first, at: date), previousStatus: .healthy, currentStatus: .down)
+        await engine.ingest(failure(host: second, at: date), previousStatus: .healthy, currentStatus: .down)
+        let requests = await center.requests()
+        XCTAssertEqual(requests.map(\.title), ["Internet connection lost"],
+                       "an unmeasurable host must not block the supported hosts' aggregate outage")
+
+        let focusedCenter = RecordingIOSNotificationCenter(authorization: .authorized)
+        let focusedEngine = PingScopeIOSNotificationEngine(
+            center: focusedCenter, rules: NotificationRuleSet(alertTypes: [.hostDown]), hosts: [unsupported]
+        )
+        await focusedEngine.ingest(failure(host: unsupported, at: date), previousStatus: .healthy, currentStatus: .down)
+        let focusedRequests = await focusedCenter.requests()
+        XCTAssertTrue(focusedRequests.isEmpty, "a supplied result cannot bypass unsupported-method eligibility")
+    }
+
     func testStartingAReconfiguredAllHostsScopeDoesNotReuseStaleResultsForInternetLoss() async {
         let center = RecordingIOSNotificationCenter(authorization: .authorized)
         let first = makeHost(id: UUID(), name: "First")
@@ -433,6 +461,64 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(attempts, 1, "the in-flight key must dedupe overlapping schedules")
         let recorded = await center.recordedRequests()
         XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
+    }
+
+    func testHighLatencyDeliveryPreservesSamplesArrivingDuringSchedule() async throws {
+        for resetsStreak in [false, true] {
+            let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+            let host = makeHost()
+            let engine = PingScopeIOSNotificationEngine(
+                center: center,
+                rules: NotificationRuleSet(
+                    cooldown: .zero, alertTypes: [.highLatency],
+                    latencyThreshold: .milliseconds(100), highLatencyConsecutiveSamples: 3
+                ),
+                hosts: [host]
+            )
+            let start = Date(timeIntervalSince1970: 4_150)
+            func result(_ offset: TimeInterval, slow: Bool = true) -> PingResult {
+                .success(
+                    hostID: host.id, latency: .milliseconds(slow ? 500 : 10),
+                    timestamp: start.addingTimeInterval(offset)
+                )
+            }
+            await engine.ingest(result(0), previousStatus: .healthy, currentStatus: .degraded)
+            await engine.ingest(result(1), previousStatus: .degraded, currentStatus: .degraded)
+            let candidateResult = result(2)
+            let finished = XCTestExpectation(description: "Held high-latency schedule finishes")
+            let cleanupFinished = XCTestExpectation(description: "Held schedule finishes after cleanup")
+            let first = Task {
+                await engine.ingest(candidateResult, previousStatus: .degraded, currentStatus: .degraded)
+                finished.fulfill()
+                cleanupFinished.fulfill()
+            }
+            defer { first.cancel() }
+            addTeardownBlock {
+                await center.releaseSchedule()
+                let completion = await XCTWaiter.fulfillment(of: [cleanupFinished], timeout: 1)
+                XCTAssertEqual(completion, .completed)
+            }
+            try await center.waitForScheduleStart()
+            if resetsStreak {
+                await engine.ingest(result(3, slow: false), previousStatus: .degraded, currentStatus: .healthy)
+            }
+            await engine.ingest(result(4), previousStatus: .healthy, currentStatus: .degraded)
+            await center.releaseSchedule()
+            guard await XCTWaiter.fulfillment(of: [finished], timeout: 1) == .completed else {
+                throw ControlledNotificationError.scheduleStartTimedOut
+            }
+
+            await engine.ingest(result(5), previousStatus: .degraded, currentStatus: .degraded)
+            let beforeThreshold = await center.recordedRequests()
+            XCTAssertEqual(beforeThreshold.count, 1, "delivery consumes only its original streak, reset=\(resetsStreak)")
+            await engine.ingest(result(6), previousStatus: .degraded, currentStatus: .degraded)
+            let afterThreshold = await center.recordedRequests()
+            XCTAssertEqual(afterThreshold.map(\.title), ["High latency on Test Host", "High latency on Test Host"],
+                           "the post-candidate sample must survive delivery, reset=\(resetsStreak)")
+            await engine.ingest(result(7), previousStatus: .degraded, currentStatus: .degraded)
+            let afterRearming = await center.recordedRequests()
+            XCTAssertEqual(afterRearming.count, 2, "a committed streak still rearms at zero cooldown")
+        }
     }
 
     func testRemovedAndReaddedHostDoesNotInheritInflightScheduleCooldown() async throws {

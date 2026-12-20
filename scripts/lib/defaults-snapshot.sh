@@ -34,13 +34,13 @@ restore_pingscope_defaults() {
   # Stop first so a pending app write cannot undo the restored defaults.
   if ! stop_pingscope_for_defaults_restore; then
     echo "WARN: PingScope still running; defaults restore skipped; snapshot kept at ${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}" >&2
-    return 0
+    return 1
   fi
   if [[ "${PINGSCOPE_DEFAULTS_SNAPSHOT_OK:-0}" != "1" ]]; then
     if ! defaults delete com.hadm.PingScope 2>/dev/null &&
        defaults read com.hadm.PingScope >/dev/null 2>&1; then
       echo "WARN: defaults domain deletion failed; snapshot kept at ${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}" >&2
-      return 0
+      return 1
     fi
     rm -f "${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}"
     PINGSCOPE_DEFAULTS_SNAPSHOT_FILE=""
@@ -84,5 +84,17 @@ PY
     PINGSCOPE_DEFAULTS_SNAPSHOT_FILE=""
   else
     echo "WARN: defaults restore failed; snapshot kept at ${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}" >&2
+    return 1
   fi
+}
+
+# An EXIT cleanup must fail an otherwise successful run without replacing
+# the original error from a failed capture or validation command.
+run_pingscope_exit_cleanup() {
+  local exit_status=$?
+  trap - EXIT
+  if ! "$@" && [[ "$exit_status" == 0 ]]; then
+    exit_status=1
+  fi
+  exit "$exit_status"
 }

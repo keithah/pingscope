@@ -334,7 +334,7 @@ private final class ProcessBox: @unchecked Sendable {
         guard let parentProcessID = lifetime.unreapedProcessID,
               let rootIdentity = currentProcessIdentity(parentProcessID) else { return }
         // Capture the complete tree before TERM. Once the parent exits its
-        // children are reparented, so a later `pkill -P parent` can no longer
+        // children are reparented, so a later parent-PID lookup can no longer
         // find the survivors that still require escalation.
         let descendants = captureDescendantProcesses(of: parentProcessID, expectedRootIdentity: rootIdentity)
         descendants.reversed().forEach { descendant in
@@ -346,8 +346,8 @@ private final class ProcessBox: @unchecked Sendable {
 
         // During the grace period, keep re-capturing: a child forked after
         // the initial capture (while the parent is still alive to be found
-        // via pgrep -P) must be TERM'd when discovered. Once the parent
-        // exits its children are reparented and pgrep -P can no longer
+        // by direct child-process lookup) must be TERM'd when discovered. Once the parent
+        // exits its children are reparented and the same lookup can no longer
         // find late spawns, so this polling is the only window that works.
         var allDescendants = descendants
         var knownIdentities = Set(descendants.map(\.identity))
@@ -355,7 +355,7 @@ private final class ProcessBox: @unchecked Sendable {
         while ContinuousClock.now < deadline {
             Thread.sleep(forTimeInterval: 0.01)
             // Expected-root check: if the parent exited and its PID was
-            // reused within the grace window, pgrep -P would find the new
+            // reused within the grace window, a parent-PID lookup would find the new
             // process's children — never signal another tree.
             let lateDescendants = captureDescendantProcesses(
                 of: parentProcessID,
@@ -507,7 +507,7 @@ private func currentProcessIdentity(_ processID: pid_t) -> AsyncProcessInstanceI
     )
 }
 
-/// Runs process-management work that may block (pgrep, waitpid, and bounded
+/// Runs process-management work that may block (process lookup, waitpid, and bounded
 /// grace sleeps) on bounded OperationQueue workers instead of Swift's
 /// cooperative executor.
 final class AsyncProcessWorkerPool: @unchecked Sendable {

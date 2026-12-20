@@ -81,11 +81,15 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
     /// Raw values exactly as they appeared in the encoded form when a newer
     /// build used an enum case this build does not know. Nil for every host
     /// this build wrote. Preserved so an older build never overwrites a newer
-    /// build's stored/synced value with its fallback on the next save — the
-    /// coerced value is only for running the host, never for writing back.
+    /// build's stored/synced value with its fallback on the next save. A
+    /// fallback method is only a representation; it must not be measured.
     private var foreignMethodRawValue: String?
     private var foreignTierRawValue: String?
     private var foreignNotificationsRawValue: String?
+
+    /// Whether this version recognizes the encoded method. Platform availability
+    /// remains governed by the probe factory and build flavor.
+    public var hasSupportedMethod: Bool { foreignMethodRawValue == nil }
 
     public init(
         id: UUID = UUID(),
@@ -153,13 +157,13 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
             method = knownMethod
             foreignMethodRawValue = nil
         } else {
-            // Measurement falls back to TCP so the host stays usable, but a
-            // foreign string is never rewritten to `.tcp` on save.
+            // Retain a known representation without executing a different
+            // protocol or rewriting the foreign string to `.tcp` on save.
             method = .tcp
             foreignMethodRawValue = encodedMethod
         }
         port = try container.decodeIfPresent(UInt16.self, forKey: .port)
-        interval = try container.decodeIfPresent(Duration.self, forKey: .interval) ?? .seconds(5)
+        interval = try container.decodeIfPresent(Duration.self, forKey: .interval) ?? .seconds(2)
         timeout = try container.decodeIfPresent(Duration.self, forKey: .timeout) ?? .seconds(2)
         thresholds = try container.decodeIfPresent(LatencyThresholds.self, forKey: .thresholds) ?? .defaults
         isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
@@ -322,6 +326,7 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
     public func hasSameProbeConfiguration(as other: HostConfig) -> Bool {
         address == other.address
             && method == other.method
+            && foreignMethodRawValue == other.foreignMethodRawValue
             && port == other.port
             && interval == other.interval
             && timeout == other.timeout
