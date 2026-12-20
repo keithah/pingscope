@@ -6,6 +6,220 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testCapturedLaterDeletionPageCannotDeleteAnAlreadyRestoredHost() async throws {
+        let cleanupGate = ManualCloudSleeper()
+        defer { cleanupGate.cancelAll() }
+        let history = HostDeletionCleanupHistoryStore(cleanupGate: cleanupGate)
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        await service.setEnabled(true, hosts: [])
+        let ids = (0..<201).map { _ in UUID() }.sorted { $0.uuidString < $1.uuidString }
+        let targetID = try XCTUnwrap(ids.last)
+        let deletionOrder = CloudSyncHostSnapshotOrder()
+        for id in ids {
+            await service.markHostDeletion(id, snapshotOrder: deletionOrder)
+        }
+        let finished = XCTestExpectation(description: "captured host deletion pages finish")
+        let drain = Task {
+            let result = await service.uploadSamples([])
+            finished.fulfill()
+            return result
+        }
+        registerCleanup(for: drain, service: service, gate: cleanupGate)
+        try await cleanupGate.waitForSleepStart()
+        let firstPage = await boundary.deletionBatches()
+        XCTAssertEqual(firstPage, [Array(ids.prefix(200))])
+
+        // The first page has left the wire queue; only its local metadata
+        // cleanup is suspended. Retire page two's D1 and publish its R1 now.
+        await service.deleteHost(id: targetID, snapshotOrder: deletionOrder)
+        let restored = HostConfig(id: targetID, displayName: "Restored target", address: "1.1.1.1")
+        let restoreOrder = CloudSyncHostSnapshotOrder()
+        let modifiedAt = Date()
+        await service.reserveHostEdits([restored], modifiedAt: modifiedAt, snapshotOrder: restoreOrder)
+        let restoredUploaded = await service.uploadHosts([restored], modifiedAt: modifiedAt, snapshotOrder: restoreOrder)
+        XCTAssertTrue(restoredUploaded)
+        let sentHosts = await boundary.hostConfigs()
+        XCTAssertEqual(sentHosts, [restored])
+
+        XCTAssertTrue(cleanupGate.releaseNext())
+        try await waitForCloudCompletion([finished])
+        let drained = await drain.value
+        XCTAssertTrue(drained)
+        let sentDeletions = await boundary.deletionBatches().flatMap { $0 }
+        XCTAssertEqual(sentDeletions.filter { $0 == targetID }.count, 1,
+                       "a captured later page must not delete R1 after D1 has already been acknowledged")
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testRetiredExplicitDeletionCannotRemarkAndDeleteRestoredHost() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        await service.setEnabled(true, hosts: [])
+        let host = HostConfig(displayName: "Restored target", address: "1.1.1.1")
+        let firstDeletionOrder = CloudSyncHostSnapshotOrder()
+        await service.markHostDeletion(host.id, snapshotOrder: firstDeletionOrder)
+        await service.deleteHost(id: host.id, snapshotOrder: firstDeletionOrder)
+        let restoreOrder = CloudSyncHostSnapshotOrder()
+        let modifiedAt = Date()
+        await service.reserveHostEdits([host], modifiedAt: modifiedAt, snapshotOrder: restoreOrder)
+        let uploaded = await service.uploadHosts([host], modifiedAt: modifiedAt, snapshotOrder: restoreOrder)
+        XCTAssertTrue(uploaded)
+
+        await service.deleteHost(id: host.id, snapshotOrder: firstDeletionOrder)
+
+        let afterOldCall = await boundary.deletionBatches()
+        XCTAssertEqual(afterOldCall, [[host.id]], "an old explicit D1 cannot recreate a retired tombstone and send again")
+        let nextDeletionOrder = CloudSyncHostSnapshotOrder()
+        await service.markHostDeletion(host.id, snapshotOrder: nextDeletionOrder)
+        await service.deleteHost(id: host.id, snapshotOrder: nextDeletionOrder)
+        let afterNewDeletion = await boundary.deletionBatches()
+        XCTAssertEqual(afterNewDeletion, [[host.id], [host.id]], "a genuinely later D2 still deletes the restored host")
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testPartialDeletionFailuresRetainLongestServerDelayAndOnlyFailedTombstones() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let ids = (0..<3).map { _ in UUID() }
+        let recordIDs = ids.map { CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID) }
+        await boundary.setDeletionFailures([
+            recordIDs[1]: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]),
+            recordIDs[2]: CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: 180.0])
+        ])
+        await service.markSampleDeletions(ids)
+        await service.drainPendingSampleDeletions()
+        try await sleeper.waitForBackoffCount(1)
+
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(180)])
+        let pending = try await history.pendingSampleDeletions()
+        XCTAssertEqual(pending, Set(ids.suffix(2)), "only individually confirmed IDs leave the durable outbox")
+        await boundary.setDeletionFailures([:])
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches.count, 2)
+        XCTAssertEqual(Set(batches[1]), Set(ids.suffix(2)))
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testDeletionRetryHonorsServerDelayBeyondLocalCapAndNestedErrors() async throws {
+        let itemID = CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        let scenarios: [(CKError, Duration)] = [
+            (CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]), .seconds(120)),
+            (CKError(.partialFailure, userInfo: [
+                CKErrorRetryAfterKey: 2.0,
+                CKPartialErrorsByItemIDKey: [itemID: CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: 180.0])]
+            ]), .seconds(180)),
+            (CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: -1.0]), .seconds(1)),
+            (CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: Double.infinity]), .seconds(1)),
+            (CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: Double.nan]), .seconds(1)),
+            (CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: Double.greatestFiniteMagnitude]), .seconds(1)),
+            (CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: Double(Int64.max)]), .seconds(1))
+        ]
+        for (error, expectedDelay) in scenarios {
+            let history = DrainHardeningOutbox()
+            let boundary = DrainHardeningBoundary()
+            let sleeper = GatedBackoffRecordingSleeper()
+            defer { sleeper.cancelAll() }
+            let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+            await service.setEnabled(true, hosts: [])
+            await service.drainPendingSampleDeletions()
+            let id = UUID()
+            await service.markSampleDeletions([id])
+            await boundary.failWholeUploads(count: 1, error: error)
+            await service.drainPendingSampleDeletions()
+            try await sleeper.waitForBackoffCount(1)
+            XCTAssertEqual(sleeper.backoffDelays(), [expectedDelay])
+            let pending = try await history.pendingSampleDeletions()
+            XCTAssertEqual(pending, [id], "a delayed retry must retain its tombstone")
+
+            await boundary.failWholeUploads(count: 1, error: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 0.25]))
+            XCTAssertTrue(sleeper.releaseNext())
+            try await sleeper.waitForBackoffCount(2)
+            XCTAssertEqual(sleeper.backoffDelays(), [expectedDelay, .seconds(2)], "a short server delay cannot bypass the local exponential floor")
+            await service.setEnabled(false, hosts: [])
+            XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
+        }
+    }
+
+    func testSampleRetryHonorsServerDelayBeyondLocalCap() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+        await boundary.setFailures([sample.id: [CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0])]])
+        await service.setEnabled(true, hosts: [])
+        try await history.appendAndWait([sample])
+        _ = await service.uploadSamples([sample])
+        try await sleeper.waitForBackoffCount(1)
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(120)])
+        let pending = await history.unsyncedIDs()
+        XCTAssertEqual(pending, [sample.id])
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testStableIDRestoreQueuedBeforeDeletionConfirmationUploads() async throws {
+        for hasPriorReservation in [false, true] {
+            let restored = HostConfig.defaultInternet
+            let history = DrainHardeningOutbox()
+            let boundary = DrainHardeningBoundary()
+            let service = makeService(history: history, boundary: boundary, hosts: [restored])
+            await service.setEnabled(true, hosts: [restored])
+            if hasPriorReservation {
+                var edited = restored
+                edited.displayName = "Explicitly edited before deletion"
+                let editedAt = Date()
+                let editedOrder = CloudSyncHostSnapshotOrder()
+                await service.reserveHostEdits([edited], modifiedAt: editedAt, snapshotOrder: editedOrder)
+                _ = await service.uploadHosts([edited], modifiedAt: editedAt, snapshotOrder: editedOrder)
+            }
+            let previousHosts = await boundary.hostConfigs()
+            let gate = ManualCloudSleeper()
+            defer { gate.cancelAll() }
+            await boundary.setNextSampleUploadHook { try? await gate.sleep(for: .seconds(1)) }
+            try await history.appendAndWait([.success(hostID: restored.id, latency: .milliseconds(1))])
+            await service.samplesDidBecomeDurable()
+            try await gate.waitForSleepStart()
+            await service.markHostDeletion(restored.id)
+            let deleted = XCTestExpectation(description: "queued host deletion completes")
+            let deletion = Task {
+                await service.deleteHost(id: restored.id)
+                deleted.fulfill()
+                return true
+            }
+            registerCleanup(for: deletion, service: service, gate: gate)
+            let restoredAt = Date()
+            let restoreOrder = CloudSyncHostSnapshotOrder()
+            await service.reserveHostEdits([restored], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+            let uploaded = XCTestExpectation(description: "later stable-ID restore completes")
+            let restoration = Task {
+                _ = await deletion.value
+                let result = await service.uploadHosts([restored], modifiedAt: restoredAt, snapshotOrder: restoreOrder)
+                uploaded.fulfill()
+                return result
+            }
+            registerCleanup(for: restoration, service: service, gate: gate)
+            XCTAssertTrue(gate.releaseNext())
+            try await waitForCloudCompletion([deleted, uploaded])
+            let result = await restoration.value
+            XCTAssertTrue(result)
+            let uploadedHosts = await boundary.hostConfigs()
+            XCTAssertEqual(Array(uploadedHosts.dropFirst(previousHosts.count)), [restored], "a restore captured after deletion must upload even though confirmation happened later")
+            let deletions = await boundary.deletionBatches()
+            XCTAssertEqual(deletions, [[restored.id]])
+            await service.setEnabled(false, hosts: [])
+        }
+    }
+
     func testMissingCloudWorkObservationsTimeOut() async throws {
         let gate = ManualCloudSleeper()
         defer { gate.cancelAll() }
@@ -1721,6 +1935,37 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
     }
 }
 
+private actor HostDeletionCleanupHistoryStore: PingHistoryStore, CloudSyncHistoryMetadataStoring {
+    let cleanupGate: ManualCloudSleeper
+    private var hasGatedCleanup = false
+    private var sampleDeletions: Set<UUID> = []
+
+    init(cleanupGate: ManualCloudSleeper) { self.cleanupGate = cleanupGate }
+    func append(_ result: PingResult) async {}
+    func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
+    func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
+    func prune(olderThan cutoff: Date) async {}
+    func deleteAll() async {}
+    func pendingSampleDeletions() async throws -> Set<UUID> { sampleDeletions }
+    func markPendingSampleDeletions(_ ids: [UUID]) async { sampleDeletions.formUnion(ids) }
+    func confirmSampleDeletions(_ ids: [UUID]) async throws { sampleDeletions.subtract(ids) }
+    func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
+        try await pendingSampleDeletionBatch(limit: limit, after: nil)
+    }
+    func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID] {
+        Array(sampleDeletions.filter { candidate in id.map { candidate.uuidString > $0.uuidString } ?? true }
+            .sorted { $0.uuidString < $1.uuidString }.prefix(limit))
+    }
+    func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> { sampleDeletions.intersection(ids) }
+    func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws { sampleDeletions.formUnion(ids) }
+    func rejectedHostVersionReceipt(hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?) async throws -> Date? { nil }
+    func removeRejectedHostVersions(hostID: UUID) async throws {
+        guard !hasGatedCleanup else { return }
+        hasGatedCleanup = true
+        try await cleanupGate.sleep(for: .seconds(1))
+    }
+}
+
 private actor DrainHardeningOutbox: PingHistoryStore, PendingSampleDeletionStoring {
     private var values: [UUID: PingResult] = [:]
     private var order: [UUID] = []
@@ -1815,6 +2060,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     private var wholeUploadError: Error = DrainHardeningBoundaryError.forced
     private var unknownSampleIDs: Set<UUID> = []
     private var unconfirmedDeletionIDs: Set<UUID> = []
+    private var deletionFailures: [CKRecord.ID: CKError] = [:]
     private var availability: CloudSyncAccountAvailability = .privateAccount
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
 
@@ -1870,10 +2116,12 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
                     UUID(uuidString: $0.recordName).map(unconfirmedDeletionIDs.contains) ?? false
                 }))
                 .subtracting(Set(failures.keys))
+                .subtracting(Set(deletionFailures.keys))
                 .subtracting(Set(sampleRecords.filter {
                     UUID(uuidString: $0.recordID.recordName).map(unknownSampleIDs.contains) ?? false
                 }.map(\.recordID))),
-            failedRecordSaveErrors: failures
+            failedRecordSaveErrors: failures,
+            failedRecordDeleteErrors: deletionFailures
         )
     }
 
@@ -1882,6 +2130,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     func setNextDeletionUploadHook(_ hook: @escaping @Sendable () async -> Void) { nextDeletionUploadHook = hook }
     func setUnknownSampleIDs(_ ids: Set<UUID>) { unknownSampleIDs = ids }
     func setUnconfirmedDeletionIDs(_ ids: Set<UUID>) { unconfirmedDeletionIDs = ids }
+    func setDeletionFailures(_ failures: [CKRecord.ID: CKError]) { deletionFailures = failures }
     func failWholeUploads(count: Int, error: Error = DrainHardeningBoundaryError.forced) {
         remainingWholeUploadFailures = count
         wholeUploadError = error

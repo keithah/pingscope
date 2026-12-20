@@ -457,20 +457,12 @@ private func redactedForExport(_ sample: PingResult) -> PingResult {
 
 /// Fractional-second timestamps: sub-second probe intervals (250ms) would
 /// otherwise produce indistinguishable/duplicated export timestamps.
-/// Cached: ISO8601DateFormatter creation per encoded date is wasteful, and
-/// a formatter that is never mutated after creation is thread-safe.
-private enum ExportTimestampFormatterCache {
-    // Thread-safe after creation (never mutated); nonisolated(unsafe) is
-    // the codebase pattern for shared formatters (see DebugLog).
-    nonisolated(unsafe) static let formatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-}
-
+/// Each export owns one formatter and reuses it across rows, avoiding
+/// per-date creation without sharing this non-Sendable object between jobs.
 private func exportTimestampFormatter() -> ISO8601DateFormatter {
-    ExportTimestampFormatterCache.formatter
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
 }
 
 private extension JSONEncoder {

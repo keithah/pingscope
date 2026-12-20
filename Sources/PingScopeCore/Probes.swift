@@ -440,7 +440,11 @@ public struct TimeoutProbe: PingProbe {
         // The result is already decided (measurement, timeout, or cancel).
         // Joining a probe that ignores cancellation without a bound would
         // make this timeout advisory only and wedge stop/restart behind it.
-        await BoundedTaskLifetime.cancelAndJoin([measurementTask, timeoutTask], within: .seconds(2))
+        await BoundedTaskLifetime.cancelAndJoin(
+            [measurementTask, timeoutTask],
+            within: .seconds(2),
+            log: DebugLog.write
+        )
         return result
     }
 }

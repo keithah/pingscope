@@ -44,15 +44,18 @@ public struct CloudSyncUploadConfirmation: @unchecked Sendable {
     public let requestedRecordIDs: Set<CKRecord.ID>
     public let confirmedRecordIDs: Set<CKRecord.ID>
     public let failedRecordSaveErrors: [CKRecord.ID: CKError]
+    public let failedRecordDeleteErrors: [CKRecord.ID: CKError]
 
     public init(
         requestedRecordIDs: Set<CKRecord.ID>,
         confirmedRecordIDs: Set<CKRecord.ID>,
-        failedRecordSaveErrors: [CKRecord.ID: CKError] = [:]
+        failedRecordSaveErrors: [CKRecord.ID: CKError] = [:],
+        failedRecordDeleteErrors: [CKRecord.ID: CKError] = [:]
     ) {
         self.requestedRecordIDs = requestedRecordIDs
         self.confirmedRecordIDs = confirmedRecordIDs
         self.failedRecordSaveErrors = failedRecordSaveErrors
+        self.failedRecordDeleteErrors = failedRecordDeleteErrors
     }
 
     public init(confirming records: [CKRecord], deletions: [CKRecord.ID] = []) {
@@ -363,6 +366,7 @@ public actor PingScopeCloudSyncCoordinator {
         hosts: [CloudSyncHostVersion],
         deletions: [CKRecord.ID] = [],
         hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil,
+        deletionsValidator: (@Sendable ([CKRecord.ID]) async -> [CKRecord.ID])? = nil,
         samplesValidator: (@Sendable ([PingResult]) async throws -> [PingResult])? = nil
     ) async throws -> CloudSyncUploadConfirmation? {
         // Capture the generation at REQUEST time: an upload queued behind a
@@ -380,6 +384,7 @@ public actor PingScopeCloudSyncCoordinator {
                 samples: samples,
                 hosts: hosts,
                 deletions: deletions,
+                deletionsValidator: deletionsValidator,
                 samplesValidator: samplesValidator,
                 hostVersionsValidator: hostVersionsValidator,
                 requestedGeneration: requestedGeneration,
@@ -414,6 +419,7 @@ public actor PingScopeCloudSyncCoordinator {
         samples: [PingResult],
         hosts: [CloudSyncHostVersion],
         deletions: [CKRecord.ID] = [],
+        deletionsValidator: (@Sendable ([CKRecord.ID]) async -> [CKRecord.ID])? = nil,
         samplesValidator: (@Sendable ([PingResult]) async throws -> [PingResult])? = nil,
         hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil,
         requestedGeneration: UInt,
@@ -474,13 +480,21 @@ public actor PingScopeCloudSyncCoordinator {
                       isEnabled,
                       hasStarted else { return nil }
             }
+            // A captured tombstone may already be retired while this work
+            // waits in the queue or builds records. Validate just before send.
+            let deletionsToUpload: [CKRecord.ID]
+            if let deletionsValidator {
+                deletionsToUpload = await deletionsValidator(deletions)
+            } else {
+                deletionsToUpload = deletions
+            }
             guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                   isEnabled,
                   hasStarted else { return nil }
-            guard !records.isEmpty || !deletions.isEmpty else {
+            guard !records.isEmpty || !deletionsToUpload.isEmpty else {
                 return CloudSyncUploadConfirmation(requestedRecordIDs: [], confirmedRecordIDs: [])
             }
-            let confirmation = try await boundary.upload(records: records, deletions: deletions)
+            let confirmation = try await boundary.upload(records: records, deletions: deletionsToUpload)
             guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                   isEnabled,
                   hasStarted else {

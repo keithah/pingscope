@@ -672,7 +672,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         return CloudSyncUploadConfirmation(
             requestedRecordIDs: saves.requestedRecordIDs.union(deletions),
             confirmedRecordIDs: saves.confirmedRecordIDs.union(deletes.confirmedIDs),
-            failedRecordSaveErrors: saves.failedRecordSaveErrors
+            failedRecordSaveErrors: saves.failedRecordSaveErrors,
+            failedRecordDeleteErrors: deletes.failures
         )
     }
 
@@ -921,11 +922,14 @@ actor PingScopeCKSyncEngineDelegateState {
     }
 
     func consumeDeleteConfirmation(for ids: [CKRecord.ID]) -> (
-        allConfirmed: Bool, failure: CKError?, confirmedIDs: Set<CKRecord.ID>
+        allConfirmed: Bool, failure: CKError?, confirmedIDs: Set<CKRecord.ID>, failures: [CKRecord.ID: CKError]
     ) {
         let requestedIDs = Set(ids)
         let confirmedIDs = confirmedDeletionIDs.intersection(requestedIDs)
-        let result = (requestedIDs.isSubset(of: confirmedIDs), deleteFailure(for: ids), confirmedIDs)
+        let failures = Dictionary(uniqueKeysWithValues: requestedIDs.compactMap { id in
+            failedDeletions[id].map { (id, $0) }
+        })
+        let result = (requestedIDs.isSubset(of: confirmedIDs), deleteFailure(for: ids), confirmedIDs, failures)
         awaitingDeletionIDs.subtract(requestedIDs)
         confirmedDeletionIDs.subtract(requestedIDs)
         for id in requestedIDs { failedDeletions[id] = nil }
@@ -1094,7 +1098,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     }
     func deleteFailure(for ids: [CKRecord.ID]) async -> CKError? { await state.deleteFailure(for: ids) }
     func consumeDeleteConfirmation(for ids: [CKRecord.ID]) async -> (
-        allConfirmed: Bool, failure: CKError?, confirmedIDs: Set<CKRecord.ID>
+        allConfirmed: Bool, failure: CKError?, confirmedIDs: Set<CKRecord.ID>, failures: [CKRecord.ID: CKError]
     ) {
         await state.consumeDeleteConfirmation(for: ids)
     }

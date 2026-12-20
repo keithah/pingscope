@@ -92,6 +92,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     /// is not persisted: queued app snapshots cannot survive a relaunch.
     private var remoteAcceptedOrderByID: [UUID: CloudSyncHostSnapshotOrder]
     private var pendingDeletionIDs: Set<UUID>
+    private var pendingDeletionOrdersByID: [UUID: CloudSyncHostSnapshotOrder]
     // Nonpersistent history stores use this in-memory fallback. Production
     // SQLite stores keep their deletion outbox beside the history rows.
     private var pendingSampleDeletionIDs: Set<UUID> = []
@@ -147,9 +148,16 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         self.configByID = Dictionary(uniqueKeysWithValues: persistedConfigs.compactMap { key, config in
             UUID(uuidString: key).map { ($0, config) }
         })
-        self.pendingDeletionIDs = Set(
+        let restoredDeletionIDs = Set(
             (defaults.stringArray(forKey: Self.pendingDeletionDefaultsKey) ?? [])
                 .compactMap(UUID.init(uuidString:))
+        )
+        self.pendingDeletionIDs = restoredDeletionIDs
+        // App upload tasks cannot survive relaunch. Anchor restored tombstones
+        // before this service accepts any newly captured local snapshots.
+        let restoredDeletionOrder = CloudSyncHostSnapshotOrder()
+        self.pendingDeletionOrdersByID = Dictionary(uniqueKeysWithValues:
+            restoredDeletionIDs.map { ($0, restoredDeletionOrder) }
         )
         let rawAnchors = defaults.dictionary(forKey: Self.farFutureAnchorDefaultsKey) ?? [:]
         self.farFutureAnchorsByID = Dictionary(uniqueKeysWithValues: rawAnchors.compactMap { key, values in
@@ -280,8 +288,11 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         reservingEdits: Bool
     ) -> [CloudSyncHostVersion] {
         let versions: [CloudSyncHostVersion] = hosts.compactMap { host in
-            guard !pendingDeletionIDs.contains(host.id),
-                  configByID[host.id] != host || hasUnconfirmedVersion(for: host.id) else { return nil }
+            let recreatesPendingDeletion = reservingEdits
+                && pendingDeletionOrdersByID[host.id].map { $0.precedes(snapshotOrder) } == true
+            guard !pendingDeletionIDs.contains(host.id) || recreatesPendingDeletion else { return nil }
+            guard recreatesPendingDeletion || configByID[host.id] != host
+                    || hasUnconfirmedVersion(for: host.id) else { return nil }
             if !reservingEdits, let reservation = hostEditReservationsByID[host.id] {
                 guard reservation.version.config == host,
                       isNotSuperseded(reservation.version) else { return nil }
@@ -392,9 +403,28 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     func pendingDeletions() -> Set<UUID> { pendingDeletionIDs }
     func isPendingDeletion(_ id: UUID) -> Bool { pendingDeletionIDs.contains(id) }
 
-    func markPendingDeletion(_ id: UUID) {
+    func pendingDeletionOrders() -> [UUID: CloudSyncHostSnapshotOrder] { pendingDeletionOrdersByID }
+
+    @discardableResult
+    func markPendingDeletion(
+        _ id: UUID,
+        snapshotOrder: CloudSyncHostSnapshotOrder? = nil
+    ) -> CloudSyncHostSnapshotOrder {
+        let order = snapshotOrder ?? pendingDeletionOrdersByID[id] ?? CloudSyncHostSnapshotOrder()
+        // Retired deletion tasks retain their old order. They must not recreate
+        // a tombstone after its acknowledgement or a newer remote acceptance.
+        if let accepted = remoteAcceptedOrderByID[id], !accepted.precedes(order) { return order }
+        if let current = pendingDeletionOrdersByID[id], order.precedes(current) { return order }
         pendingDeletionIDs.insert(id)
+        pendingDeletionOrdersByID[id] = order
         persist()
+        return order
+    }
+
+    func pendingDeletions(matching orders: [UUID: CloudSyncHostSnapshotOrder]) -> Set<UUID> {
+        Set(orders.compactMap { id, order in
+            pendingDeletionOrdersByID[id] == order ? id : nil
+        })
     }
 
     private func isNotSuperseded(_ version: CloudSyncHostVersion) -> Bool {
@@ -454,9 +484,17 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             configByID[version.config.id] = version.config
             remoteAcceptedOrderByID[version.config.id] = acceptedOrder
             hostEditReservationsByID[version.config.id]?.isSuperseded = true
+            // Remote acceptance can finish after the receiver's pending-delete
+            // check. It supersedes older captured deletes as well as saves.
+            if let deletionOrder = pendingDeletionOrdersByID[version.config.id],
+               deletionOrder.precedes(acceptedOrder) {
+                pendingDeletionIDs.remove(version.config.id)
+                pendingDeletionOrdersByID[version.config.id] = nil
+            }
         }
         for id in deletionIDs {
             pendingDeletionIDs.remove(id)
+            pendingDeletionOrdersByID[id] = nil
             modifiedAtByID[id] = nil
             configByID[id] = nil
             // A confirmed deletion supersedes saves queued before it, just
@@ -469,12 +507,25 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         for id in deletionIDs { await removeRejectedHostVersions(for: id) }
     }
 
-    func confirmDeletion(_ id: UUID) async {
+    func confirmDeletion(_ id: UUID, snapshotOrder: CloudSyncHostSnapshotOrder? = nil) async {
+        let order = snapshotOrder ?? pendingDeletionOrdersByID[id] ?? CloudSyncHostSnapshotOrder()
+        // A delayed D1 send cannot acknowledge a newer D2 request, or clear
+        // a restored host after another send already retired its tombstone.
+        if snapshotOrder != nil, pendingDeletionOrdersByID[id] != order { return }
         pendingDeletionIDs.remove(id)
+        pendingDeletionOrdersByID[id] = nil
+        // An actual later remote accept retains its configuration and cutoff.
+        if let accepted = remoteAcceptedOrderByID[id], order.precedes(accepted) {
+            persist()
+            return
+        }
         modifiedAtByID[id] = nil
         configByID[id] = nil
-        remoteAcceptedOrderByID[id] = CloudSyncHostSnapshotOrder()
-        hostEditReservationsByID[id]?.isSuperseded = true
+        remoteAcceptedOrderByID[id] = order
+        if let reservedOrder = hostEditReservationsByID[id]?.version.snapshotOrder,
+           !order.precedes(reservedOrder) {
+            hostEditReservationsByID[id]?.isSuperseded = true
+        }
         farFutureAnchorsByID[id] = nil
         persist()
         await removeRejectedHostVersions(for: id)
@@ -803,7 +854,6 @@ public actor PingScopeCloudSyncService {
     private static let acknowledgementRetryLimit = 3
     private static let sampleDrainAccumulationDelay = Duration.milliseconds(10)
     private static let defaultSampleRetryDelay = Duration.seconds(1)
-    private static let maximumSampleRetryDelay = 60_000.0
 
     private let historyStore: any PingHistoryStore
     private let hostStore: any SharedHostStoring
@@ -1497,17 +1547,8 @@ public actor PingScopeCloudSyncService {
     }
 
     private func retryDelay(for error: CKError) -> Duration {
-        let fallbackSeconds = min(1 << min(consecutiveRetryCount, 6), 60)
-        guard let retryAfter = (error.userInfo[CKErrorRetryAfterKey] as? NSNumber)?.doubleValue,
-              retryAfter.isFinite,
-              retryAfter > 0 else {
-            return .seconds(fallbackSeconds)
-        }
-        let milliseconds = min(
-            max(retryAfter, Double(fallbackSeconds)) * 1_000,
-            Self.maximumSampleRetryDelay
-        )
-        return .milliseconds(Int64(milliseconds.rounded(.up)))
+        let localDelay = Duration.seconds(min(1 << min(consecutiveRetryCount, 6), 60))
+        return max(localDelay, Self.serverRetryDelay(error) ?? .zero)
     }
 
     private func scheduleSampleDrainRetry(
@@ -1626,49 +1667,91 @@ public actor PingScopeCloudSyncService {
     }
 
     private func drainPendingHostDeletions() async {
-        let pendingIDs = await versions.pendingDeletions().sorted { $0.uuidString < $1.uuidString }
+        let pendingOrders = await versions.pendingDeletionOrders()
+        let pendingIDs = pendingOrders.keys.sorted { $0.uuidString < $1.uuidString }
         let batchSize = 200
         for startIndex in stride(from: 0, to: pendingIDs.count, by: batchSize) {
             let endIndex = min(pendingIDs.count, startIndex + batchSize)
             let batch = Array(pendingIDs[startIndex..<endIndex])
-            guard let confirmedIDs = await uploadDeletions(batch) else { continue }
+            guard let confirmedIDs = await uploadDeletions(batch, hostDeletionOrders: pendingOrders).confirmedIDs else { continue }
             for id in confirmedIDs {
-                await versions.confirmDeletion(id)
+                await versions.confirmDeletion(id, snapshotOrder: pendingOrders[id])
             }
         }
     }
 
-    private func uploadDeletions(_ ids: [UUID]) async -> Set<UUID>? {
-        guard !ids.isEmpty else { return [] }
+    private func uploadDeletions(
+        _ ids: [UUID],
+        hostDeletionOrders: [UUID: CloudSyncHostSnapshotOrder]? = nil
+    ) async -> (confirmedIDs: Set<UUID>?, retryAfter: Duration?) {
+        guard !ids.isEmpty else { return ([], nil) }
         let recordIDs = ids.map {
             CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
         }
+        let deletionValidator: (@Sendable ([CKRecord.ID]) async -> [CKRecord.ID])?
+        if let hostDeletionOrders {
+            let capturedOrders = Dictionary(uniqueKeysWithValues: ids.compactMap { id in
+                hostDeletionOrders[id].map { (id, $0) }
+            })
+            deletionValidator = { [versions] candidates in
+                let currentIDs = await versions.pendingDeletions(matching: capturedOrders)
+                return candidates.filter { recordID in
+                    UUID(uuidString: recordID.recordName).map(currentIDs.contains) == true
+                }
+            }
+        } else {
+            deletionValidator = nil
+        }
         do {
             guard let confirmation = try await coordinator.uploadWithConfirmation(
-                samples: [], hosts: [], deletions: recordIDs
-            ) else { return nil }
-            return Set(zip(ids, recordIDs).compactMap { id, recordID in
+                samples: [], hosts: [], deletions: recordIDs, deletionsValidator: deletionValidator
+            ) else { return (nil, nil) }
+            let confirmedIDs = Set(zip(ids, recordIDs).compactMap { id, recordID in
                 confirmation.confirmedRecordIDs.contains(recordID) ? id : nil
             })
+            let retryAfter = confirmation.failedRecordDeleteErrors.values
+                .compactMap(Self.serverRetryDelay).max()
+            return (confirmedIDs, retryAfter)
         } catch {
             // CloudKit deletions are idempotent, but only the boundary's
             // per-record acknowledgement proves a particular ID is absent.
-            return nil
+            return (nil, (error as? CKError).flatMap(Self.serverRetryDelay))
         }
+    }
+
+    private static func serverRetryDelay(_ error: CKError) -> Duration? {
+        var delay: Duration?
+        if let seconds = error.retryAfterSeconds, seconds.isFinite, seconds > 0,
+           seconds < Double(Int64.max) {
+            // Ignore malformed or unrepresentable metadata. Valid server
+            // delays keep their full value rather than the local backoff cap.
+            delay = .seconds(seconds)
+        }
+        if let partialErrors = error.partialErrorsByItemID {
+            for nested in partialErrors.values {
+                guard let nested = nested as? CKError,
+                      let nestedDelay = serverRetryDelay(nested) else { continue }
+                delay = max(delay ?? .zero, nestedDelay)
+            }
+        }
+        return delay
     }
 
     /// Durably records a host tombstone without attempting the CloudKit
     /// upload, so a deletion queued behind in-flight uploads survives a quit
     /// (the cloud record would otherwise resurrect the host on the next
     /// fetch). `deleteHost` re-marks idempotently before uploading.
-    public func markHostDeletion(_ id: UUID) async {
-        await versions.markPendingDeletion(id)
+    public func markHostDeletion(
+        _ id: UUID,
+        snapshotOrder: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder()
+    ) async {
+        await versions.markPendingDeletion(id, snapshotOrder: snapshotOrder)
     }
 
-    public func deleteHost(id: UUID) async {
-        await versions.markPendingDeletion(id)
-        guard await uploadDeletions([id])?.contains(id) == true else { return }
-        await versions.confirmDeletion(id)
+    public func deleteHost(id: UUID, snapshotOrder: CloudSyncHostSnapshotOrder? = nil) async {
+        let deletionOrder = await versions.markPendingDeletion(id, snapshotOrder: snapshotOrder)
+        guard await uploadDeletions([id], hostDeletionOrders: [id: deletionOrder]).confirmedIDs?.contains(id) == true else { return }
+        await versions.confirmDeletion(id, snapshotOrder: deletionOrder)
     }
 
     /// Records sample deletions durably before attempting upload, mirroring
@@ -1723,6 +1806,7 @@ public actor PingScopeCloudSyncService {
 
     private func runPendingSampleDeletionDrain(lifecycle drainLifecycle: UInt) async {
         var needsRetry = false
+        var serverRetryDelay: Duration?
         defer {
             sampleDeletionDrainTask = nil
             // A new enable may have joined an old generation's in-flight
@@ -1732,7 +1816,7 @@ public actor PingScopeCloudSyncService {
                 if drainLifecycle != lifecycleGeneration {
                     _ = startPendingSampleDeletionDrain()
                 } else {
-                    scheduleSampleDeletionRetry()
+                    scheduleSampleDeletionRetry(serverDelay: serverRetryDelay)
                 }
             }
         }
@@ -1767,7 +1851,11 @@ public actor PingScopeCloudSyncService {
                 }
                 // A whole-send failure stops this pass. Per-ID failures keep
                 // their tombstones but cannot hide later pages in the queue.
-                guard let confirmedIDs = await uploadDeletions(batch) else {
+                let result = await uploadDeletions(batch)
+                if let retryAfter = result.retryAfter {
+                    serverRetryDelay = max(serverRetryDelay ?? .zero, retryAfter)
+                }
+                guard let confirmedIDs = result.confirmedIDs else {
                     needsRetry = true
                     return
                 }
@@ -1785,12 +1873,13 @@ public actor PingScopeCloudSyncService {
         }
     }
 
-    private func scheduleSampleDeletionRetry() {
+    private func scheduleSampleDeletionRetry(serverDelay: Duration? = nil) {
         guard sampleDeletionRetryTask == nil else { return }
         sampleDeletionRetryGeneration &+= 1
         let retryID = sampleDeletionRetryGeneration
         let lifecycle = lifecycleGeneration
-        let delay = Duration.seconds(min(1 << min(sampleDeletionConsecutiveRetryCount, 6), 60))
+        let localDelay = Duration.seconds(min(1 << min(sampleDeletionConsecutiveRetryCount, 6), 60))
+        let delay = max(localDelay, serverDelay ?? .zero)
         sampleDeletionConsecutiveRetryCount = min(sampleDeletionConsecutiveRetryCount + 1, 6)
         sampleDeletionRetryTask = Task { [weak self] in
             do {

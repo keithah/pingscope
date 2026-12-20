@@ -146,6 +146,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     @Published var editingHostID: UUID?
     @Published var isCreatingHost = false
     var pendingDraftEnablesLocalNetworkProbes = false
+    // Endpoint values last loaded or applied by a detector for this draft.
+    // Intentional edits must not become detector-owned on a later match.
+    var detectedDraftEndpointBaseline: HostConfig?
     @Published var showsAdvancedHostFields = false
     @Published private(set) var gatewayDetectionText: String?
     @Published var notificationRules: NotificationRuleSet {
@@ -806,6 +809,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func clearDraftHost() {
+        detectedDraftEndpointBaseline = nil
         editingHostID = nil
         isCreatingHost = false
         pendingDraftEnablesLocalNetworkProbes = false
@@ -1302,6 +1306,15 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             // Separate actor hops are not FIFO; preserve local save order
             // without waiting for any earlier network upload.
             await previousReservationTask?.value
+            // Record tombstones BEFORE waiting on the upload queue: a quit
+            // during the wait must not lose the deletion (the cloud record
+            // would resurrect the host on the next fetch). deleteHost below
+            // re-marks idempotently before uploading.
+            // Keep tombstones in this reservation chain so a later restore
+            // observes the deletion before reserving an equal configuration.
+            for id in deletedIDs {
+                await cloudSyncService.markHostDeletion(id, snapshotOrder: uploadSnapshotOrder)
+            }
             // Reserve the durable edit before waiting for earlier network
             // work; startup fetches must see its floor after a quit.
             await cloudSyncService.reserveHostEdits(
@@ -1313,11 +1326,6 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         cloudHostReservationTask = reservation
         cloudHostUploadTask = Task { @MainActor in
             await reservation.value
-            // Record tombstones BEFORE waiting on the upload queue: a quit
-            // during the wait must not lose the deletion (the cloud record
-            // would resurrect the host on the next fetch). deleteHost below
-            // re-marks idempotently before uploading.
-            for id in deletedIDs { await cloudSyncService.markHostDeletion(id) }
             await previousUploadTask?.value
             let uploaded = await cloudSyncService.uploadHosts(
                 persistedHosts,
@@ -1332,7 +1340,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 // Keep IDs so subsequent removals still queue tombstones.
                 lastCloudSyncHostsByID.removeAll()
             }
-            for id in deletedIDs { await cloudSyncService.deleteHost(id: id) }
+            for id in deletedIDs { await cloudSyncService.deleteHost(id: id, snapshotOrder: uploadSnapshotOrder) }
         }
     }
 

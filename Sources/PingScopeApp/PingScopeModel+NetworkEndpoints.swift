@@ -210,19 +210,28 @@ extension PingScopeModel {
 
     func updateDetectedHostDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {
         guard editingHostID == previous.id else { return }
+        var baseline = previous
+        if let owned = detectedDraftEndpointBaseline, owned.id == previous.id {
+            baseline = owned
+        }
         let previousDraftEndpoint = (draftHostAddress, draftMethod, draftPort, draftNetworkTier)
-        if draftHostAddress == previous.address {
+        if draftHostAddress == baseline.address {
             draftHostAddress = updated.address
+            baseline.address = updated.address
         }
         // Method and port form one endpoint; changing either preserves both.
-        if draftMethod == previous.method,
-           draftPort == Int(previous.port ?? previous.method.defaultPort ?? 0) {
+        if draftMethod == baseline.method,
+           draftPort == Int(baseline.port ?? baseline.method.defaultPort ?? 0) {
             draftMethod = updated.method
             draftPort = Int(updated.port ?? updated.method.defaultPort ?? 0)
+            baseline.method = updated.method
+            baseline.port = updated.port
         }
-        if draftNetworkTier == previous.tier {
+        if draftNetworkTier == baseline.tier {
             draftNetworkTier = updated.tier
+            baseline.tier = updated.tier
         }
+        detectedDraftEndpointBaseline = baseline
         if previousDraftEndpoint != (draftHostAddress, draftMethod, draftPort, draftNetworkTier) {
             invalidateDraftTest()
         }

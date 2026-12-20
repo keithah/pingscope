@@ -973,10 +973,18 @@ private final class PingScopeIOSAppModel: ObservableObject {
             // a quit during that wait would lose the tombstone — the cloud
             // record would then resurrect the host on the next fetch. The
             // queued deleteHost re-marks idempotently before uploading.
-            let tombstone = Task { await cloudSyncService.markHostDeletion(hostID) }
+            let deletionSnapshotOrder = CloudSyncHostSnapshotOrder()
+            let previousReservation = cloudHostReservationTask
+            let tombstone = Task {
+                // A later restore must observe this tombstone before reserving
+                // its edit, without waiting for an earlier network upload.
+                await previousReservation?.value
+                await cloudSyncService.markHostDeletion(hostID, snapshotOrder: deletionSnapshotOrder)
+            }
+            cloudHostReservationTask = tombstone
             enqueueCloudUpload {
                 await tombstone.value
-                await cloudSyncService.deleteHost(id: hostID)
+                await cloudSyncService.deleteHost(id: hostID, snapshotOrder: deletionSnapshotOrder)
             }
         }
         let replacement = hosts.first ?? HostConfig.defaultInternet

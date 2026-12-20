@@ -6,6 +6,124 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testAcceptedRemoteHostRetiresOlderPendingDeletionButReservationDoesNot() async throws {
+        try await withRegistry { registry in
+            let host = localHost()
+            let deletionOrder = CloudSyncHostSnapshotOrder()
+            await registry.markPendingDeletion(host.id, snapshotOrder: deletionOrder)
+            let restoreOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([host], modifiedAt: Date(), snapshotOrder: restoreOrder)
+            let beforeRemote = await registry.pendingDeletions(matching: [host.id: deletionOrder])
+            XCTAssertEqual(beforeRemote, [host.id], "a local restore reservation still waits for its earlier D1 wire deletion")
+
+            var remote = host
+            remote.displayName = "Accepted remote edit"
+            await registry.applyBatch([CloudSyncHostVersion(config: remote, modifiedAt: Date())], confirmingDeletions: [])
+
+            let pendingAfterAcceptance = await registry.pendingDeletions()
+            let staleWireIDs = await registry.pendingDeletions(matching: [host.id: deletionOrder])
+            XCTAssertTrue(pendingAfterAcceptance.isEmpty, "accepted remote state retires the older tombstone")
+            XCTAssertTrue(staleWireIDs.isEmpty)
+            await registry.markPendingDeletion(host.id, snapshotOrder: deletionOrder)
+            let afterStaleRemark = await registry.pendingDeletions()
+            XCTAssertTrue(afterStaleRemark.isEmpty, "a stale local task cannot recreate a deletion older than remote acceptance")
+            let config = await registry.config(for: host.id)
+            XCTAssertEqual(config, remote)
+
+            let nextDeletionOrder = CloudSyncHostSnapshotOrder()
+            await registry.markPendingDeletion(host.id, snapshotOrder: nextDeletionOrder)
+            let newWireIDs = await registry.pendingDeletions(matching: [host.id: nextDeletionOrder])
+            XCTAssertEqual(newWireIDs, [host.id], "a fresh D2 after remote acceptance remains eligible")
+        }
+    }
+
+    func testOlderDeletionCannotReplaceOrConfirmNewerPendingDeletion() async throws {
+        try await withRegistry { registry in
+            let host = localHost()
+            let firstDeletionOrder = CloudSyncHostSnapshotOrder()
+            await registry.markPendingDeletion(host.id, snapshotOrder: firstDeletionOrder)
+            let firstRestoreOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([host], modifiedAt: Date(), snapshotOrder: firstRestoreOrder)
+            let secondDeletionOrder = CloudSyncHostSnapshotOrder()
+            await registry.markPendingDeletion(host.id, snapshotOrder: secondDeletionOrder)
+
+            let resumedFirstOrder = await registry.markPendingDeletion(host.id, snapshotOrder: firstDeletionOrder)
+            XCTAssertEqual(resumedFirstOrder, firstDeletionOrder, "a queued send retains its own deletion identity")
+            await registry.confirmDeletion(host.id, snapshotOrder: resumedFirstOrder)
+            let pending = await registry.pendingDeletionOrders()
+            XCTAssertEqual(pending, [host.id: secondDeletionOrder], "D1 cannot retire the newer D2 tombstone")
+
+            await registry.confirmDeletion(host.id, snapshotOrder: secondDeletionOrder)
+            let staleRestore = await registry.changedVersions(for: [host], modifiedAt: Date(), snapshotOrder: firstRestoreOrder)
+            XCTAssertTrue(staleRestore.isEmpty, "D2 supersedes the restore captured between D1 and D2")
+            let laterRestoreOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([host], modifiedAt: Date(), snapshotOrder: laterRestoreOrder)
+            let laterRestore = await registry.changedVersions(for: [host], modifiedAt: Date(), snapshotOrder: laterRestoreOrder)
+            XCTAssertEqual(laterRestore.map(\.config), [host])
+            await registry.recordIfNotSuperseded(laterRestore)
+            await registry.confirmDeletion(host.id, snapshotOrder: firstDeletionOrder)
+            await registry.confirmDeletion(host.id, snapshotOrder: secondDeletionOrder)
+            let restoredConfig = await registry.config(for: host.id)
+            XCTAssertEqual(restoredConfig, host, "duplicate old acknowledgements cannot clear the later acknowledged restore")
+        }
+    }
+
+    func testLateDeletionConfirmationPreservesNewerRemoteAcceptance() async throws {
+        try await withRegistry { registry in
+            let local = localHost()
+            let deletionOrder = CloudSyncHostSnapshotOrder()
+            await registry.markPendingDeletion(local.id, snapshotOrder: deletionOrder)
+            let restoreOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([local], modifiedAt: Date(), snapshotOrder: restoreOrder)
+            var remote = local
+            remote.displayName = "Newer remote acceptance"
+            let remoteModifiedAt = Date().addingTimeInterval(10)
+            await registry.applyBatch([CloudSyncHostVersion(config: remote, modifiedAt: remoteModifiedAt)], confirmingDeletions: [])
+
+            await registry.confirmDeletion(local.id, snapshotOrder: deletionOrder)
+
+            let pending = await registry.pendingDeletions()
+            let config = await registry.config(for: local.id)
+            let modifiedAt = await registry.modifiedAt(for: local.id)
+            XCTAssertTrue(pending.isEmpty)
+            XCTAssertEqual(config, remote)
+            XCTAssertEqual(modifiedAt, remoteModifiedAt)
+            let staleRestore = await registry.changedVersions(for: [local], modifiedAt: Date(), snapshotOrder: restoreOrder)
+            XCTAssertTrue(staleRestore.isEmpty, "a late deletion acknowledgement cannot move the remote cutoff backward")
+            let laterOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([local], modifiedAt: Date(), snapshotOrder: laterOrder)
+            let laterEdit = await registry.changedVersions(for: [local], modifiedAt: Date(), snapshotOrder: laterOrder)
+            XCTAssertEqual(laterEdit.map(\.config), [local])
+        }
+    }
+
+    func testRestoreReservationAfterPendingDeletionSurvivesConfirmation() async throws {
+        try await withRegistry { registry in
+            let restored = localHost()
+            var previous = restored
+            previous.displayName = "Before deletion"
+            let previousOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([previous], modifiedAt: Date(), snapshotOrder: previousOrder)
+            let previousVersions = await registry.changedVersions(for: [previous], modifiedAt: Date(), snapshotOrder: previousOrder)
+            await registry.recordIfNotSuperseded(previousVersions)
+            await registry.markPendingDeletion(restored.id)
+            let restoreOrder = CloudSyncHostSnapshotOrder()
+            await registry.reserveHostEdits([restored], modifiedAt: Date(), snapshotOrder: restoreOrder)
+            let beforeConfirmation = await registry.changedVersions(for: [restored], modifiedAt: Date(), snapshotOrder: restoreOrder)
+            XCTAssertTrue(beforeConfirmation.isEmpty, "a later reservation must not send ahead of its tombstone")
+            await registry.confirmDeletion(restored.id)
+            let restoredVersions = await registry.changedVersions(for: [restored], modifiedAt: Date(), snapshotOrder: restoreOrder)
+            XCTAssertEqual(restoredVersions.map(\.config), [restored])
+            let staleVersions = await registry.filterStillCurrent(previousVersions)
+            XCTAssertTrue(staleVersions.isEmpty, "the deletion still supersedes older captured snapshots")
+            var remote = restored
+            remote.displayName = "Remote accepted after restore capture"
+            await registry.applyBatch([CloudSyncHostVersion(config: remote, modifiedAt: Date().addingTimeInterval(10))], confirmingDeletions: [])
+            let supersededRestore = await registry.changedVersions(for: [restored], modifiedAt: Date(), snapshotOrder: restoreOrder)
+            XCTAssertTrue(supersededRestore.isEmpty, "an actual later remote acceptance still supersedes the queued restore")
+        }
+    }
+
     func testLaterLocalReservationSurvivesWallClockRollbackAfterRemoteAcceptance() async throws {
         try await withRegistry { registry in
             let remote = localHost()

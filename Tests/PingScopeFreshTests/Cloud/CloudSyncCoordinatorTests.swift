@@ -9,6 +9,140 @@ import PingScopeObjCExceptionBoundary
 // live send/fetch, and subscription deletion require an on-device/Xcode smoke.
 
 final class CloudSyncCoordinatorTests: XCTestCase {
+    func testDeletionValidatorRechecksOwnershipInsideQueuedWorkerBeforeWireSubmission() async throws {
+        let suite = "CloudDeletionValidation.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let registry = CloudSyncHostVersionRegistry(suiteName: suite)
+        let ids = [UUID(), UUID()]
+        let order = CloudSyncHostSnapshotOrder()
+        let capturedOrders = Dictionary(uniqueKeysWithValues: ids.map { ($0, order) })
+        for id in ids { await registry.markPendingDeletion(id, snapshotOrder: order) }
+        let recordIDs = ids.map { CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID) }
+        let priorSend = DeferredCancellationGate()
+        let worker = DeferredCancellationGate()
+        let calls = LockedCounter()
+        let boundary = RecordingCloudSyncBoundary(failingUploadAttempts: [])
+        await boundary.setUploadHandler { await priorSend.run() }
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: boundary)
+        await coordinator.setEnabled(true)
+        let firstFinished = XCTestExpectation(description: "earlier queued send finishes")
+        let first = Task {
+            let result = try? await coordinator.upload(samples: [.success(hostID: UUID(), latency: .milliseconds(1))], hosts: [])
+            firstFinished.fulfill()
+            return result
+        }
+        addTeardownBlock {
+            await priorSend.release()
+            await worker.release()
+            first.cancel()
+            await coordinator.setEnabled(false)
+        }
+        try await waitUntil { await priorSend.hasStarted() }
+        let secondFinished = XCTestExpectation(description: "validated queued deletion finishes")
+        let second = Task {
+            let result = try? await coordinator.uploadWithConfirmation(
+                samples: [], hosts: [], deletions: recordIDs,
+                hostVersionsValidator: { hosts in
+                    await worker.run()
+                    return hosts
+                },
+                deletionsValidator: { candidates in
+                    calls.increment()
+                    let liveIDs = await registry.pendingDeletions(matching: capturedOrders)
+                    return candidates.filter { UUID(uuidString: $0.recordName).map(liveIDs.contains) == true }
+                }
+            )
+            secondFinished.fulfill()
+            return result
+        }
+        addTeardownBlock {
+            await priorSend.release()
+            await worker.release()
+            second.cancel()
+            await coordinator.setEnabled(false)
+        }
+        await priorSend.release()
+        try await waitUntil { await worker.hasStarted() }
+        XCTAssertEqual(calls.value(), 0, "deletion ownership must not be cached before the queued worker's awaits")
+        await registry.confirmDeletion(ids[0], snapshotOrder: order)
+        await worker.release()
+        guard await XCTWaiter.fulfillment(of: [firstFinished, secondFinished], timeout: 2) == .completed else {
+            return XCTFail("queued sends must finish after releasing both gates")
+        }
+        let confirmation = await second.value
+        XCTAssertEqual(calls.value(), 1)
+        XCTAssertEqual(confirmation?.requestedRecordIDs, [recordIDs[1]])
+        XCTAssertEqual(confirmation?.confirmedRecordIDs, [recordIDs[1]])
+        let attemptedIDs = await boundary.attemptedDeletionIDs()
+        XCTAssertEqual(attemptedIDs, [ids[1]], "only the still-owned tombstone reaches the wire")
+        await coordinator.setEnabled(false)
+    }
+
+    func testSuspendedDeletionValidatorRechecksDisableAndCallerCancellation() async throws {
+        for cancelCaller in [false, true] {
+            let gate = DeferredCancellationGate()
+            let boundary = RecordingCloudSyncBoundary(failingUploadAttempts: [])
+            let coordinator = PingScopeCloudSyncCoordinator(boundary: boundary)
+            await coordinator.setEnabled(true)
+            let id = CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+            let finished = XCTestExpectation(description: "invalidated deletion validation finishes")
+            let upload = Task {
+                let result = try? await coordinator.uploadWithConfirmation(
+                    samples: [], hosts: [], deletions: [id],
+                    deletionsValidator: { ids in
+                        await gate.run()
+                        return ids
+                    }
+                )
+                finished.fulfill()
+                return result
+            }
+            addTeardownBlock {
+                await gate.release()
+                upload.cancel()
+                await coordinator.setEnabled(false)
+            }
+            try await waitUntil { await gate.hasStarted() }
+            if cancelCaller {
+                upload.cancel()
+            } else {
+                await coordinator.setEnabled(false)
+            }
+            await gate.release()
+            guard await XCTWaiter.fulfillment(of: [finished], timeout: 2) == .completed else {
+                return XCTFail("validation must retire after disable or cancellation")
+            }
+            let result = await upload.value
+            let attemptedIDs = await boundary.attemptedDeletionIDs()
+            XCTAssertNil(result)
+            XCTAssertTrue(attemptedIDs.isEmpty, "lifecycle and cancellation must be rechecked after awaiting deletion validation")
+            await coordinator.setEnabled(false)
+        }
+    }
+
+    func testDeleteConfirmationRetainsEachServerRetryHint() async {
+        let state = PingScopeCKSyncEngineDelegateState()
+        let ids = (0..<3).map { _ in
+            CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        }
+        await state.setActive(true)
+        await state.prepare(records: [], deletions: ids)
+        await state.recordDeleteSuccess([ids[0]])
+        await state.recordDeleteFailures([
+            ids[1]: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]),
+            ids[2]: CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: 180.0])
+        ])
+
+        let confirmation = await state.consumeDeleteConfirmation(for: ids)
+
+        XCTAssertEqual(confirmation.confirmedIDs, [ids[0]])
+        XCTAssertEqual(Set(confirmation.failures.keys), Set(ids.suffix(2)))
+        XCTAssertEqual(confirmation.failures[ids[1]]?.retryAfterSeconds, 120)
+        XCTAssertEqual(confirmation.failures[ids[2]]?.retryAfterSeconds, 180)
+        let consumedAgain = await state.consumeDeleteConfirmation(for: ids)
+        XCTAssertTrue(consumedAgain.failures.isEmpty, "later attempts cannot reuse an earlier server retry hint")
+    }
+
     func testDeleteUnknownItemClearsEarlierFailureInSameSend() async {
         let state = PingScopeCKSyncEngineDelegateState()
         let id = CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
@@ -44,10 +178,13 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(confirmation.confirmedIDs, Set(ids.prefix(2)))
         XCTAssertEqual(confirmation.failure?.code, .permissionFailure)
+        XCTAssertEqual(confirmation.failures[ids[2]]?.code, .permissionFailure)
+        XCTAssertEqual(Set(confirmation.failures.keys), [ids[2]])
         XCTAssertFalse(confirmation.allConfirmed)
         let consumedAgain = await state.consumeDeleteConfirmation(for: ids)
         XCTAssertTrue(consumedAgain.confirmedIDs.isEmpty, "a later attempt cannot reuse old acknowledgements")
         XCTAssertNil(consumedAgain.failure)
+        XCTAssertTrue(consumedAgain.failures.isEmpty)
     }
 
     func testBoundaryReturnsOnlyIndividuallyConfirmedDeletions() async throws {

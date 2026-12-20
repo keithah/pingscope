@@ -224,7 +224,11 @@ public struct StarlinkDishDetector: Sendable {
         }
         // Bounded join: a non-cooperative fetch must not outlive the return
         // unjoined (retaining the client/race graph per detection pass).
-        await BoundedTaskLifetime.cancelAndJoin([detectionTask, timeoutTask], within: .milliseconds(500))
+        await BoundedTaskLifetime.cancelAndJoin(
+            [detectionTask, timeoutTask],
+            within: .milliseconds(500),
+            log: DebugLog.write
+        )
         return outcome
     }
 

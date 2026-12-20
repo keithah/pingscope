@@ -39,6 +39,7 @@ extension PingScopeModel {
     }
 
     func loadDraft(from host: HostConfig, enablesLocalNetworkProbesOnSave: Bool = false) {
+        detectedDraftEndpointBaseline = host
         draftHostID = host.id
         editingHostID = host.id
         isCreatingHost = false
