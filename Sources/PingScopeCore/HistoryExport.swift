@@ -118,10 +118,16 @@ public enum HistoryExporter {
     }
 
     private static func textEscapedSingleLine(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "\r\n", with: "\\n")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
+        var escaped = ""
+        for character in raw {
+            switch character {
+            case "\\": escaped += "\\\\"
+            case "\r": escaped += "\\r"
+            case _ where character.isNewline: escaped += "\\n"
+            default: escaped.append(character)
+            }
+        }
+        return escaped
     }
 
     private static func textHeaderLines(host: HostConfig, samplesLabel: String) -> [String] {

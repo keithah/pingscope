@@ -2,6 +2,20 @@ import XCTest
 @testable import PingScopeCore
 
 final class RuntimeBehaviorTests: XCTestCase {
+    func testNetworkChangeCooldownStartsOnlyAfterSuccessfulDelivery() async {
+        let factory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
+        let runtime = PingRuntime(
+            scheduler: MeasurementScheduler(probeFactory: factory),
+            notificationRules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.networkChange])
+        )
+        let failed = await runtime.deliverNetworkChange(previousGateway: "a", currentGateway: "b") { _ in false }
+        let delivered = await runtime.deliverNetworkChange(previousGateway: "b", currentGateway: "c") { _ in true }
+        let suppressed = await runtime.deliverNetworkChange(previousGateway: "c", currentGateway: "d") { _ in true }
+        XCTAssertFalse(failed)
+        XCTAssertTrue(delivered)
+        XCTAssertFalse(suppressed)
+    }
+
     func testConfirmedDownProbeBackoffUsesBaseForDetectionThenDoublesToCap() {
         let base = Duration.seconds(2)
 
@@ -1787,6 +1801,7 @@ final class RuntimeBehaviorTests: XCTestCase {
             scheduler: MeasurementScheduler(probeFactory: probeFactory),
             historyStore: historyStore
         )
+        let events = await recordLifecycleEvents(of: runtime)
         let firstFinished = expectation(description: "first reset finishes")
         let secondFinished = expectation(description: "second reset finishes")
         let firstReset = Task {
@@ -1814,7 +1829,7 @@ final class RuntimeBehaviorTests: XCTestCase {
             secondFinished.fulfill()
         }
         defer { secondReset.cancel() }
-        for _ in 0..<100 { await Task.yield() }
+        guard await waitForLifecycleEvent(.resetCoalesced, in: events) else { return }
 
         let returnedDuringDeletion = await secondCall.didReturn
         let measurementsDuringDeletion = await probeFactory.createdProbeCount
@@ -1823,7 +1838,6 @@ final class RuntimeBehaviorTests: XCTestCase {
 
         await historyStore.releaseDeletions()
         await fulfillment(of: [firstFinished, secondFinished, stopFinished], timeout: 1)
-        for _ in 0..<100 { await Task.yield() }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
         XCTAssertEqual(deletionCount, 1, "overlapping reset calls must not launch independent deletions")
@@ -1846,6 +1860,7 @@ final class RuntimeBehaviorTests: XCTestCase {
             scheduler: MeasurementScheduler(probeFactory: probeFactory),
             historyStore: historyStore
         )
+        let events = await recordLifecycleEvents(of: runtime)
         let firstFinished = expectation(description: "first reset finishes")
         let secondFinished = expectation(description: "second reset finishes")
         let firstReset = Task {
@@ -1871,14 +1886,17 @@ final class RuntimeBehaviorTests: XCTestCase {
             secondFinished.fulfill()
         }
         defer { secondReset.cancel() }
-        for _ in 0..<100 { await Task.yield() }
+        guard await waitForLifecycleEvent(.resetCoalesced, in: events) else { return }
         await runtime.start()
         let measurementsDuringDeletion = await probeFactory.createdProbeCount
         XCTAssertEqual(measurementsDuringDeletion, 0, "a deferred start must wait for deletion")
 
         await historyStore.releaseDeletions()
         await fulfillment(of: [firstFinished, secondFinished, stopFinished], timeout: 1)
-        for _ in 0..<100 where await probeFactory.createdProbeCount == 0 { await Task.yield() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await probeFactory.createdProbeCount == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
         XCTAssertEqual(deletionCount, 1)
@@ -2012,6 +2030,7 @@ final class RuntimeBehaviorTests: XCTestCase {
             scheduler: MeasurementScheduler(probeFactory: probeFactory),
             historyStore: historyStore
         )
+        let events = await recordLifecycleEvents(of: runtime)
         let firstFinished = expectation(description: "first reset finishes")
         let secondFinished = expectation(description: "second reset finishes")
         let firstReset = Task {
@@ -2029,13 +2048,16 @@ final class RuntimeBehaviorTests: XCTestCase {
             secondFinished.fulfill()
         }
         defer { secondReset.cancel() }
-        for _ in 0..<100 { await Task.yield() }
+        guard await waitForLifecycleEvent(.resetCoalesced, in: events) else { return }
         let measurementsDuringDeletion = await probeFactory.createdProbeCount
         XCTAssertEqual(measurementsDuringDeletion, 0)
 
         await historyStore.releaseDeletions()
         await fulfillment(of: [firstFinished, secondFinished], timeout: 1)
-        for _ in 0..<100 where await probeFactory.createdProbeCount == 0 { await Task.yield() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await probeFactory.createdProbeCount == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         let deletionCount = await historyStore.deletionCount
         let measurementsAfterReset = await probeFactory.createdProbeCount
         XCTAssertEqual(deletionCount, 1)

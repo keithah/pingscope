@@ -71,8 +71,25 @@ public final class PingScopeIOSAppSessionModel {
         hosts.first { $0.id == requestedID } ?? hosts.first { $0.id == previousID } ?? hosts.first
     }
 
-    public static func selectionAfterDeletion(in hosts: [HostConfig], currentHostID: UUID) -> UUID? {
-        hosts.contains { $0.id == currentHostID } ? currentHostID : hosts.first?.id
+    public static func selectionAfterDeletion(
+        in hosts: [HostConfig], currentHostID: UUID, pendingHostID: UUID? = nil
+    ) -> UUID? {
+        if let pendingHostID, hosts.contains(where: { $0.id == pendingHostID }) { return pendingHostID }
+        return hosts.contains { $0.id == currentHostID } ? currentHostID : hosts.first?.id
+    }
+
+    public static func canReuseFocusedActivity(
+        previous: HostConfig, requested: HostConfig, pendingHosts: [HostConfig]?
+    ) -> Bool {
+        let target: HostConfig
+        if let pendingHosts {
+            guard let current = pendingHosts.first(where: { $0.id == requested.id }) else { return false }
+            target = current
+        } else {
+            target = requested
+        }
+        return previous.id == target.id && previous.displayName == target.displayName
+            && previous.hasSameProbeConfiguration(as: target)
     }
 
     /// Decides the persisted host-list mutation for a gateway detection while

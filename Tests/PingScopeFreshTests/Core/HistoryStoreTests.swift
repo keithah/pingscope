@@ -1532,6 +1532,15 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(decoded.droppedCount, 0)
     }
 
+    func testTextExportKeepsUnicodeLineSeparatorsAndLiteralEscapesOnOneLine() {
+        let host = HostConfig(
+            displayName: "a\\nb\u{0085}c\u{2028}d\u{2029}e\u{000B}f\u{000C}g\r\nh\ri",
+            address: "example.com"
+        )
+        let text = HistoryExporter.text(samples: [], host: host)
+        XCTAssertEqual(text.split(whereSeparator: \.isNewline)[1], "Host: a\\\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ri")
+    }
+
     func testHistoryExporterHandlesLatencyOutsideIntegerMillisecondRange() {
         let host = HostConfig.defaultInternet
         for seconds in [Int64.min, Int64.max] {

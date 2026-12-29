@@ -293,6 +293,30 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         }
     }
 
+    func testFailedRestorationAfterDeleteConfirmationRetriesWithoutAnotherEdit() async throws {
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let host = HostConfig(displayName: "Restored", address: "restored.example")
+        let service = makeService(
+            history: DrainHardeningOutbox(), boundary: boundary, hosts: [host],
+            sleep: { try await sleeper.sleep(for: $0) }
+        )
+        await service.setEnabled(true, hosts: [host])
+        let initial = await boundary.hostRecords().count
+        let restoredAt = Date().addingTimeInterval(1)
+        await boundary.setNextDeletionUploadHook {
+            await service.reserveHostEdits([host], modifiedAt: restoredAt)
+            await boundary.failNextHostUpload()
+        }
+        await service.deleteHost(id: host.id)
+        try await sleeper.waitForBackoffCount(1)
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { await boundary.hostRecords().count == initial + 1 }
+        let restored = await boundary.hostRecords().last
+        XCTAssertEqual(restored, MonitoredHostRecord(config: host, modifiedAt: restoredAt))
+    }
+
     func testHostDeletionRetryAutomaticallyUploadsCurrentReservedRestoration() async throws {
         let boundary = DrainHardeningBoundary()
         let sleeper = GatedBackoffRecordingSleeper()
@@ -2814,6 +2838,8 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     private var deletionBatchesStorage: [[UUID]] = []
     private var sampleAttemptDatesStorage: [Date] = []
     private var hostConfigsStorage: [HostConfig] = []
+    private var shouldFailHostUpload = false
+    func failNextHostUpload() { shouldFailHostUpload = true }
     private var hostRecordsStorage: [MonitoredHostRecord] = []
     private var remainingWholeUploadFailures = 0
     private var wholeUploadError: Error = DrainHardeningBoundaryError.forced
@@ -2854,6 +2880,10 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
             throw wholeUploadError
         }
         for record in records where record.recordType == PingScopeCloudKitModel.RecordType.monitoredHost {
+            if shouldFailHostUpload {
+                shouldFailHostUpload = false
+                throw DrainHardeningBoundaryError.forced
+            }
             if let host = MonitoredHostRecordMapper.monitoredHost(from: record) {
                 hostConfigsStorage.append(host.config)
                 hostRecordsStorage.append(host)

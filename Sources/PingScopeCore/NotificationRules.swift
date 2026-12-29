@@ -435,7 +435,7 @@ public struct AlertDecisionEngine: Sendable {
         }
     }
 
-    public mutating func evaluateNetworkChange(
+    public func networkChangeCandidate(
         previousGateway: String?,
         currentGateway: String?,
         at date: Date = Date()
@@ -449,9 +449,23 @@ public struct AlertDecisionEngine: Sendable {
             return nil
         }
         guard shouldSend(.networkChange, at: date) else { return nil }
-        let key = CooldownKey(type: .networkChange, hostID: nil)
-        lastSentMonotonicAt[key] = monotonicNow()
         return .networkChange(previousGateway: previousGateway, currentGateway: currentGateway)
+    }
+
+    public mutating func commitNetworkChange() {
+        lastSentMonotonicAt[CooldownKey(type: .networkChange, hostID: nil)] = monotonicNow()
+    }
+
+    public mutating func evaluateNetworkChange(
+        previousGateway: String?,
+        currentGateway: String?,
+        at date: Date = Date()
+    ) -> AlertDecision? {
+        guard let decision = networkChangeCandidate(
+            previousGateway: previousGateway, currentGateway: currentGateway, at: date
+        ) else { return nil }
+        commitNetworkChange()
+        return decision
     }
 
     /// Returns an internet-loss alert decision without committing its

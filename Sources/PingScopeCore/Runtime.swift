@@ -704,6 +704,7 @@ public actor PingRuntime {
     private let historyStore: (any PingHistoryStore)?
     private let historyWriter: HistoryWriteBuffer?
     private var allowsLocalNetworkProbes: Bool
+    private var isDeliveringNetworkChange = false
     private var alertEngine: AlertDecisionEngine
     private let networkDiagnoser = NetworkPerspectiveDiagnoser()
     private var healthByHost: [UUID: HostHealth] = [:]
@@ -1297,6 +1298,22 @@ public actor PingRuntime {
 
     public func updateNotificationRules(_ rules: NotificationRuleSet) {
         alertEngine.rules = rules
+    }
+
+    @discardableResult
+    public func deliverNetworkChange(
+        previousGateway: String, currentGateway: String,
+        deliver: @Sendable (AlertDecision) async -> Bool
+    ) async -> Bool {
+        guard !isDeliveringNetworkChange,
+              let decision = alertEngine.networkChangeCandidate(
+                previousGateway: previousGateway, currentGateway: currentGateway
+              ) else { return false }
+        isDeliveringNetworkChange = true
+        defer { isDeliveringNetworkChange = false }
+        guard await deliver(decision) else { return false }
+        alertEngine.commitNetworkChange()
+        return true
     }
 
     public func evaluateNetworkChange(previousGateway: String?, currentGateway: String?, at date: Date = Date()) -> AlertDecision? {

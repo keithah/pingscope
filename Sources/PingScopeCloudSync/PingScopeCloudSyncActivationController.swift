@@ -79,6 +79,7 @@ public actor PingScopeCloudSyncActivationController {
             await service.setEnabled(false, hosts: hosts)
             return PingScopeCloudSyncActivationState(isEnabled: false, statusText: "Off")
         }
+        defaults.removeObject(forKey: PingScopeCloudSyncPreference.requiresConsentKey)
         defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
         return await attemptEnable(
             hosts: hosts,
@@ -98,6 +99,10 @@ public actor PingScopeCloudSyncActivationController {
         }
         let status = await service.status()
         guard generation == activationGeneration else {
+            return currentPersistedState()
+        }
+        // Startup can race a purge delivered during the engine's initial fetch.
+        if defaults.bool(forKey: PingScopeCloudSyncPreference.requiresConsentKey) {
             return currentPersistedState()
         }
         switch status {

@@ -264,7 +264,7 @@ struct PingScopeIOSApp: App {
                 }
             }
             .alert(
-                "Unable to Share History",
+                "Unable to Share",
                 isPresented: Binding(
                     get: { model.historyExportErrorMessage != nil },
                     set: { isPresented in
@@ -345,6 +345,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private var notificationPromptInFlight = false
     @Published private(set) var hasConfiguredWidget = false
     @Published private(set) var diagnosticsLogText = ""
+    @Published private var diagnosticsExportError: String?
     @Published private var diagnosticsSharePayload: HistorySharePayload?
     private var presentedDiagnosticsSharePayload: HistorySharePayload?
     private var diagnosticsExportGeneration: UInt = 0
@@ -401,6 +402,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private let intentCommandStore = PingScopeIOSIntentCommandStore()
     private var cloudSyncConfigurationGeneration: UInt = 0
     private var hostMutationGeneration: UInt = 0
+    private var pendingFocusedHostID: UUID?
     private var hostSelectionGeneration: UInt = 0
     private var pathDebounceTask: Task<Void, Never>?
     private var pathUpdateGeneration: UInt = 0
@@ -617,7 +619,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     var historyExportErrorMessage: String? {
-        historyExportCoordinator?.errorMessage
+        diagnosticsExportError ?? historyExportCoordinator?.errorMessage
     }
 
     func selectHistoryRange(_ range: HistoryRange) {
@@ -742,6 +744,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     func requestDiagnosticsExport(includesSensitiveDetails: Bool) {
+        diagnosticsExportError = nil
         diagnosticsExportGeneration &+= 1
         let generation = diagnosticsExportGeneration
         Task { @MainActor [weak self] in
@@ -778,6 +781,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 }
                 diagnosticsSharePayload = HistorySharePayload(files: [url])
             } catch {
+                diagnosticsExportError = "Could not save diagnostics for sharing. Check available storage and try again."
                 DebugLog.write("iOS diagnostics export failed: \(error.localizedDescription)")
             }
         }
@@ -810,6 +814,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     func dismissHistoryExportError() {
+        diagnosticsExportError = nil
         historyExportCoordinator?.dismissError()
     }
 
@@ -840,7 +845,13 @@ private final class PingScopeIOSAppModel: ObservableObject {
     func selectHost(_ hostID: UUID) {
         hostSelectionGeneration &+= 1
         let requestedSelectionGeneration = hostSelectionGeneration
+        pendingFocusedHostID = hostID
         runLifecycleTask { model, context in
+            defer {
+                if model.hostSelectionGeneration == requestedSelectionGeneration {
+                    model.pendingFocusedHostID = nil
+                }
+            }
             guard let host = model.hosts.first(where: { $0.id == hostID }) else { return }
             await model.switchToHostAsync(
                 host,
@@ -853,6 +864,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     func selectAllHosts() {
+        pendingFocusedHostID = nil
         if hostScope != .allHosts {
             hostSelectionGeneration &+= 1
         }
@@ -995,11 +1007,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
         }
         guard hostScope == .allHosts else {
             guard let selection = PingScopeIOSAppSessionModel.selectionAfterDeletion(
-                in: hosts, currentHostID: snapshot.host.id
+                in: hosts, currentHostID: snapshot.host.id, pendingHostID: pendingFocusedHostID
             ) else { return }
             let persisted = persistLocalHostState(hosts: hosts, selectedHostID: selection, hostScope: .focused)
             hosts = persisted.hosts
-            if persisted.selectedHost.id != snapshot.host.id {
+            if persisted.selectedHost.id != snapshot.host.id, persisted.selectedHost.id != pendingFocusedHostID {
                 selectHost(persisted.selectedHost.id)
             } else {
                 runLifecycleTask { model, _ in await model.publishWidgetSnapshot() }
@@ -1044,6 +1056,12 @@ private final class PingScopeIOSAppModel: ObservableObject {
         cloudSyncStatusText = enabled ? "Checking iCloud account…" : "Off"
         Task { @MainActor [weak self] in
             if let cloudSyncService = self?.cloudSyncService {
+                await cloudSyncService.setPurgePauseHandler { [weak self] in
+                    guard let self, self.cloudSyncConfigurationGeneration == generation else { return }
+                    self.cloudSyncConfigurationGeneration &+= 1
+                    self.isCloudSyncEnabled = false
+                    self.cloudSyncStatusText = "iCloud data was cleared. Turn sync on again to resume."
+                }
                 await cloudSyncService.setAcceptedHostStateHandler { [weak self] state in
                     await self?.reconcileAcceptedCloudHostState(state)
                 }
@@ -1805,7 +1823,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 return true
             },
             canReuseActivity: { [weak self] in
-                requestedSelectionGeneration == nil || self?.hosts.contains { $0.id == host.id } == true
+                guard let self else { return false }
+                return PingScopeIOSAppSessionModel.canReuseFocusedActivity(
+                    previous: self.snapshot.host, requested: host,
+                    pendingHosts: requestedSelectionGeneration == nil ? nil : self.hosts
+                )
             },
             endActivity: { [weak self] in
                 guard acceptedMutationIsCurrent?() != false else { return }

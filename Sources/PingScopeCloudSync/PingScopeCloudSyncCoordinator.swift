@@ -88,6 +88,8 @@ public protocol CloudSyncEngineBoundary: Sendable {
     /// Called when the app's private database zone is deleted by the server so
     /// local confirmation evidence for its records can be invalidated.
     func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async
+    /// A user purge or encryption reset requires a new explicit opt-in.
+    func setZonePurgeHandler(_ handler: (@Sendable () async -> Void)?) async
 }
 
 public extension CloudSyncEngineBoundary {
@@ -95,6 +97,7 @@ public extension CloudSyncEngineBoundary {
         _ = handler
     }
 
+    func setZonePurgeHandler(_ handler: (@Sendable () async -> Void)?) async { _ = handler }
     func accountIdentifier() async -> String? { nil }
     func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async {
         _ = handler
@@ -177,6 +180,10 @@ public actor PingScopeCloudSyncCoordinator {
 
     func accountIdentifier() async -> String? {
         await boundary.accountIdentifier()
+    }
+
+    func setZonePurgeHandler(_ handler: (@Sendable () async -> Void)?) async {
+        await boundary.setZonePurgeHandler(handler)
     }
 
     func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async {

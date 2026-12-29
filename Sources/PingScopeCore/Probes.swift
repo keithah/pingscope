@@ -474,14 +474,7 @@ struct BoundedTaskLifetime: Sendable {
         await task.value
     }
 
-    static func cancelAndJoin(_ lifetimes: [BoundedTaskLifetime]) async {
-        lifetimes.forEach { $0.task.cancel() }
-        for lifetime in lifetimes {
-            await lifetime.waitForCompletion()
-        }
-    }
-
-    /// Bounded variant: cancels everything, then waits at most `timeout` for
+    /// Cancels everything, then waits at most `timeout` for
     /// the whole group to finish. A task that ignores cancellation must not
     /// wedge its caller forever (scheduler stop, timeout-probe return); on
     /// expiry the stragglers are abandoned — their handles stay alive in the
@@ -511,7 +504,7 @@ struct BoundedTaskLifetime: Sendable {
             gate.finish(true)
         }
         let finished = await gate.value()
-        if !finished {
+        if !finished, timeout > .zero {
             log("cancelAndJoin abandoning \(lifetimes.count) task(s) after \(timeout)")
         }
     }
@@ -646,7 +639,7 @@ public struct ProcessICMPProbe: PingProbe {
             let result = try await AsyncProcess.run(
                 executablePath: "/sbin/ping",
                 // macOS `ping -W` is milliseconds, not seconds.
-                arguments: ["-c", "1", "-W", "\(Int(effectiveTimeout.milliseconds.rounded()))", "--", host.address],
+                arguments: ["-c", "1", "-W", "\(Int(effectiveTimeout.milliseconds.rounded()))", "--", HostAddress(host.address).networkHost],
                 timeout: effectiveTimeout + .seconds(1)
             )
             if result.outputWasTruncated {

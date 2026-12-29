@@ -443,6 +443,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private var uploadsAccepting = false
     private var uploadGateGeneration: UInt = 0
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
+    private var zonePurgeHandler: (@Sendable () async -> Void)?
     private var zoneDeletionHandler: (@Sendable () async -> Void)?
     private var isHandlingAccountChange = false
     private var hasPendingAccountChange = false
@@ -484,6 +485,10 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
 
     public func accountIdentifier() async -> String? {
         try? await engineHost.accountIdentifier()
+    }
+
+    public func setZonePurgeHandler(_ handler: (@Sendable () async -> Void)?) async {
+        zonePurgeHandler = handler
     }
 
     public func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async {
@@ -705,8 +710,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             onRemoteApplyFailure: { [weak self] source in
                 Task.detached { await self?.handleRemoteApplyFailure(from: source) }
             },
-            onZoneDeleted: { [weak self] source in
-                await self?.handleZoneDeletion(from: source)
+            onZoneDeleted: { [weak self] source, purged in
+                await self?.handleZoneDeletion(from: source, purged: purged)
             },
             cancelSyncEngine: cancelSyncEngine
         )
@@ -714,9 +719,17 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         return delegate
     }
 
-    func handleZoneDeletion(from source: PingScopeCKSyncEngineDelegate) async {
+    func handleZoneDeletion(from source: PingScopeCKSyncEngineDelegate, purged: Bool) async {
         guard delegate === source else { return }
-        await zoneDeletionHandler?()
+        if purged {
+            uploadsAccepting = false
+            uploadGateGeneration &+= 1
+            source.retirePersistedStateOwnership()
+            PingScopeCKSyncEngineDelegate.clearPersistedState(for: stateKey)
+            await zonePurgeHandler?()
+        } else {
+            await zoneDeletionHandler?()
+        }
     }
 
     func handleRemoteApplyFailure(from source: PingScopeCKSyncEngineDelegate) {
@@ -1021,7 +1034,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     private let onRemoteChanges: CKSyncEngineBoundary.RemoteChangeHandler
     private let onAccountChange: @Sendable (PingScopeCKSyncEngineDelegate, CKSyncEngine.Event.AccountChange.ChangeType) -> Void
     private let onRemoteApplyFailure: @Sendable (PingScopeCKSyncEngineDelegate) -> Void
-    private let onZoneDeleted: @Sendable (PingScopeCKSyncEngineDelegate) async -> Void
+    private let onZoneDeleted: @Sendable (PingScopeCKSyncEngineDelegate, Bool) async -> Void
     private let cancelSyncEngine: CKSyncEngineBoundary.SyncEngineCancellation
 
     init(
@@ -1029,7 +1042,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         onRemoteChanges: @escaping CKSyncEngineBoundary.RemoteChangeHandler,
         onAccountChange: @escaping @Sendable (PingScopeCKSyncEngineDelegate, CKSyncEngine.Event.AccountChange.ChangeType) -> Void,
         onRemoteApplyFailure: @escaping @Sendable (PingScopeCKSyncEngineDelegate) -> Void = { _ in },
-        onZoneDeleted: @escaping @Sendable (PingScopeCKSyncEngineDelegate) async -> Void = { _ in },
+        onZoneDeleted: @escaping @Sendable (PingScopeCKSyncEngineDelegate, Bool) async -> Void = { _, _ in },
         cancelSyncEngine: @escaping CKSyncEngineBoundary.SyncEngineCancellation = {
             await $0.cancelOperations()
         }
@@ -1178,6 +1191,11 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     func isStaged(_ id: CKRecord.ID) async -> Bool { await state.isStaged(id) }
     func recordDeleteSuccess(_ ids: [CKRecord.ID]) async { await state.recordDeleteSuccess(ids) }
 
+    static func requiresConsentAfterDeletion(_ reason: CKDatabase.DatabaseChange.Deletion.Reason) -> Bool {
+        // Only a deletion by the app can be recovered automatically.
+        reason != .deleted
+    }
+
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
         if case let .accountChange(change) = event {
             switch PingScopeCKSyncAccountChangePolicy.disposition(for: change.changeType) {
@@ -1243,12 +1261,21 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
             }
             await state.recordDeleteFailures(changes.failedRecordDeletes)
         case let .fetchedDatabaseChanges(changes):
-            if changes.deletions.contains(where: { $0.zoneID == PingScopeCloudKitModel.zoneID }) {
+            let deleted = changes.deletions.filter { $0.zoneID == PingScopeCloudKitModel.zoneID }
+            guard !deleted.isEmpty else { return }
+            if deleted.contains(where: { Self.requiresConsentAfterDeletion($0.reason) }) {
+                // Never recreate a user-purged zone. Cancellation must not
+                // synchronously reenter CloudKit from its delegate callback.
+                await state.scheduleCancellation { [cancelSyncEngine] in
+                    await cancelSyncEngine(syncEngine)
+                }
+                await onZoneDeleted(self, true)
+            } else {
                 syncEngine.state.add(pendingDatabaseChanges: [
                     .saveZone(CKRecordZone(zoneID: PingScopeCloudKitModel.zoneID))
                 ])
                 syncEngine.state.hasPendingUntrackedChanges = true
-                await onZoneDeleted(self)
+                await onZoneDeleted(self, false)
             }
         default:
             break

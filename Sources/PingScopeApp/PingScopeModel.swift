@@ -1678,6 +1678,14 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         cloudSyncStatusText = enabled ? "Checking iCloud account…" : "Off"
         Task { @MainActor [weak self] in
             if let cloudSyncService = self?.cloudSyncService {
+                await cloudSyncService.setPurgePauseHandler { [weak self] in
+                    guard let self, self.cloudSyncConfigurationGeneration == generation else { return }
+                    self.cloudSyncConfigurationGeneration &+= 1
+                    self.isApplyingCloudSyncActivationState = true
+                    self.isCloudSyncEnabled = false
+                    self.isApplyingCloudSyncActivationState = false
+                    self.cloudSyncStatusText = "iCloud data was cleared. Turn sync on again to resume."
+                }
                 await cloudSyncService.setAcceptedHostStateHandler { [weak self] state in
                     await self?.reconcileAcceptedCloudHostState(state)
                 }
@@ -1982,8 +1990,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         defer { lastObservedGateway = gateway }
         guard let previousGateway = lastObservedGateway, let gateway, previousGateway != gateway else { return }
         Task {
-            if let alert = await runtime.evaluateNetworkChange(previousGateway: previousGateway, currentGateway: gateway) {
-                await notificationDispatcher.deliver(alert, hosts: snapshot.hosts, waitForPendingAuthorization: false)
+            let dispatcher = notificationDispatcher
+            let hosts = snapshot.hosts
+            await runtime.deliverNetworkChange(previousGateway: previousGateway, currentGateway: gateway) { alert in
+                await dispatcher.deliverIfAuthorized(alert, hosts: hosts)
             }
         }
     }

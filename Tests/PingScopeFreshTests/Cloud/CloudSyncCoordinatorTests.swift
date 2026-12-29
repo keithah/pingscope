@@ -3690,6 +3690,34 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testCloudZoneReasonOnlyRecreatesAppDeletedZones() {
+        XCTAssertFalse(PingScopeCKSyncEngineDelegate.requiresConsentAfterDeletion(.deleted))
+        XCTAssertTrue(PingScopeCKSyncEngineDelegate.requiresConsentAfterDeletion(.purged))
+        XCTAssertTrue(PingScopeCKSyncEngineDelegate.requiresConsentAfterDeletion(.encryptedDataReset))
+    }
+
+    func testAccountPurgeDisablesAutomaticSyncWithoutReplayingOrErasingLocalHosts() async throws {
+        let host = HostConfig(displayName: "Host", address: "host.example")
+        let fixture = makeServiceFixture(hosts: [host], accountIdentifier: "account-A")
+        defer { fixture.cleanup() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+        let activation = PingScopeCloudSyncActivationController(service: fixture.service, defaultsSuiteName: fixture.suiteName)
+        _ = await activation.setEnabledByUser(true, hosts: [host])
+        await fixture.boundary.resetUploads()
+        await fixture.boundary.emitZonePurge()
+        XCTAssertFalse(PingScopeCloudSyncPreference.isEnabled(in: defaults))
+        let state = await activation.activatePersisted(hosts: [host])
+        XCTAssertFalse(state.isEnabled)
+        let calls = await fixture.boundary.uploadCallCount()
+        XCTAssertEqual(calls, 0)
+        XCTAssertEqual(fixture.hostStore.load().state?.hosts, [host])
+        let optedIn = await activation.setEnabledByUser(true, hosts: [host])
+        XCTAssertTrue(optedIn.isEnabled)
+        let uploaded = await fixture.boundary.uploadedHostVersions()
+        XCTAssertEqual(uploaded.map(\.config), [host])
+        await fixture.service.setEnabled(false, hosts: [])
+    }
+
     func testZoneDeletionReplaysLatestHostsAndStopsAfterOptOut() async throws {
         let host = HostConfig(displayName: "Host", address: "host.example")
         let fixture = makeServiceFixture(hosts: [host], accountIdentifier: "account-A")
@@ -4692,6 +4720,9 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
     private let failingUploadAttempts: Set<Int>
     private let unknownItemUploadAttempts: Set<Int>
     private var accountIdentifierValue: String?
+    private var zonePurgeHandler: (@Sendable () async -> Void)?
+    func setZonePurgeHandler(_ handler: (@Sendable () async -> Void)?) async { zonePurgeHandler = handler }
+    func emitZonePurge() async { await zonePurgeHandler?() }
     private var zoneDeletionHandler: (@Sendable () async -> Void)?
     private var attemptCount = 0
     private var successfulUploads: [[CKRecord]] = []

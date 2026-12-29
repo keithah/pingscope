@@ -272,10 +272,6 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         )
     ]
 
-    /// True when `method` came from a case a newer build uses and is preserved
-    /// verbatim; the coerced `.tcp` is only for display/storage, not probing.
-    var hasForeignMethod: Bool { !hasSupportedMethod }
-
     /// False for hosts whose real method this build does not understand: they
     /// stay stored/synced (with their raw method) but must not be probed with
     /// the TCP fallback, which would fabricate latency/failure history and

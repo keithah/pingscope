@@ -98,6 +98,39 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(requests.map(\.title), ["Test Host is down", "Test Host is down"])
     }
 
+    func testDownWhileAwaitingConsentIsDeliveredOnceIfStillDownAfterGrant() async {
+        let host = makeHost()
+        for interruption in ["none", "denial", "recovery", "scope change"] {
+            let center = RecordingIOSNotificationCenter(authorization: .notDetermined)
+            let engine = PingScopeIOSNotificationEngine(
+                center: center, rules: NotificationRuleSet(cooldown: .zero, alertTypes: [.hostDown]), hosts: [host]
+            )
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+            switch interruption {
+            case "denial":
+                await center.setAuthorization(.denied)
+                await engine.refreshAuthorization()
+            case "recovery":
+                await engine.ingest(
+                    .success(hostID: host.id, latency: .milliseconds(10)), previousStatus: .down, currentStatus: .healthy
+                )
+            case "scope change":
+                await engine.update(hosts: [], includesAllHosts: false)
+                await engine.update(hosts: [host], includesAllHosts: false)
+            default: break
+            }
+            let before = await center.requests()
+            XCTAssertTrue(before.isEmpty)
+            await center.setAuthorization(.authorized)
+            await engine.refreshAuthorization()
+            for _ in 0..<2 {
+                await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+            }
+            let after = await center.requests()
+            XCTAssertEqual(after.map(\.title), interruption == "none" ? ["Test Host is down"] : [], interruption)
+        }
+    }
+
     func testFocusedHostDownThenRecoverySchedulesOneOfEach() async {
         let center = RecordingIOSNotificationCenter(authorization: .authorized)
         let host = makeHost()
@@ -510,6 +543,21 @@ final class IOSNotificationEngineTests: XCTestCase {
 
         let requests = await center.requests()
         XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testNetworkChangeScheduleFailureLeavesCooldownAvailable() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.networkChange])
+        )
+        await engine.evaluateNetworkChange(previousGateway: "a", currentGateway: "b")
+        await center.setFailSchedules(false)
+        await engine.evaluateNetworkChange(previousGateway: "b", currentGateway: "c")
+        await engine.evaluateNetworkChange(previousGateway: "c", currentGateway: "d")
+        let attempts = await center.scheduleAttemptCount()
+        let delivered = await center.recordedRequests()
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(delivered.count, 1)
     }
 
     func testFailedScheduleDoesNotBurnCooldownAndLaterSuccessCommits() async {

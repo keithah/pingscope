@@ -67,7 +67,11 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
                     if deleteDuringPreparation { hosts.removeFirst() }
                     return true
                 },
-                canReuseActivity: { hosts.contains { $0.id == focused.id } },
+                canReuseActivity: {
+                    PingScopeIOSAppSessionModel.canReuseFocusedActivity(
+                        previous: focused, requested: focused, pendingHosts: hosts
+                    )
+                },
                 endActivity: { await activity.endOwned { ended.append($0) } },
                 completeScopeSwitch: {
                     guard let target = PingScopeIOSAppSessionModel.pendingSelection(
@@ -90,13 +94,27 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testSameHostEndpointEditRequiresNewActivity() {
+        let previous = HostConfig(displayName: "Host", address: "old.example")
+        var updated = previous
+        updated.address = "new.example"
+        let reuse = PingScopeIOSAppSessionModel.canReuseFocusedActivity
+        XCTAssertTrue(reuse(previous, previous, nil))
+        XCTAssertFalse(reuse(previous, updated, nil))
+        XCTAssertFalse(reuse(previous, previous, [updated]))
+    }
+
+    @MainActor
     func testDeletionKeepsTheFocusedHostUnlessItWasRemoved() {
         let first = HostConfig(displayName: "First", address: "first.example")
         let focused = HostConfig(displayName: "Focused", address: "focused.example")
         let selection = PingScopeIOSAppSessionModel.selectionAfterDeletion
-        XCTAssertEqual(selection([first, focused], focused.id), focused.id)
-        XCTAssertEqual(selection([first], focused.id), first.id)
-        XCTAssertNil(selection([], focused.id))
+        XCTAssertEqual(selection([first, focused], focused.id, nil), focused.id)
+        XCTAssertEqual(selection([first], focused.id, nil), first.id)
+        XCTAssertNil(selection([], focused.id, nil))
+        let pending = HostConfig(displayName: "Pending", address: "pending.example")
+        XCTAssertEqual(selection([first, pending], focused.id, pending.id), pending.id)
+        XCTAssertEqual(selection([first, focused], focused.id, pending.id), focused.id)
     }
 
     @MainActor

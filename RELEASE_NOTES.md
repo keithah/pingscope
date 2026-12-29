@@ -14,6 +14,8 @@ App Store and TestFlight users can update as usual.
 ## Monitoring and history
 
 - Fixed cases where a permission prompt or settings change could suppress the next outage alert.
+- HTTPS checks measure the first response. Server errors in the 500–599 range now count as failures.
+- Clearing PingScope data in iCloud or resetting encrypted data pauses sync. Local hosts and history remain on the device. Turn sync on again to resume.
 - Improved recovery from stalled probes, network changes and unexpected Starlink readings.
 - Preserve latency spikes and failures in history graphs. Exports handle spreadsheet formulas and private network details more carefully.
 - Fixed CloudKit retries and deletions so interrupted sync is less likely to lose edits or bring back removed hosts. iCloud Sync remains opt-in.

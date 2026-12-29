@@ -141,6 +141,21 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         }
     }
 
+    /// Background gateway changes must not wait for or open a consent sheet.
+    func deliverIfAuthorized(_ decision: AlertDecision, hosts: [HostConfig]) async -> Bool {
+        let permission = await authorizationForDelivery(waitForPendingAuthorization: false)
+        guard permission.allowed, !Task.isCancelled, let operations = notificationOperationsIfAvailable() else {
+            return false
+        }
+        do {
+            try await operations.add(Self.notificationRequest(for: decision, hosts: hosts))
+            return true
+        } catch {
+            logger?("notification delivery failed category=\(decision.logCategory) code=\((error as NSError).code)")
+            return false
+        }
+    }
+
     private static func notificationRequest(for decision: AlertDecision, hosts: [HostConfig]) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
         let message = NotificationMessage(decision: decision, hosts: hosts)

@@ -3,11 +3,12 @@ import Foundation
 import PingScopeCore
 
 public enum PingScopeCloudSyncPreference {
+    static let requiresConsentKey = "PingScope.CloudSync.RequiresConsentAfterPurge"
     public static let enabledKey = "PingScope.CloudSync.Enabled"
     public static let automaticStartFailureCountKey = "PingScope.CloudSync.AutomaticStartFailureCount"
 
     public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: enabledKey)
+        !defaults.bool(forKey: requiresConsentKey) && defaults.bool(forKey: enabledKey)
     }
 }
 
@@ -337,6 +338,12 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         guard confirmedAccountIdentifier != identifier else { return }
         confirmedAccountIdentifier = identifier
         defaults.set(identifier, forKey: Self.confirmedAccountDefaultsKey)
+    }
+
+    func recordZonePurge() {
+        defaults.set(true, forKey: PingScopeCloudSyncPreference.requiresConsentKey)
+        defaults.set(false, forKey: PingScopeCloudSyncPreference.enabledKey)
+        clearConfirmedAccount()
     }
 
     func clearConfirmedAccount() {
@@ -1267,6 +1274,7 @@ public actor PingScopeCloudSyncService {
     private let sleep: @Sendable (Duration) async throws -> Void
     private let beforeDisableCoordinatorTeardown: @Sendable () async -> Void
     private let afterDisableAuthorizationTeardown: @Sendable () async -> Void
+    private var syncPausedAfterPurge: (@MainActor @Sendable () -> Void)?
     private var requestedSyncEnabled = false
     private var requestedHosts: [HostConfig] = []
     private var isSyncEnabled = false
@@ -1386,6 +1394,10 @@ public actor PingScopeCloudSyncService {
         await receiver.setAcceptedHostStateHandler(handler)
     }
 
+    public func setPurgePauseHandler(_ handler: @escaping @MainActor @Sendable () -> Void) {
+        syncPausedAfterPurge = handler
+    }
+
     public func setEnabled(_ enabled: Bool, hosts: [HostConfig]) async {
         // Capture the input before actor hops. A later remote acceptance
         // must not give this request a fresh timestamp or queue position.
@@ -1420,6 +1432,10 @@ public actor PingScopeCloudSyncService {
         }
         guard await versions.preparePersistence(tombstoneStore: tombstoneStore),
               isCurrentTransition(transition), requestedSyncEnabled else { return }
+        await coordinator.setZonePurgeHandler { [weak self] in
+            await self?.handleZonePurge()
+        }
+        guard isCurrentTransition(transition), requestedSyncEnabled else { return }
         await coordinator.setZoneDeletionHandler { [weak self] in
             await self?.handleZoneDeletion()
         }
@@ -1519,6 +1535,29 @@ public actor PingScopeCloudSyncService {
 
     private func isSyncRequested() -> Bool {
         requestedSyncEnabled
+    }
+
+    private func handleZonePurge() async {
+        zoneDeletionGeneration &+= 1
+        lifecycleGeneration &+= 1
+        let transition = lifecycleGeneration
+        requestedSyncEnabled = false
+        cancelHostReplay()
+        cancelScheduledHostDeletionRetry()
+        let cancelledDrain = beginStoppingSampleDrain()
+        await versions.recordZonePurge()
+        if isCurrentTransition(transition) { await syncPausedAfterPurge?() }
+        // CloudKit can be inside start() or sendChanges(). Let the delegate
+        // return before waiting for the coordinator to tear down the engine.
+        Task { [weak self] in
+            await self?.finishZonePurge(transition)
+            await cancelledDrain?.value
+        }
+    }
+
+    private func finishZonePurge(_ transition: UInt) async {
+        guard isCurrentTransition(transition), !requestedSyncEnabled else { return }
+        await setEnabled(false, hosts: [])
     }
 
     private func handleZoneDeletion() async {
@@ -2323,7 +2362,14 @@ public actor PingScopeCloudSyncService {
         // Reuse the original reservation, execution-time validator and positive
         // acknowledgement path. No new timestamp or app edit is needed after
         // a delayed deletion finally releases a current restoration.
-        _ = await uploadHostVersions(restorations, lifecycle: lifecycle)
+        guard !restorations.isEmpty else { return }
+        let zone = zoneDeletionGeneration
+        let result = await uploadHostVersions(restorations, lifecycle: lifecycle)
+        guard !result.confirmed, canUploadHosts(lifecycle: lifecycle, zone: zone) else { return }
+        // The tombstone is gone. Re-read the latest saved host list on retry
+        // so a later edit or another deletion wins over this restoration.
+        hostReplayPending = true
+        scheduleHostReplayRetry(serverDelay: result.retryAfter)
     }
 
     private func uploadHostDeletions(

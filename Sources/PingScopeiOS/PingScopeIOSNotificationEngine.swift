@@ -124,6 +124,9 @@ public actor PingScopeIOSNotificationEngine {
     private var hostByID: [UUID: HostConfig]
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
+    // A grant alone is not evidence of an ongoing outage. Consume this
+    // transition only on the next measurement if the host is still down.
+    private var downWhileAwaitingConsent = Set<UUID>()
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
     private let monotonicNow: @Sendable () -> ContinuousClock.Instant
     private var retryAuthorizationAt: ContinuousClock.Instant?
@@ -135,6 +138,7 @@ public actor PingScopeIOSNotificationEngine {
     /// scheduling, so an overlapping ingest could otherwise generate and
     /// schedule the same transition twice before the first commits.
     private var pendingScheduleKeys: Set<PendingScheduleKey> = []
+    private var isSchedulingNetworkChange = false
     private var isSchedulingInternetLoss = false
 
     public init(
@@ -184,6 +188,7 @@ public actor PingScopeIOSNotificationEngine {
         // the same schedule as a timed-out read. Never override a denial.
         let pendingConfirmation = status.needsConsentCheck && cachedAuthorization?.permitsScheduling == true
         let authorization = pendingConfirmation ? (cachedAuthorization ?? status) : status
+        if authorization == .denied { downWhileAwaitingConsent.removeAll() }
         cachedAuthorization = authorization
         retryAuthorizationAt = status == .unknown || pendingConfirmation
             ? monotonicNow().advanced(by: .seconds(30)) : nil
@@ -203,6 +208,7 @@ public actor PingScopeIOSNotificationEngine {
         // Each controller resets its live health at session/scope reconfiguration;
         // stale results must not make the first new failure look like an
         // all-host internet outage.
+        downWhileAwaitingConsent.removeAll(keepingCapacity: true)
         latestResultByHostID.removeAll(keepingCapacity: true)
         decisionEngine.prune(activeHostIDs: activeHostIDs)
     }
@@ -216,17 +222,28 @@ public actor PingScopeIOSNotificationEngine {
         previousStatus: HealthStatus,
         currentStatus: HealthStatus
     ) async {
-        guard await permitsScheduling() else { return }
+        let authorized = await permitsScheduling()
         guard let host = hostByID[result.hostID],
               host.isEnabled,
               host.hasSupportedMethod,
               host.notifications != .muted,
               let hostLifetime = hostLifetimeByID[result.hostID] else { return }
 
+        if currentStatus != .down {
+            downWhileAwaitingConsent.remove(result.hostID)
+        }
+        guard authorized else {
+            if cachedAuthorization == .notDetermined, currentStatus == .down, previousStatus != .down,
+               decisionEngine.rules.alertTypes.contains(.hostDown) {
+                downWhileAwaitingConsent.insert(result.hostID)
+            }
+            return
+        }
+        let pendingDown = downWhileAwaitingConsent.remove(result.hostID) != nil
         latestResultByHostID[result.hostID] = result
         let transitionCandidate = decisionEngine.transitionAlertCandidate(
             result: result,
-            previousStatus: previousStatus,
+            previousStatus: pendingDown ? .healthy : previousStatus,
             currentStatus: currentStatus
         )
 
@@ -287,12 +304,14 @@ public actor PingScopeIOSNotificationEngine {
         at date: Date = Date()
     ) async {
         guard await permitsScheduling() else { return }
-        guard let decision = decisionEngine.evaluateNetworkChange(
+        guard !isSchedulingNetworkChange, let decision = decisionEngine.networkChangeCandidate(
             previousGateway: previousGateway,
             currentGateway: currentGateway,
             at: date
         ) else { return }
-        await schedule(decision)
+        isSchedulingNetworkChange = true
+        defer { isSchedulingNetworkChange = false }
+        if await schedule(decision) { decisionEngine.commitNetworkChange() }
     }
 
     private func internetLossDecision(at date: Date) -> AlertDecision? {

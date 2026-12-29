@@ -81,6 +81,7 @@ final class StarlinkHTTP2SessionTests: XCTestCase {
 
     func testInvalidOrTruncatedResponseFailsWithoutWaitingForConnectionClose() async throws {
         let cases: [(HTTP2Frame, StarlinkStatusFetchError)] = [
+            (.init(type: .rstStream, flags: 0, streamID: 1, payload: Data(count: 4)), .unavailable),
             (.init(type: .data, flags: 0x08, streamID: 1, payload: Data([2, 0])), .invalidStatus),
             (.init(type: .data, flags: HTTP2FrameFlags.endStream, streamID: 1, payload: Data([0, 0])), .invalidStatus),
             (.init(type: .headers, flags: HTTP2FrameFlags.endStream, streamID: 1, payload: Data()), .invalidStatus),
@@ -155,11 +156,10 @@ final class StarlinkHTTP2SessionTests: XCTestCase {
     }
 
     func testOversizedResponseFailsAsResponseTooLarge() async throws {
-        // Declares a gRPC payload far beyond the 256KB cap, so the session can
-        // never assemble a complete frame and must bail once the buffered data
-        // crosses the cap instead of growing without bound.
+        // Declare a legal maximum-sized frame. The final DATA chunk crosses
+        // the cap, so only the accumulated-size check can reject it.
         var oversized = Data([0])
-        var declaredLength = UInt32(1_000_000).bigEndian
+        var declaredLength = UInt32(256 * 1024 - 5).bigEndian
         withUnsafeBytes(of: &declaredLength) { oversized.append(contentsOf: $0) }
         var wire = Data()
         var remaining = 300 * 1024

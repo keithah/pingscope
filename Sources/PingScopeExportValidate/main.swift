@@ -3,16 +3,33 @@ import PingScopeCore
 
 @main
 struct PingScopeExportValidate {
-    static func main() async throws {
-        let arguments = ArgumentParser(arguments: Array(CommandLine.arguments.dropFirst()))
+    static func main() async {
+        do {
+            try await validate()
+        } catch {
+            FileHandle.standardError.write(Data("Export validation failed: \(error)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func validate() async throws {
+        let arguments = try ArgumentParser(arguments: Array(CommandLine.arguments.dropFirst()))
         try arguments.validateOptionValues()
         let databasePath = try arguments.requiredValue(after: "--db")
         let outputDirectoryPath = try arguments.requiredValue(after: "--output-dir")
         let hostID = try UUID(uuidString: arguments.requiredValue(after: "--host-id")).unwrap("Invalid --host-id")
         let displayName = arguments.value(after: "--name") ?? "Export Validation Host"
         let address = arguments.value(after: "--address") ?? "unknown"
-        let method = PingMethod(rawValue: arguments.value(after: "--method") ?? "tcp") ?? .tcp
-        let port = UInt16(arguments.value(after: "--port") ?? "")
+        guard let method = PingMethod(rawValue: arguments.value(after: "--method") ?? "tcp") else {
+            throw ValidationError("Invalid --method")
+        }
+        let port: UInt16?
+        if let raw = arguments.value(after: "--port") {
+            guard let parsed = UInt16(raw), parsed > 0 else { throw ValidationError("Invalid --port") }
+            port = parsed
+        } else {
+            port = nil
+        }
         let rangeSecondsValue: TimeInterval
         if arguments.has("--range-seconds") {
             guard let rawRangeSeconds = arguments.value(after: "--range-seconds"),
@@ -68,19 +85,11 @@ private struct ArgumentParser {
         "--port", "--range-seconds",
     ]
 
-    private static func isKnownOptionToken(_ token: String) -> Bool {
-        if knownFlags.contains(token) { return true }
-        if let equals = token.firstIndex(of: "="), token.hasPrefix("--") {
-            return knownFlags.contains(String(token[..<equals]))
-        }
-        return false
-    }
-
     private let presentFlags: Set<String>
     private let optionValues: [String: String]
     private let flagsMissingValues: [String]
 
-    init(arguments: [String]) {
+    init(arguments: [String]) throws {
         var present = Set<String>()
         var values: [String: String] = [:]
         var missing: [String] = []
@@ -100,7 +109,7 @@ private struct ArgumentParser {
             if Self.knownFlags.contains(token) {
                 present.insert(token)
                 if index + 1 < arguments.count,
-                   !Self.isKnownOptionToken(arguments[index + 1]) {
+                   !arguments[index + 1].hasPrefix("--") {
                     values[token] = arguments[index + 1]
                     index += 2
                 } else {
@@ -108,7 +117,7 @@ private struct ArgumentParser {
                     index += 1
                 }
             } else {
-                index += 1
+                throw ValidationError("Unexpected argument: \(token)")
             }
         }
         presentFlags = present

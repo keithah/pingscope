@@ -136,15 +136,9 @@ public final class HistoryExportCoordinator: ObservableObject {
         self.service = service ?? HistoryStructuredExportService()
     }
 
-    public func requestExport(
-        host: HostConfig,
-        range: HistoryRange,
-        format: HistoryExportFormat,
-        now: Date = Date()
-    ) async {
+    private func beginRequest() -> UInt64 {
         requestGeneration &+= 1
         didFinishCurrentRequest = false
-        let generation = requestGeneration
         errorMessage = nil
         if let existing = sharePayload {
             if existing.id != presentedSharePayload?.id {
@@ -152,6 +146,16 @@ public final class HistoryExportCoordinator: ObservableObject {
             }
             sharePayload = nil
         }
+        return requestGeneration
+    }
+
+    public func requestExport(
+        host: HostConfig,
+        range: HistoryRange,
+        format: HistoryExportFormat,
+        now: Date = Date()
+    ) async {
+        let generation = beginRequest()
         guard let store else {
             errorMessage = "History storage is unavailable. Monitoring can continue normally."
             return
@@ -179,16 +183,7 @@ public final class HistoryExportCoordinator: ObservableObject {
         presentation: HistoryReportPresentation,
         format: HistoryReportFormat
     ) async {
-        requestGeneration &+= 1
-        didFinishCurrentRequest = false
-        let generation = requestGeneration
-        errorMessage = nil
-        if let existing = sharePayload {
-            if existing.id != presentedSharePayload?.id {
-                service.removeTemporaryFiles(existing.files)
-            }
-            sharePayload = nil
-        }
+        let generation = beginRequest()
         do {
             let payload = try await service.exportReport(
                 presentation: presentation,
@@ -206,16 +201,7 @@ public final class HistoryExportCoordinator: ObservableObject {
     }
 
     public func requestMap(_ request: HistoryMapExportRequest) async {
-        requestGeneration &+= 1
-        didFinishCurrentRequest = false
-        let generation = requestGeneration
-        errorMessage = nil
-        if let existing = sharePayload {
-            if existing.id != presentedSharePayload?.id {
-                service.removeTemporaryFiles(existing.files)
-            }
-            sharePayload = nil
-        }
+        let generation = beginRequest()
         do {
             let payload = try await service.exportMap(request: request)
             guard !Task.isCancelled else {
