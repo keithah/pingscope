@@ -212,8 +212,12 @@ if ! public_key=$("${GENERATE_KEYS}" --account "${SPARKLE_KEY_ACCOUNT}" -p); the
   echo "Cannot read the Sparkle key for ${SPARKLE_KEY_ACCOUNT}. Unlock the signing keychain or restore the original key." >&2
   exit 65
 fi
-expected_key=$(plutil -extract SUPublicEDKey raw "${SCRIPT_DIR}/../Configuration/Info.plist")
-if [[ -z "${expected_key}" || "${public_key}" != "${expected_key}" ]]; then
+if ! expected_key=$(plutil -extract SUPublicEDKey raw "${SCRIPT_DIR}/../Configuration/Info.plist") ||
+    [[ -z "${expected_key}" ]]; then
+  echo "Cannot read SUPublicEDKey from Configuration/Info.plist." >&2
+  exit 65
+fi
+if [[ "${public_key}" != "${expected_key}" ]]; then
   echo "Sparkle key for ${SPARKLE_KEY_ACCOUNT} does not match SUPublicEDKey in Configuration/Info.plist." >&2
   exit 65
 fi

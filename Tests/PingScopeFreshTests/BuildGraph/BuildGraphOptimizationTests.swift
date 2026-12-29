@@ -903,12 +903,16 @@ final class BuildGraphOptimizationTests: XCTestCase {
         let plist = try Data(contentsOf: root.appendingPathComponent("Configuration/Info.plist"))
         let info = try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any]
         let expectedKey = try XCTUnwrap(info?["SUPublicEDKey"] as? String)
+        let failedLookup = directory.appendingPathComponent("plutil")
+        try Data("#!/bin/sh\nexit 1\n".utf8).write(to: failedLookup)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failedLookup.path)
         // An intentionally incomplete notary configuration stops the success
         // case before any keychain access, builds or requests to Apple.
-        for (key, diagnostic) in [
-            ("", "Cannot read the Sparkle key"),
-            ("wrong-key", "does not match SUPublicEDKey"),
-            (expectedKey, "Notary API key auth requires"),
+        for (key, path, diagnostic) in [
+            ("", "/usr/bin:/bin", "Cannot read the Sparkle key"),
+            ("wrong-key", "/usr/bin:/bin", "does not match SUPublicEDKey"),
+            (expectedKey, "\(directory.path):/usr/bin:/bin", "Cannot read SUPublicEDKey"),
+            (expectedKey, "/usr/bin:/bin", "Notary API key auth requires"),
         ] {
             let result = try runShellCommand(
                 executable: root.appendingPathComponent("scripts/release-github.sh"),
@@ -917,7 +921,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
                     "--provisioning-profile", tool.path, "--widget-provisioning-profile", tool.path,
                 ],
                 environment: [
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": path,
                     "SPARKLE_GENERATE_KEYS": tool.path,
                     "SPARKLE_KEY_ACCOUNT": "test-account",
                     "TEST_PUBLIC_KEY": key,
