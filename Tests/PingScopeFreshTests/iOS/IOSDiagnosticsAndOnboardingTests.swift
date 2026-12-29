@@ -78,6 +78,27 @@ final class IOSDiagnosticsAndOnboardingTests: XCTestCase {
         XCTAssertTrue(bundle.contains("Location: <redacted>"))
     }
 
+    func testRedactedDiagnosticsCoverNestedNetworkNamesAndStructuredLogFields() {
+        let sample = PingResult.success(
+            hostID: UUID(), latency: .milliseconds(24),
+            location: SampleLocation(latitude: 37, longitude: -122, networkName: "Home, west")
+        )
+        let bundle = PingScopeIOSDiagnosticsBundle.text(
+            metadata: .init(appName: "PingScope", version: "2.0", build: "200", buildFlavor: "App Store"),
+            logText: """
+            last seen on Home, west
+            {"ssid":"Coffee, shop; annex","latitude":3.42e+1}
+            lat=+42.75 lng=-10.99
+            probe failed: timeout
+            """,
+            hosts: [], recentSamples: [sample], privacy: .redacted
+        )
+        for value in ["Home, west", "Coffee", "shop", "annex", "3.42", "42.75", "10.99"] {
+            XCTAssertFalse(bundle.contains(value), value)
+        }
+        XCTAssertTrue(bundle.contains("probe failed: timeout"))
+    }
+
     func testDiagnosticsBundleMayIncludeCoordinatesAndNetworkNamesAfterExplicitOptIn() {
         let host = HostConfig.defaultInternet
         let sample = PingResult.success(

@@ -513,6 +513,20 @@ final class PingScopeIOSHistoryMapPresentationTests: XCTestCase {
         XCTAssertTrue(presentation.summary.networkLabels.isEmpty)
     }
 
+    func testMapKeepsCoordinatesWhenImportedMeasurementsCannotBeDisplayed() throws {
+        var sample = locatedSuccess(id: 702, at: 1_235, latency: 12, latitude: 37.7, longitude: -122.4)
+        sample.location?.horizontalAccuracy = .greatestFiniteMagnitude
+        let point = try XCTUnwrap(HistoryMapPresentation(samples: [sample]).points.first)
+        XCTAssertNil(point.horizontalAccuracy)
+        XCTAssertNil(HistoryMapPointDetailPresentation(point: point).horizontalAccuracyText)
+        XCTAssertEqual(HistoryMapPointDetailPresentation(point: point).readingText, "12 ms")
+
+        sample.latency = .seconds(Int64.max)
+        let invalid = try XCTUnwrap(HistoryMapPresentation(samples: [sample]).points.first)
+        XCTAssertNil(invalid.latencyMilliseconds)
+        XCTAssertEqual(HistoryMapWorstZonePresentation(point: invalid).readingText, "Failed")
+    }
+
     func testHistoryMapPointDetailUsesOnlyRealPerSampleFields() throws {
         let success = locatedSuccess(
             id: 700,

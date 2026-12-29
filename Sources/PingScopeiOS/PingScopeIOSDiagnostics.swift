@@ -45,10 +45,12 @@ public struct PingScopeIOSDiagnosticsPrivacy: Equatable, Sendable {
 
 public enum PingScopeIOSDiagnosticsBundle {
     private static let networkNameExpression = try! NSRegularExpression(
-        pattern: #"(?i)(ssid|network(?: name)?)\s*[=:]\s*[^\n,;]+"#
+        // Unquoted SSIDs can contain commas and semicolons. Only a line break
+        // reliably ends a free-form value.
+        pattern: #"(?i)\b(ssid|network(?:[ _-]?name)?)["']?\h*[=:]\h*(?:"(?:\\.|[^"\\\r\n])*"|[^\r\n]+)"#
     )
     private static let locationExpression = try! NSRegularExpression(
-        pattern: #"(?i)(latitude|longitude|lat|lon)\s*[=:]\s*-?\d+(?:\.\d+)?"#
+        pattern: #"(?i)\b(latitude|longitude|lat|lon|lng)["']?\h*[=:]\h*["']?[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?"#
     )
     public static func text(
         metadata: PingScopeIOSDiagnosticsMetadata,
@@ -115,6 +117,7 @@ public enum PingScopeIOSDiagnosticsBundle {
         var literals = Set<String>()
         if !privacy.includesNetworkNames {
             literals.formUnion(samples.compactMap(\.networkName))
+            literals.formUnion(samples.compactMap(\.location?.networkName))
         }
         if !privacy.includesLocation {
             for location in samples.compactMap(\.location) {

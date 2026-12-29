@@ -15,7 +15,7 @@ import WidgetKit
 import os
 @preconcurrency import UserNotifications
 
-private let iOSAppLogger = Logger(
+nonisolated private let iOSAppLogger = Logger(
     subsystem: "com.hadm.PingScope",
     category: "AppLifecycle"
 )
@@ -1312,6 +1312,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
         switch phase {
         case .active:
+            activateHistoryLocation()
             powerMonitor?.setBackgrounded(false)
             runLifecycleTask { model, context in
                 await model.refreshNotificationConfiguration()
@@ -1474,7 +1475,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     /// Set when the OS background task expires, cleared when the expiration
     /// cleanup actually runs. Covers the case where the cleanup op is
     /// dropped (epoch revalidation/FIFO deadline) before it can flush.
-    private static let backgroundExpirationPendingKey = "PingScope.iOS.backgroundExpirationPending"
+    nonisolated private static let backgroundExpirationPendingKey = "PingScope.iOS.backgroundExpirationPending"
 
     private func startNetworkPathMonitoring() {
         let locationSnapshotStore = historyLocationService.snapshotStore

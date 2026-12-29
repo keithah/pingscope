@@ -27,6 +27,7 @@ final class HistoryLocationService {
     }
 
     deinit {
+        activationTask?.cancel()
         fixRefreshTask?.cancel()
     }
 
@@ -38,8 +39,12 @@ final class HistoryLocationService {
             let status = await Task.detached {
                 CLLocationManager.authorizationStatus()
             }.value
-            guard !Task.isCancelled else { return }
-            self?.applyDiscoveredAuthorization(status)
+            guard let self else { return }
+            activationTask = nil
+            // An explicit permission request may have installed a controller
+            // while discovery was pending. Its delegate owns subsequent updates.
+            guard !Task.isCancelled, controller == nil else { return }
+            applyDiscoveredAuthorization(status)
         }
     }
 
