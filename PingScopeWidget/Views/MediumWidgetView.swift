@@ -7,7 +7,7 @@ struct MediumWidgetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let snapshot = entry.snapshot {
+            if let snapshot = entry.snapshot, !snapshot.hosts.isEmpty {
                 let healthByHostID = snapshot.healthByHostID
                 let presentation = snapshot.graphPresentation
                 WidgetHostKey(presentation: presentation, healthByHostID: healthByHostID)

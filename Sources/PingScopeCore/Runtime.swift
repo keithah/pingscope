@@ -788,6 +788,7 @@ public actor PingRuntime {
         historyStore: (any PingHistoryStore)? = nil,
         allowsLocalNetworkProbes: Bool = true,
         notificationRules: NotificationRuleSet = NotificationRuleSet(),
+        alertClock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         logger: (@Sendable (String) -> Void)? = nil
     ) {
         self.hostStore = hostStore
@@ -795,7 +796,7 @@ public actor PingRuntime {
         self.historyStore = historyStore
         self.historyWriter = historyStore.map { HistoryWriteBuffer(store: $0, logger: logger) }
         self.allowsLocalNetworkProbes = allowsLocalNetworkProbes
-        self.alertEngine = AlertDecisionEngine(rules: notificationRules)
+        self.alertEngine = AlertDecisionEngine(rules: notificationRules, monotonicNow: alertClock)
     }
 
     /// Latest-state stream. Deliberately conflating (`bufferingNewest(1)`): a slow

@@ -276,7 +276,6 @@ public struct AlertDecisionEngine: Sendable {
         public let decision: AlertDecision
         fileprivate let type: AlertType
         fileprivate let signature: String
-        fileprivate let date: Date
     }
 
     /// Host-scoped alert types (down / recovered / high latency) cool down per
@@ -520,7 +519,7 @@ public struct AlertDecisionEngine: Sendable {
     /// alert the engine would emit, without committing cooldown state.
     public mutating func diagnosisAlertCandidate(
         _ diagnosis: NetworkPerspectiveDiagnosis,
-        at date: Date = Date()
+        at _: Date = Date()
     ) -> DiagnosisAlertCandidate? {
         guard rules.isEnabled else { return nil }
 
@@ -552,8 +551,7 @@ public struct AlertDecisionEngine: Sendable {
         return DiagnosisAlertCandidate(
             decision: candidate.decision,
             type: candidate.type,
-            signature: signature,
-            date: date
+            signature: signature
         )
     }
 

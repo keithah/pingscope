@@ -557,6 +557,34 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
+    func testLateInternetLossAcknowledgementCoalescesSamplesAndStartsCooldownAtAcceptance() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let clock = NotificationTestMonotonicClock()
+        let host = makeHost()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.internetLoss]),
+            hosts: [host], includesAllHosts: true, scheduleTimeout: .milliseconds(50), monotonicNow: { clock.now }
+        )
+        let sample = failure(host: host, at: Date())
+        await engine.ingest(sample, previousStatus: .healthy, currentStatus: .down)
+        clock.advance(by: .seconds(200))
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        let pending = await center.scheduleAttemptCount()
+        XCTAssertEqual(pending, 1)
+        let confirmation = expectation(description: "late internet-loss delivery recorded")
+        clock.observeNextRead { confirmation.fulfill() }
+        await center.releaseSchedule()
+        await fulfillment(of: [confirmation], timeout: 2)
+        clock.advance(by: .seconds(100))
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        let duringCooldown = await center.scheduleAttemptCount()
+        XCTAssertEqual(duringCooldown, 1)
+        clock.advance(by: .seconds(200))
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        let afterCooldown = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterCooldown, 2)
+    }
+
     func testStalledNetworkChangeReturnsAndCoalescesOnlyUntilTheCooldownExpires() async {
         let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
         let clock = NotificationTestMonotonicClock()

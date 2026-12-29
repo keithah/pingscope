@@ -16,7 +16,7 @@ struct LargeWidgetView: View {
                 WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
             }
 
-            if let snapshot = entry.snapshot {
+            if let snapshot = entry.snapshot, !snapshot.hosts.isEmpty {
                 let healthByHostID = snapshot.healthByHostID
                 let presentation = snapshot.graphPresentation
                 let layout = WidgetLargeFamilyLayout(hostCount: presentation.legend.count)

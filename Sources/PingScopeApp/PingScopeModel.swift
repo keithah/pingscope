@@ -1004,6 +1004,24 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         isCreatingHost = true
     }
 
+    private static func reconcileDetectedEndpoint(
+        of committed: inout HostConfig,
+        saved: HostConfig,
+        baseline: HostConfig,
+        current: HostConfig
+    ) {
+        if saved.address == baseline.address {
+            committed.address = current.address
+        }
+        // Preserve the user's method and port together if either changed.
+        guard saved.probeConfigurationMethodKey == baseline.probeConfigurationMethodKey,
+              (saved.port ?? saved.method.defaultPort ?? 0) == (baseline.port ?? baseline.method.defaultPort ?? 0) else {
+            return
+        }
+        committed.method = current.method
+        committed.port = current.port
+    }
+
     func addDraftHost() {
         var host = draftHost
         guard host.validationErrors.isEmpty else { return }
@@ -1047,15 +1065,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 // replace that draft's untouched endpoint with the current one.
                 if resolvesPendingIdentity || hasNewAutomaticObservation {
                     committedHost.id = gateway.id
-                    if savedHost.address == gatewayEndpointBaseline.address {
-                        committedHost.address = gateway.address
-                    }
-                    if savedHost.probeConfigurationMethodKey == gatewayEndpointBaseline.probeConfigurationMethodKey,
-                       (savedHost.port ?? savedHost.method.defaultPort ?? 0)
-                        == (gatewayEndpointBaseline.port ?? gatewayEndpointBaseline.method.defaultPort ?? 0) {
-                        committedHost.method = gateway.method
-                        committedHost.port = gateway.port
-                    }
+                    Self.reconcileDetectedEndpoint(
+                        of: &committedHost, saved: savedHost, baseline: gatewayEndpointBaseline, current: gateway
+                    )
                     if savedHost.tier == gatewayEndpointBaseline.tier,
                        savedHost.preservedForeignTierRawValue == gatewayEndpointBaseline.preservedForeignTierRawValue {
                         committedHost.tier = gateway.tier
@@ -1067,15 +1079,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                let observationID = self?.completedAutomaticStarlinkObservations[starlinkEndpointBaseline.id],
                observationID != starlinkObservationID,
                let current = await runtime.currentSnapshot().hosts.first(where: { $0.id == starlinkEndpointBaseline.id }) {
-                if savedHost.address == starlinkEndpointBaseline.address {
-                    committedHost.address = current.address
-                }
-                if savedHost.probeConfigurationMethodKey == starlinkEndpointBaseline.probeConfigurationMethodKey,
-                   (savedHost.port ?? savedHost.method.defaultPort ?? 0)
-                    == (starlinkEndpointBaseline.port ?? starlinkEndpointBaseline.method.defaultPort ?? 0) {
-                    committedHost.method = current.method
-                    committedHost.port = current.port
-                }
+                Self.reconcileDetectedEndpoint(
+                    of: &committedHost, saved: savedHost, baseline: starlinkEndpointBaseline, current: current
+                )
             }
             await runtime.upsertHost(committedHost)
         }

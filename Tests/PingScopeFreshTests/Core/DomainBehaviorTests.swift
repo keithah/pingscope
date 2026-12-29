@@ -2011,20 +2011,3 @@ final class DomainBehaviorTests: XCTestCase {
         XCTAssertEqual(evidence.map(\.downCount), expected.map(\.down), file: file, line: line)
     }
 }
-
-private final class TestMonotonicClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var current: ContinuousClock.Instant
-
-    init(start: ContinuousClock.Instant = ContinuousClock.now) {
-        current = start
-    }
-
-    var now: ContinuousClock.Instant {
-        lock.withLock { current }
-    }
-
-    func advance(by duration: Duration) {
-        lock.withLock { current = current.advanced(by: duration) }
-    }
-}

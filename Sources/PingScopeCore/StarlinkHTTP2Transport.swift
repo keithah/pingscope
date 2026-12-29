@@ -187,8 +187,16 @@ private final class StarlinkHTTP2Session: @unchecked Sendable {
                 if frame.flags & HTTP2FrameFlags.endStream != 0 { throw StarlinkStatusFetchError.invalidStatus }
             case .headers where frame.streamID == 1 && frame.flags & HTTP2FrameFlags.endStream != 0:
                 throw StarlinkStatusFetchError.invalidStatus
-            case .goaway,
-                 .rstStream where frame.streamID == 1:
+            case .goaway:
+                // RFC 9113 §6.8 permits an accepted stream to finish during
+                // graceful shutdown. Stream 1 is the only request we send.
+                guard frame.streamID == 0, frame.payload.count >= 8 else {
+                    throw StarlinkStatusFetchError.invalidStatus
+                }
+                let lastStream = frame.payload.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } & 0x7fff_ffff
+                let noError = frame.payload.dropFirst(4).prefix(4).allSatisfy { $0 == 0 }
+                guard lastStream >= 1, noError else { throw StarlinkStatusFetchError.unavailable }
+            case .rstStream where frame.streamID == 1:
                 throw StarlinkStatusFetchError.unavailable
             default:
                 break

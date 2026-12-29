@@ -122,6 +122,22 @@ final class StarlinkHTTP2SessionTests: XCTestCase {
         XCTAssertEqual(received, response)
     }
 
+    func testGracefulGoawayAllowsAlreadyAcceptedResponseToFinish() async throws {
+        let response = grpcFrame(message: Data("status".utf8))
+        for lastStream in [UInt32(1), 0x7fff_ffff, 0x8000_0001] {
+            var last = lastStream.bigEndian
+            let payload = withUnsafeBytes(of: &last) { Data($0) } + Data(count: 4)
+            var wire = HTTP2Frame(type: .goaway, flags: 0, streamID: 0, payload: payload).encoded()
+            wire.append(HTTP2Frame(type: .data, flags: HTTP2FrameFlags.endStream, streamID: 1, payload: response).encoded())
+            let server = try XCTUnwrap(ScriptedHTTP2Server(behavior: .respond(wire)))
+            defer { server.shutdown() }
+            let received = try await StarlinkHTTP2Transport().unary(
+                path: "/test", requestFrame: grpcFrame(message: Data()), host: host(port: server.port)
+            )
+            XCTAssertEqual(received, response)
+        }
+    }
+
     func testGoawayFrameFailsAsUnavailable() async throws {
         let wire = HTTP2Frame(type: .goaway, flags: 0, streamID: 0, payload: Data(count: 8)).encoded()
         let server = try XCTUnwrap(ScriptedHTTP2Server(behavior: .respond(wire)))

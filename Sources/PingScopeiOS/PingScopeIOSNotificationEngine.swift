@@ -139,9 +139,14 @@ public actor PingScopeIOSNotificationEngine {
     /// scheduling, so an overlapping ingest could otherwise generate and
     /// schedule the same transition twice before the first commits.
     private var pendingScheduleKeys: Set<PendingScheduleKey> = []
-    private var networkChangeID: UUID?
-    private var networkChangeTimedOutAt: ContinuousClock.Instant?
-    private var isSchedulingInternetLoss = false
+    private enum NetworkAlert: Hashable, Sendable { case change, internetLoss }
+
+    private struct PendingNetworkAlert: Sendable {
+        let id = UUID()
+        var timedOutAt: ContinuousClock.Instant?
+    }
+
+    private var pendingNetworkAlerts: [NetworkAlert: PendingNetworkAlert] = [:]
 
     public init(
         center: any PingScopeIOSNotificationScheduling,
@@ -263,14 +268,9 @@ public actor PingScopeIOSNotificationEngine {
 
         // Coalesce the outage request only. Another host can cross its own
         // threshold while the first request is suspended and may still fail.
-        if !isSchedulingInternetLoss, let internetLoss = internetLossDecision(at: result.timestamp) {
-            isSchedulingInternetLoss = true
-            let delivered = await schedule(internetLoss)
-            isSchedulingInternetLoss = false
-            if delivered {
-                decisionEngine.commitInternetLoss(at: result.timestamp)
-                return
-            }
+        if let internetLoss = internetLossDecision(at: result.timestamp),
+           await scheduleNetworkAlert(internetLoss, type: .internetLoss) {
+            return
         }
 
         if let transitionCandidate {
@@ -318,30 +318,39 @@ public actor PingScopeIOSNotificationEngine {
         at date: Date = Date()
     ) async {
         guard await permitsScheduling() else { return }
-        // A timed-out add can still succeed. Coalesce changes until its
-        // reply or one cooldown interval, so a missing reply cannot block
-        // network alerts permanently. A late success starts a fresh cooldown.
-        if networkChangeID != nil {
-            guard let timedOut = networkChangeTimedOutAt,
-                  timedOut.duration(to: monotonicNow()) >= decisionEngine.rules.cooldown else { return }
-        }
-        guard !Task.isCancelled, let decision = decisionEngine.networkChangeCandidate(
-            previousGateway: previousGateway,
-            currentGateway: currentGateway,
-            at: date
+        guard let decision = decisionEngine.networkChangeCandidate(
+            previousGateway: previousGateway, currentGateway: currentGateway, at: date
         ) else { return }
-        let id = UUID()
-        networkChangeID = id
-        networkChangeTimedOutAt = nil
-        await schedule(decision, networkID: id)
-        if networkChangeID == id { networkChangeTimedOutAt = monotonicNow() }
+        _ = await scheduleNetworkAlert(decision, type: .change)
     }
 
-    private func finishNetworkChange(_ id: UUID, delivered: Bool) {
-        guard networkChangeID == id else { return }
-        networkChangeID = nil
-        networkChangeTimedOutAt = nil
-        if delivered { decisionEngine.commitNetworkChange() }
+    private func scheduleNetworkAlert(_ decision: AlertDecision, type: NetworkAlert) async -> Bool {
+        // A timed-out add can still succeed. Suppress only the same alert
+        // until a reply or one cooldown interval, then permit a new owner.
+        guard !Task.isCancelled else { return false }
+        if let pending = pendingNetworkAlerts[type] {
+            guard let timeout = pending.timedOutAt,
+                  timeout.duration(to: monotonicNow()) >= decisionEngine.rules.cooldown else { return false }
+        }
+        let pending = PendingNetworkAlert()
+        pendingNetworkAlerts[type] = pending
+        let delivered = await schedule(decision) { [weak self] accepted in
+            await self?.finishNetworkAlert(type, id: pending.id, delivered: accepted)
+        }
+        if pendingNetworkAlerts[type]?.id == pending.id {
+            pendingNetworkAlerts[type]?.timedOutAt = monotonicNow()
+        }
+        return delivered
+    }
+
+    private func finishNetworkAlert(_ type: NetworkAlert, id: UUID, delivered: Bool) {
+        guard pendingNetworkAlerts[type]?.id == id else { return }
+        pendingNetworkAlerts[type] = nil
+        guard delivered else { return }
+        switch type {
+        case .change: decisionEngine.commitNetworkChange()
+        case .internetLoss: decisionEngine.commitInternetLoss()
+        }
     }
 
     private func internetLossDecision(at date: Date) -> AlertDecision? {
@@ -367,14 +376,17 @@ public actor PingScopeIOSNotificationEngine {
     }
 
     @discardableResult
-    private func schedule(_ decision: AlertDecision, networkID: UUID? = nil) async -> Bool {
+    private func schedule(
+        _ decision: AlertDecision,
+        completion: (@Sendable (Bool) async -> Void)? = nil
+    ) async -> Bool {
         let request = PingScopeIOSNotificationRequest(decision: decision, hosts: hosts)
-        let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) { [weak self, center] in
+        let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) { [center] in
             do {
                 try await center.schedule(request)
-                if let networkID { await self?.finishNetworkChange(networkID, delivered: true) }
+                await completion?(true)
             } catch {
-                if let networkID { await self?.finishNetworkChange(networkID, delivered: false) }
+                await completion?(false)
                 throw error
             }
         }
