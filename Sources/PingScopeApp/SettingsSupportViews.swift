@@ -302,7 +302,7 @@ struct UnitNumberField: View {
     @State private var text: String
     @State private var showsValidationError = false
     @State private var isEditing = false
-    private let validationMessage = "Enter a valid number for this setting. The previous value was kept."
+    private let validationMessage = "Use a period for decimals and omit thousands separators. The previous value was kept."
 
     init(value: Binding<Double>, unit: String, width: CGFloat) {
         self._value = value
@@ -374,8 +374,9 @@ struct UnitNumberField: View {
     }
 
     private static func number(from text: String) -> Double? {
-        let cleaned = text.replacingOccurrences(of: ",", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // The field displays ungrouped numbers with a decimal point.
+        // Never guess whether a comma means a decimal or grouping separator.
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
         // Double("inf") / Double("nan") / Double("1e30") all parse; reject
         // anything non-finite or beyond any sane field range outright.

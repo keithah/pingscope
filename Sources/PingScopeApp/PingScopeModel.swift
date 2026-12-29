@@ -612,7 +612,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                         return PingScopeCloudSyncPreference.isEnabled(in: defaults)
                     }
                 ) { [weak service] _ in
-                    await service?.drainPendingSampleDeletions()
+                    await service?.schedulePendingSampleDeletionDrain()
                 }
                 historyStore = NetworkCapturedHistoryStore(
                     destination: CloudSyncingHistoryStore(destination: sqliteHistoryStore, service: service),

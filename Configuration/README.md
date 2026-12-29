@@ -22,7 +22,7 @@ Separates Xcode infrastructure from Swift Package Manager source code, enabling 
   - Hardened runtime with application and team identifiers
   - Production CloudKit container and push notification environment
   - Shared app group and network client access
-  - Enables ICMP raw socket access
+  - Runs the system ping tool for ICMP probes outside the app sandbox
   - Used by Developer ID build scheme
 
 ### Info.plist

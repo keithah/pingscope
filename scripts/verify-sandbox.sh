@@ -127,10 +127,29 @@ PRIVACY_CHECK
     # 5c. Check collected-data declarations
     echo
     echo "5c. Checking collected-data declarations..."
-    if grep -q "NSPrivacyCollectedDataTypePreciseLocation" "$PRIVACY_MANIFEST"; then
+    if python3 - "$PRIVACY_MANIFEST" <<'LOCATION_CHECK'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    manifest = plistlib.load(handle)
+entries = manifest.get("NSPrivacyCollectedDataTypes", [])
+locations = [
+    entry for entry in entries
+    if isinstance(entry, dict)
+    and entry.get("NSPrivacyCollectedDataType") == "NSPrivacyCollectedDataTypePreciseLocation"
+]
+valid = len(locations) == 1 and (
+    locations[0].get("NSPrivacyCollectedDataTypeLinked") is True
+    and locations[0].get("NSPrivacyCollectedDataTypeTracking") is False
+    and locations[0].get("NSPrivacyCollectedDataTypePurposes") == ["NSPrivacyCollectedDataTypePurposeAppFunctionality"]
+)
+raise SystemExit(0 if valid else 1)
+LOCATION_CHECK
+    then
         echo "✓ PreciseLocation collected data: DECLARED"
     else
-        echo "✗ PreciseLocation collected data: NOT DECLARED (ERROR - location tagging stores coordinates)"
+        echo "✗ PreciseLocation collected data declaration must be linked, for app functionality only, with tracking off"
         EXIT_CODE=1
     fi
 else

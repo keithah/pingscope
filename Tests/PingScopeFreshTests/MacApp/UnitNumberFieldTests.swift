@@ -78,6 +78,16 @@ final class UnitNumberFieldTests: XCTestCase {
         XCTAssertEqual(value, 500, "the action must see the committed value without another run-loop turn")
     }
 
+    func testAmbiguousCommaCannotSilentlyMultiplyTheValue() throws {
+        var value = 60.0
+        let editor = try makeEditor(value: Binding(get: { value }, set: { value = $0 }))
+        defer { editor.window.close() }
+        editor.type("1,5")
+        XCTAssertTrue(editor.window.makeFirstResponder(nil))
+        XCTAssertEqual(value, 60)
+        assertDisplayedText("60", in: editor)
+    }
+
     func testInvalidEditKeepsOriginalValueAcrossValidPrefixes() throws {
         var value = 60.0
         let editor = try makeEditor(value: Binding(get: { value }, set: { value = $0 }))

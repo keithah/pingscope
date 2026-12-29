@@ -2511,6 +2511,26 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertNil(weakOldDelegate.value, file: file, line: line)
     }
 
+    func testBlockedCancellationAfterFailedStartupReleasesEngineAndAllowsRestart() async throws {
+        let fixture = makeRealBoundaryFixture(forceCancelTimeout: .milliseconds(100))
+        let gate = DeferredCancellationGate()
+        fixture.host.setCancellationHook { await gate.run() }
+        fixture.host.setSendHook { delegate in await delegate.setActive(false) }
+        let outcome = await TimeoutRace.run(.seconds(2), joinTimeout: .zero) {
+            try await fixture.boundary.start()
+        }
+        let events = await fixture.host.events()
+        await gate.release()
+        guard case let .failure(failure) = outcome else { return XCTFail("Expected bounded startup failure") }
+        XCTAssertEqual(failure.error as? CloudSyncBoundaryError, .inactive)
+        XCTAssertEqual(events.suffix(2), [.cancel, .release])
+        fixture.host.setSendHook { _ in }
+        try await fixture.boundary.start()
+        await fixture.boundary.stop()
+        let releases = await fixture.host.events().filter { $0 == .release }
+        XCTAssertEqual(releases.count, 2)
+    }
+
     func testBlockedEngineCancellationStillReleasesHandleAndAllowsRestart() async throws {
         let fixture = makeRealBoundaryFixture(forceCancelTimeout: .milliseconds(100))
         let gate = DeferredCancellationGate()

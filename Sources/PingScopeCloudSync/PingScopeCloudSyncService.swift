@@ -1671,7 +1671,9 @@ public actor PingScopeCloudSyncService {
     /// history on other devices (and this one, after a token reset).
     public func deleteSamples(ids: [UUID]) async throws {
         try await markSampleDeletions(ids)
-        await drainPendingSampleDeletions()
+        // The retry owns the durable queue until the server deadline. A
+        // newly recorded deletion need not keep this caller waiting for it.
+        await startPendingSampleDeletionDrain()?.value
     }
 
     /// Durably queues sample deletions without attempting upload, so local
@@ -1696,11 +1698,17 @@ public actor PingScopeCloudSyncService {
     /// activation state derived from it) never waits on a deletion backlog.
     /// The coordinator serializes uploads,
     /// and failures stay queued for the next drain.
-    private func schedulePendingSampleDeletionDrain() {
+    public func schedulePendingSampleDeletionDrain() {
         _ = startPendingSampleDeletionDrain()
     }
 
+    /// Explicit synchronization barrier for callers that need to observe
+    /// the next attempt. Pruning and local edits use the nonblocking scheduler.
     public func drainPendingSampleDeletions() async {
+        if let retry = sampleDeletionRetryTask {
+            await retry.value
+            return
+        }
         await startPendingSampleDeletionDrain()?.value
     }
 
@@ -1708,7 +1716,7 @@ public actor PingScopeCloudSyncService {
         guard isSyncEnabled, requestedSyncEnabled else { return nil }
         sampleDeletionDrainRequested = true
         if let sampleDeletionDrainTask { return sampleDeletionDrainTask }
-        if let sampleDeletionRetryTask { return sampleDeletionRetryTask }
+        guard sampleDeletionRetryTask == nil else { return nil }
         let drainLifecycle = lifecycleGeneration
         let task = Task { await self.runPendingSampleDeletionDrain(lifecycle: drainLifecycle) }
         sampleDeletionDrainTask = task
@@ -1851,7 +1859,7 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
 
     public func deleteSamples(ids: [UUID]) async throws {
         try await deleteLocallyAndQueue(ids: ids)
-        Task.detached { await service.drainPendingSampleDeletions() }
+        Task.detached { await service.schedulePendingSampleDeletionDrain() }
     }
 
     private func deleteLocallyAndQueue(ids: [UUID]) async throws {
@@ -1984,7 +1992,7 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
             await destination.prune(olderThan: cutoff)
         }
         // One drain for the whole prune, not one per chunk.
-        Task.detached { await service.drainPendingSampleDeletions() }
+        Task.detached { await service.schedulePendingSampleDeletionDrain() }
     }
     public func deleteAll() async {
         // Local reset only. Propagating deleteAll would erase every

@@ -456,7 +456,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             sqliteHistoryStore.setRetentionPruneHandler(
                 shouldMirrorDeletions: { PingScopeCloudSyncPreference.isEnabled() }
             ) { [weak service] _ in
-                await service?.drainPendingSampleDeletions()
+                await service?.schedulePendingSampleDeletionDrain()
             }
             loadedHistoryStore = CloudSyncingHistoryStore(destination: sqliteHistoryStore, service: service)
             cloudSyncService = service

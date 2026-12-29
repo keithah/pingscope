@@ -133,6 +133,8 @@ scripts/test-ui.sh --adhoc    # no team certificate (this is what CI runs)
 
 With XcodeBuildMCP, `test_macos` (CLI: `xcodebuildmcp macos test --profile ui-tests`) uses the `ui-tests` profile in `.xcodebuildmcp/config.yaml`. The `UI Tests` GitHub Actions workflow runs the same scheme on every pull request and uploads the `.xcresult` bundle.
 
+For an isolated debug session, set `PINGSCOPE_DEBUG_LOG_URL` to a writable file path before launching a DEBUG build. The app reads it once. Release builds ignore this variable.
+
 UI tests launch a DEBUG build with `PINGSCOPE_UI_TESTING=1`. That mode (`Sources/PingScopeApp/UITestingEnvironment.swift`) gives each launch a wiped defaults suite, a temporary history database, its own single-instance lock, and no iCloud sync or Sparkle updater, so a run never touches an installed PingScope's hosts, history, or iCloud data. The test host shares the installed app's bundle ID, so starting a run quits a running PingScope; reopen it afterwards. Release builds ignore the variable. Tests find controls by accessibility identifier (`popover.*`, `settings.*`, `history.*`); add one when you add a control a test needs. The first local run asks macOS to allow Xcode's test runner to control the computer (Accessibility).
 
 Validation coverage:
@@ -225,4 +227,4 @@ GNU Affero General Public License v3.0. See `LICENSE`.
 
 ## Privacy
 
-PingScope stores settings, samples, history, exports, and optional widget snapshots locally on your device. It does not collect analytics, sell data, or require an account. See `PRIVACY.md`.
+PingScope stores settings, samples, history, exports, and optional widget snapshots locally on your device. If you enable iCloud Sync, retained history and host settings also sync through your private iCloud database. Reset Everything on Mac leaves synced history in iCloud. PingScope does not collect analytics, sell data, or require a PingScope account. See [the privacy policy](PRIVACY.md).

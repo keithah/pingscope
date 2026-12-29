@@ -844,6 +844,34 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testNewDeletionReturnsWhileAnEarlierRetryIsSleeping() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let first = UUID(), second = UUID()
+        await boundary.failWholeUploads(count: 1, error: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]))
+        try await service.deleteSamples(ids: [first])
+        try await sleeper.waitForBackoffCount(1)
+        let result = await TimeoutRace.run(.seconds(1), joinTimeout: .zero) {
+            try await service.deleteSamples(ids: [second])
+        }
+        guard case .success = result else {
+            await service.setEnabled(false, hosts: [])
+            return XCTFail("A durable deletion should not wait for the retry timer")
+        }
+        let pending = try await history.pendingSampleDeletions()
+        XCTAssertEqual(pending, [first, second])
+        let attempts = await boundary.deletionBatches()
+        XCTAssertEqual(attempts, [[first]])
+        XCTAssertTrue(sleeper.releaseNext())
+        try await waitForDrain { (try? await history.pendingSampleDeletions().isEmpty) == true }
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testDeletionRetryHonorsServerDelayBeyondLocalCapAndNestedErrors() async throws {
         let itemID = CKRecord.ID(recordName: UUID().uuidString, zoneID: PingScopeCloudKitModel.zoneID)
         let scenarios: [(CKError, Duration)] = [
