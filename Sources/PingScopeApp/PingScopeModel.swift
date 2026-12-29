@@ -2099,7 +2099,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         case let .detected(host):
             handleGatewayObservation(host.address, resolvedHost: resolvedHost)
         case .notFound:
-            handleGatewayObservation(nil, resolvedHost: nil)
+            // A missing route during handoff or on a VPN does not prove a
+            // path failure. Keep the last address and let NWPath own status.
+            return
         case .failed:
             DebugLog.write("gateway observation failed currentStatus=\(currentNetworkStatus.rawValue)")
         case .cancelled:
@@ -2107,17 +2109,11 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private func handleGatewayObservation(_ gateway: String?, resolvedHost: HostConfig?) {
+    private func handleGatewayObservation(_ gateway: String, resolvedHost: HostConfig?) {
         DebugLog.write("gateway observation gateway=\(DebugLog.redacted(gateway)) currentStatus=\(currentNetworkStatus.rawValue)")
-        if gateway == nil, currentNetworkStatus == .connected {
-            handleNetworkStatus(.noInternet)
-        }
         if let resolvedHost {
             syncDefaultGatewayHost(resolvedHost)
         }
-        // A missing route during a handoff is not a new gateway. Keep the
-        // last address and retry only while observing the same destination.
-        guard let gateway else { return }
         if let previous = lastObservedGateway, previous != gateway {
             pendingGatewayChange = GatewayChange(previous: previous, current: gateway)
         }
@@ -2151,9 +2147,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         lastObservedGateway = nil
     }
 
-    private func handleNetworkStatus(_ status: NetworkConnectivityStatus, forceRestart: Bool = false) {
+    @discardableResult
+    func handleNetworkStatus(_ status: NetworkConnectivityStatus, forceRestart: Bool = false) -> Task<Void, Never>? {
         let changedStatus = status != currentNetworkStatus
-        guard changedStatus || forceRestart else { return }
+        guard changedStatus || forceRestart else { return nil }
         DebugLog.write("network status handled status=\(status.rawValue) changedStatus=\(changedStatus) forceRestart=\(forceRestart)")
         if changedStatus {
             currentNetworkStatus = status
@@ -2166,11 +2163,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             startNetworkMonitoring()
         }
         Task { await runtime.restartScheduler() }
-        guard changedStatus else { return }
-        guard status != .noInternet else { return }
-        guard notificationRules.isEnabled, enabledNetworkStatusAlerts.contains(status) else { return }
-        Task {
-            await notificationDispatcher.deliver(.networkStatus(status), hosts: snapshot.hosts, waitForPendingAuthorization: false)
+        guard changedStatus, notificationRules.isEnabled, enabledNetworkStatusAlerts.contains(status) else { return nil }
+        return Task { [notificationDispatcher, hosts = snapshot.hosts] in
+            await notificationDispatcher.deliver(.networkStatus(status), hosts: hosts, waitForPendingAuthorization: false)
         }
     }
 

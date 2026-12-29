@@ -1622,7 +1622,8 @@ final class HistoryStoreTests: XCTestCase {
             )
             let text = try String(contentsOf: url, encoding: .utf8)
             XCTAssertEqual(count, min(limit, 2))
-            XCTAssertTrue(text.contains("Samples: \(count)"))
+            let header = try XCTUnwrap(text.components(separatedBy: "\n\n").first)
+            XCTAssertEqual(header.components(separatedBy: "\n").last?.trimmingCharacters(in: .whitespaces), "Samples: \(count)")
         }
         for (offset, expected) in [(1, 0), (-1, 1), (-11, 2)] {
             let count = try await store.exportSamples(
@@ -1631,7 +1632,7 @@ final class HistoryStoreTests: XCTestCase {
             let text = try String(contentsOf: url, encoding: .utf8)
             XCTAssertEqual(count, expected)
             let header = try XCTUnwrap(text.components(separatedBy: "\n\n").first)
-            XCTAssertTrue(header.contains("Samples: \(expected)"))
+            XCTAssertEqual(header.components(separatedBy: "\n").last?.trimmingCharacters(in: .whitespaces), "Samples: \(expected)")
             XCTAssertFalse(text.contains("Samples: Unknown"))
         }
     }

@@ -1142,6 +1142,32 @@ final class MacNotificationDispatcherTests: XCTestCase {
         await fixture.close()
     }
 
+    func testInternetLossMessageDescribesThresholdInsteadOfEveryHost() async {
+        let center = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        await dispatcher.deliver(.internetLoss, hosts: [], waitForPendingAuthorization: false)
+        let messages = await center.deliveredBodies
+        XCTAssertEqual(messages, ["Failed probes reached your internet-loss threshold."])
+    }
+
+    func testNoInternetPathAlertHonorsSelectionAndIgnoresRepeatObservations() async throws {
+        let fixture = try NotificationModelFixture()
+        let model = try XCTUnwrap(fixture.model)
+        await fixture.center.resetPermission(to: .authorized)
+        model.enabledNetworkStatusAlerts = [.noInternet]
+        let alert = try XCTUnwrap(model.handleNetworkStatus(.noInternet))
+        await alert.value
+        XCTAssertNil(model.handleNetworkStatus(.noInternet, forceRestart: true))
+        model.enabledNetworkStatusAlerts = []
+        XCTAssertNil(model.handleNetworkStatus(.notConnected))
+        XCTAssertNil(model.handleNetworkStatus(.noInternet))
+        model.handleGatewayObservation(.detected(.defaultGatewayHost(address: "192.168.1.1")), resolvedHost: nil)
+        XCTAssertEqual(model.currentNetworkStatus, .noInternet, "A gateway cannot override an unavailable system path")
+        let delivered = await fixture.center.deliveredTitles
+        XCTAssertEqual(delivered, ["No Internet"])
+        await fixture.close()
+    }
+
     func testGatewayChangeSurvivesMissingRouteAndRetriesOnlyFailedDelivery() async throws {
         for loseRoute in [false, true] {
             let fixture = try NotificationModelFixture(alertTypes: [.networkChange])
@@ -1150,10 +1176,14 @@ final class MacNotificationDispatcherTests: XCTestCase {
             let first = HostConfig.defaultGatewayHost(address: "192.168.1.1")
             let second = HostConfig.defaultGatewayHost(address: "192.168.2.1")
             model.handleGatewayObservation(.detected(first), resolvedHost: nil)
-            if loseRoute { model.handleGatewayObservation(.notFound, resolvedHost: nil) }
+            if loseRoute {
+                model.handleGatewayObservation(.notFound, resolvedHost: nil)
+                XCTAssertEqual(model.currentNetworkStatus, .connected, "A route lookup miss cannot override the system path")
+            }
             await fixture.center.failNextAdd()
             model.handleGatewayObservation(.detected(second), resolvedHost: nil)
             await model.gatewayDeliveryTask?.value
+            XCTAssertEqual(model.currentNetworkStatus, .connected)
             let afterFailure = await fixture.center.deliveredTitles
             XCTAssertEqual(afterFailure, ["Network changed"], "a stable route may not be observed again for 30 minutes")
             for _ in 0..<2 {
@@ -1205,6 +1235,7 @@ private actor NotificationOperationProbe {
     private(set) var cancelledRequestCount = 0
     private(set) var permissionReadCount = 0
     private(set) var deliveredTitles: [String] = []
+    private(set) var deliveredBodies: [String] = []
 
     init(state: NotificationPermissionState) {
         self.state = state
@@ -1214,7 +1245,7 @@ private actor NotificationOperationProbe {
         MacNotificationOperations(
             permissionState: { await self.readPermission() },
             requestAuthorization: { try await self.request() },
-            add: { try await self.record($0.content.title, identifier: $0.identifier) }
+            add: { try await self.record($0.content.title, body: $0.content.body, identifier: $0.identifier) }
         )
     }
 
@@ -1280,7 +1311,7 @@ private actor NotificationOperationProbe {
     }
 
     private(set) var requestIDs: [String] = []
-    private func record(_ title: String, identifier: String) async throws {
+    private func record(_ title: String, body: String, identifier: String) async throws {
         requestIDs.append(identifier)
         addAttempts += 1
         if shouldHoldAdd {
@@ -1292,6 +1323,7 @@ private actor NotificationOperationProbe {
             throw NotificationOperationError.forced
         }
         deliveredTitles.append(title)
+        deliveredBodies.append(body)
     }
 }
 
@@ -1329,7 +1361,7 @@ private final class NotificationModelFixture {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        savedSettings = Dictionary(uniqueKeysWithValues: ["notificationRules", "widgetsEnabled"].map {
+        savedSettings = Dictionary(uniqueKeysWithValues: ["notificationRules", "widgetsEnabled", "enabledNetworkStatusAlerts"].map {
             ($0, UITestingEnvironment.defaults.object(forKey: $0))
         })
         let rules = NotificationRuleSet(cooldown: .zero, alertTypes: alertTypes)
