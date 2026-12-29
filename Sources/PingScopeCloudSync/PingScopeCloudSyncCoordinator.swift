@@ -15,6 +15,17 @@ public enum PingScopeCloudSyncStatus: Equatable, Sendable {
     case syncing
     case accountUnavailable
     case failed(String)
+
+    public var settingsText: String {
+        switch self {
+        case .off: "Off"
+        case .checkingAccount: "Checking iCloud account…"
+        case .idle: "Sync enabled"
+        case .syncing: "Syncing…"
+        case .accountUnavailable: "Private iCloud account unavailable"
+        case let .failed(message): "Sync error: \(message)"
+        }
+    }
 }
 
 public struct CloudSyncHostVersion: Equatable, Sendable {
@@ -128,7 +139,34 @@ public struct DefaultCloudSyncRecordBuilder: CloudSyncRecordBuilding, Sendable {
 /// Owns the opt-in privacy gate. Record materialization happens only after both
 /// the persisted user preference and private-account availability are confirmed.
 public actor PingScopeCloudSyncCoordinator {
-    public private(set) var status: PingScopeCloudSyncStatus = .off
+    private var statusObservers: [UUID: AsyncStream<PingScopeCloudSyncStatus>.Continuation] = [:]
+    public private(set) var status: PingScopeCloudSyncStatus = .off {
+        didSet {
+            guard oldValue != status else { return }
+            for observer in statusObservers.values { observer.yield(status) }
+        }
+    }
+
+    /// Subscribe and read the initial value in one actor turn. A slow UI
+    /// only needs the latest status, even during a burst of uploads.
+    func statusUpdates() -> AsyncStream<PingScopeCloudSyncStatus> {
+        let id = UUID()
+        let (stream, observer) = AsyncStream.makeStream(of: PingScopeCloudSyncStatus.self, bufferingPolicy: .bufferingNewest(1))
+        observer.onTermination = { [weak self] _ in
+            Task { await self?.removeStatusObserver(id) }
+        }
+        statusObservers[id] = observer
+        observer.yield(status)
+        return stream
+    }
+
+    private func removeStatusObserver(_ id: UUID) {
+        statusObservers[id] = nil
+    }
+
+    deinit {
+        for observer in statusObservers.values { observer.finish() }
+    }
 
     private let boundary: any CloudSyncEngineBoundary
     private let recordBuilder: any CloudSyncRecordBuilding

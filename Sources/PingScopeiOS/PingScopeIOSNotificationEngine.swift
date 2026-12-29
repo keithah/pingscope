@@ -219,9 +219,7 @@ public actor PingScopeIOSNotificationEngine {
         // cooldown or late delivery from the previous endpoint.
         let updatedHosts = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
         let retainedIDs = Set(sanitizedHosts.compactMap { host -> UUID? in
-            guard let previous = hostByID[host.id], previous.address == host.address,
-                  previous.probeConfigurationMethodKey == host.probeConfigurationMethodKey,
-                  previous.port == host.port else { return nil }
+            guard let previous = hostByID[host.id], previous.hasSameMeasurementEndpoint(as: host) else { return nil }
             return host.id
         })
         deferredOutages = deferredOutages.filter { id, _ in

@@ -65,8 +65,7 @@ final class MacOutageReceipts {
     private var pathOutageID: UUID?
 
     static func sameTarget(_ lhs: HostConfig, _ rhs: HostConfig) -> Bool {
-        lhs.id == rhs.id && lhs.address == rhs.address && lhs.port == rhs.port
-            && lhs.probeConfigurationMethodKey == rhs.probeConfigurationMethodKey
+        lhs.id == rhs.id && lhs.hasSameMeasurementEndpoint(as: rhs)
     }
 
     func begin(_ event: RuntimeAlertEvent, admittedDuringPrompt: Set<UUID> = []) -> [Key: UUID] {

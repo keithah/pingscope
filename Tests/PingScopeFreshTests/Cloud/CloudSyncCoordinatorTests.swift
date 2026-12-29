@@ -1365,6 +1365,27 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertTrue(state.statusText.contains("repeated startup failures"))
     }
 
+    func testSettingsStatusTracksAccountLossRecoveryAndDisableAfterActivation() async throws {
+        let boundary = AccountChangingCloudSyncBoundary(availability: .privateAccount)
+        let coordinator = PingScopeCloudSyncCoordinator(boundary: boundary)
+        await coordinator.setEnabled(true)
+        let stream = await coordinator.statusUpdates()
+        let result = await TimeoutRace.run(.seconds(2), joinTimeout: .zero) {
+            var updates = stream.makeAsyncIterator()
+            var text = [String]()
+            if let status = await updates.next() { text.append(status.settingsText) }
+            await boundary.emitAccountChange(availability: .unavailable)
+            if let status = await updates.next() { text.append(status.settingsText) }
+            await boundary.emitAccountChange(availability: .privateAccount)
+            if let status = await updates.next() { text.append(status.settingsText) }
+            await coordinator.setEnabled(false)
+            if let status = await updates.next() { text.append(status.settingsText) }
+            return text
+        }
+        guard case let .success(messages) = result else { return XCTFail("Missing iCloud status transition") }
+        XCTAssertEqual(messages, ["Sync enabled", "Private iCloud account unavailable", "Sync enabled", "Off"])
+    }
+
     func testSignInAccountChangeRestartsAfterStopAndResumesUpload() async throws {
         let boundary = AccountChangingCloudSyncBoundary(availability: .privateAccount)
         let coordinator = PingScopeCloudSyncCoordinator(boundary: boundary)

@@ -303,7 +303,7 @@ struct UnitNumberField: View {
     @State private var warning: String?
     private let warningChanged: (String?) -> Void
     @State private var isEditing = false
-    private let validationMessage = "Use a period for decimals and omit thousands separators. The previous value was kept."
+    private let validationMessage = "Enter a number from 0 to 1,000,000,000 without grouping. Use a period for decimals. The previous value was kept."
 
     init(
         value: Binding<Double>, unit: String, width: CGFloat,
@@ -320,6 +320,7 @@ struct UnitNumberField: View {
         HStack(spacing: 6) {
             TextField(unit, text: $text, onEditingChanged: { editing in
                 isEditing = editing
+                if editing, warning != nil { setWarning(nil) }
                 if !editing {
                     // Commit before makeFirstResponder(nil) returns to Test or Save.
                     // FocusState onChange arrives during a later SwiftUI update.

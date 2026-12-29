@@ -1827,6 +1827,10 @@ public actor PingScopeCloudSyncService {
     public func status() async -> PingScopeCloudSyncStatus {
         await coordinator.status
     }
+
+    public func statusUpdates() async -> AsyncStream<PingScopeCloudSyncStatus> {
+        await coordinator.statusUpdates()
+    }
 }
 
 public struct CloudSyncingHistoryStore: PingHistoryStore {

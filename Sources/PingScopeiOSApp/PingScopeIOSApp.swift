@@ -400,6 +400,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private var allHostLatestResult: PingResult?
     private let onboardingStore = PingScopeIOSOnboardingStore()
     private let intentCommandStore = PingScopeIOSIntentCommandStore()
+    private var cloudSyncStatusTask: Task<Void, Never>?
     private var cloudSyncConfigurationGeneration: UInt = 0
     private var hostMutationGeneration: UInt = 0
     private var pendingFocusedHostID: UUID?
@@ -840,6 +841,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     deinit {
+        cloudSyncStatusTask?.cancel()
         pathMonitor.cancel()
     }
 
@@ -1051,6 +1053,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
             return
         }
         let hosts = hosts
+        cloudSyncStatusTask?.cancel()
+        cloudSyncStatusTask = nil
         cloudSyncConfigurationGeneration &+= 1
         let generation = cloudSyncConfigurationGeneration
         cloudSyncStatusText = enabled ? "Checking iCloud account…" : "Off"
@@ -1058,6 +1062,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             if let cloudSyncService = self?.cloudSyncService {
                 await cloudSyncService.setPurgePauseHandler { [weak self] in
                     guard let self, self.cloudSyncConfigurationGeneration == generation else { return }
+                    self.cloudSyncStatusTask?.cancel()
                     self.cloudSyncConfigurationGeneration &+= 1
                     self.isCloudSyncEnabled = false
                     self.cloudSyncStatusText = "iCloud data was cleared. Turn sync on again to resume."
@@ -1074,6 +1079,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
             guard let self, generation == cloudSyncConfigurationGeneration else { return }
             isCloudSyncEnabled = state.isEnabled
             cloudSyncStatusText = state.statusText
+            guard state.isEnabled, let service = cloudSyncService else { return }
+            cloudSyncStatusTask = Task { @MainActor [weak self] in
+                for await status in await service.statusUpdates() {
+                    guard !Task.isCancelled, let self, generation == self.cloudSyncConfigurationGeneration,
+                          self.isCloudSyncEnabled else { return }
+                    self.cloudSyncStatusText = status.settingsText
+                }
+            }
         }
     }
 

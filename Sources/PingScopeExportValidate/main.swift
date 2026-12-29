@@ -70,8 +70,28 @@ struct PingScopeExportValidate {
             guard size > 0 else {
                 throw ValidationError("\(format.displayName) export was empty")
             }
-            if format == .json {
-                let data = try Data(contentsOf: url)
+            let data = try Data(contentsOf: url)
+            switch format {
+            case .csv:
+                // Count records outside quotes. Doubling a quote in a CSV
+                // field toggles the state twice and preserves that field.
+                var quoted = false
+                var lines = 0
+                for byte in data {
+                    if byte == 34 { quoted.toggle() }
+                    if byte == 10 && !quoted { lines += 1 }
+                }
+                guard !quoted, lines == count + 1 else {
+                    throw ValidationError("CSV record count does not match the export")
+                }
+            case .text:
+                let lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+                guard let divider = lines.firstIndex(of: ""), divider > 0,
+                      lines[divider - 1].trimmingCharacters(in: .whitespaces) == "Samples: \(count)",
+                      lines.last == "", lines.count - divider - 2 == count else {
+                    throw ValidationError("Text sample count or header does not match the export")
+                }
+            case .json:
                 let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 let exported = object?["samples"] as? [Any]
                 guard exported?.count == count else {

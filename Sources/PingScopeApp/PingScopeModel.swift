@@ -522,6 +522,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     private var draftTestGeneration = 0
     private var isApplyingStartAtLoginChange = false
     private var isApplyingCloudSyncActivationState = false
+    private var cloudSyncStatusTask: Task<Void, Never>?
     private var cloudSyncConfigurationGeneration: UInt64 = 0
     private let hostMutationCommits = HostMutationCommitQueue()
     private var lastHistoryKey: String?
@@ -716,6 +717,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     deinit {
+        cloudSyncStatusTask?.cancel()
         alertTask?.cancel()
     }
 
@@ -996,6 +998,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func cancelModelTasks() {
+        cloudSyncStatusTask?.cancel()
         clearGatewayObservations()
         snapshotTask?.cancel()
         alertTask?.cancel()
@@ -1751,6 +1754,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
         let enabled = isCloudSyncEnabled
         let hosts = configuredHosts
+        cloudSyncStatusTask?.cancel()
+        cloudSyncStatusTask = nil
         cloudSyncConfigurationGeneration &+= 1
         let generation = cloudSyncConfigurationGeneration
         cloudSyncStatusText = enabled ? "Checking iCloud account…" : "Off"
@@ -1758,6 +1763,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             if let cloudSyncService = self?.cloudSyncService {
                 await cloudSyncService.setPurgePauseHandler { [weak self] in
                     guard let self, self.cloudSyncConfigurationGeneration == generation else { return }
+                    self.cloudSyncStatusTask?.cancel()
                     self.cloudSyncConfigurationGeneration &+= 1
                     self.isApplyingCloudSyncActivationState = true
                     self.isCloudSyncEnabled = false
@@ -1778,6 +1784,14 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             isCloudSyncEnabled = state.isEnabled
             isApplyingCloudSyncActivationState = false
             cloudSyncStatusText = state.statusText
+            guard state.isEnabled, let service = cloudSyncService else { return }
+            cloudSyncStatusTask = Task { @MainActor [weak self] in
+                for await status in await service.statusUpdates() {
+                    guard !Task.isCancelled, let self, generation == self.cloudSyncConfigurationGeneration,
+                          self.isCloudSyncEnabled else { return }
+                    self.cloudSyncStatusText = status.settingsText
+                }
+            }
         }
     }
 
@@ -1834,17 +1848,6 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             await mutation(runtime)
             let committedSnapshot = await runtime.currentSnapshot()
             processRuntimeSnapshot(committedSnapshot)
-        }
-    }
-
-    private static func cloudSyncStatusText(for status: PingScopeCloudSyncStatus) -> String {
-        switch status {
-        case .off: "Off"
-        case .checkingAccount: "Checking iCloud account…"
-        case .idle: "Up to date"
-        case .syncing: "Syncing…"
-        case .accountUnavailable: "Private iCloud account unavailable"
-        case let .failed(message): "Sync error: \(message)"
         }
     }
 

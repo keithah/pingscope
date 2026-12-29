@@ -3,7 +3,6 @@ import SwiftUI
 
 struct OverlayView: View {
     @ObservedObject var viewModel: OverlayPresentationViewModel
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         let presentation = viewModel.presentation
@@ -16,30 +15,8 @@ struct OverlayView: View {
             }
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .contextMenu {
-            Button(presentation.compactMode ? "Expanded Overlay" : "Compact Overlay") {
-                AppDelegate.shared?.toggleOverlayCompactMode()
-            }
-            if presentation.hostOptions.count > 1 {
-                Button(presentation.showsAllHosts ? "Show Primary Host" : "Show All Hosts") {
-                    viewModel.toggleAllHosts()
-                }
-                Button(presentation.showsLegend ? "Hide Legend" : "Show Legend") {
-                    viewModel.toggleLegend()
-                }
-                .disabled(!presentation.showsAllHosts)
-            }
-            Button("Open Popover") {
-                viewModel.openDetails()
-            }
-            Button("Settings...") {
-                AppDelegate.shared?.openSettings()
-            }
-            Divider()
-            Button("Close Overlay") {
-                AppDelegate.shared?.hideOverlay()
-            }
-        }
+        // OverlayContainerView routes pointer and keyboard context-menu
+        // requests through the single AppKit menu for this window.
     }
 
     private var signalExpanded: some View {

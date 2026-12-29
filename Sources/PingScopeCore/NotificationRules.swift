@@ -434,10 +434,12 @@ public struct AlertDecisionEngine: Sendable {
         }
     }
 
+    /// Retain the date label for source compatibility. Cooldowns use
+    /// monotonic time so clock changes cannot extend or bypass them.
     public func networkChangeCandidate(
         previousGateway: String?,
         currentGateway: String?,
-        at date: Date = Date()
+        at _: Date = Date()
     ) -> AlertDecision? {
         guard rules.isEnabled,
               rules.alertTypes.contains(.networkChange),
@@ -469,9 +471,11 @@ public struct AlertDecisionEngine: Sendable {
 
     /// Returns an internet-loss alert decision without committing its
     /// cooldown, so async callers can commit only after delivery succeeds.
+    /// Retain the date label for source compatibility. Cooldowns use
+    /// monotonic time so clock changes cannot extend or bypass them.
     public func internetLossCandidate(
         results: [PingResult],
-        at date: Date = Date()
+        at _: Date = Date()
     ) -> AlertDecision? {
         guard rules.isEnabled,
               rules.alertTypes.contains(.internetLoss),

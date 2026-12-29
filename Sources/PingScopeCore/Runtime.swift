@@ -1209,7 +1209,7 @@ public actor PingRuntime {
         }
         await hostStore.upsert(host)
         await refreshHostCache()
-        if let previous, previous.measurementEndpoint != host.measurementEndpoint {
+        if let previous, !previous.hasSameMeasurementEndpoint(as: host) {
             healthByHost[host.id] = HostHealth(hostID: host.id, thresholds: host.thresholds)
             samplesByHost[host.id] = SampleSeries(hostID: host.id)
         } else {
@@ -1249,7 +1249,7 @@ public actor PingRuntime {
         samplesByHost = samplesByHost.filter { acceptedHostIDs.contains($0.key) }
         for host in acceptedHosts {
             if let previous = previousHostsByID[host.id],
-               previous.measurementEndpoint != host.measurementEndpoint {
+               !previous.hasSameMeasurementEndpoint(as: host) {
                 healthByHost[host.id] = HostHealth(hostID: host.id, thresholds: host.thresholds)
                 samplesByHost[host.id] = SampleSeries(hostID: host.id)
             } else if healthByHost[host.id] != nil {
@@ -1423,7 +1423,7 @@ public actor PingRuntime {
         // Host IDs survive endpoint edits, but their cooldowns, streaks
         // and broad outage membership belong to the old endpoint.
         var retainedIDs = Set(updatedHosts.keys)
-        for (id, previous) in hostByID where updatedHosts[id]?.measurementEndpoint != previous.measurementEndpoint {
+        for (id, previous) in hostByID where updatedHosts[id]?.hasSameMeasurementEndpoint(as: previous) != true {
             broadOutageCoordinator.retireEndpoint(id)
             retainedIDs.remove(id)
         }
@@ -1490,9 +1490,11 @@ public actor PingRuntime {
 
 }
 
-private extension HostConfig {
-    var measurementEndpoint: String {
-        "\(probeConfigurationMethodKey)|\(address)|\(port.map(String.init) ?? "")"
+public extension HostConfig {
+    /// Endpoint identity excludes presentation and scheduling preferences.
+    func hasSameMeasurementEndpoint(as other: HostConfig) -> Bool {
+        address == other.address && port == other.port
+            && probeConfigurationMethodKey == other.probeConfigurationMethodKey
     }
 }
 

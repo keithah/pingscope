@@ -110,7 +110,7 @@ public actor PingScopeCloudSyncActivationController {
             defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
             return PingScopeCloudSyncActivationState(
                 isEnabled: true,
-                statusText: status == .syncing ? "Syncing…" : "Up to date"
+                statusText: status.settingsText
             )
         case .accountUnavailable:
             return await parkDisabled(

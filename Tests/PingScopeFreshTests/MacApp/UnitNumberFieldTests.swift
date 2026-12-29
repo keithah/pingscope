@@ -101,6 +101,9 @@ final class UnitNumberFieldTests: XCTestCase {
         defer { editor.window.close() }
         editor.type("1,5")
         XCTAssertTrue(editor.window.makeFirstResponder(nil))
+        model.testDraftHost()
+        XCTAssertFalse(model.isTestingDraftHost)
+        XCTAssertNil(model.draftTestResultText)
         model.addDraftHost()
         XCTAssertTrue(model.isCreatingHost)
         XCTAssertTrue(model.draftNumberWarnings["Timeout"]?.contains("period for decimals") == true)

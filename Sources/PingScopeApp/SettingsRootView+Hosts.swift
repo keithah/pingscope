@@ -188,7 +188,7 @@ extension SettingsRootView {
 
             if let field = model.draftNumberWarnings.keys.sorted().first,
                let message = model.draftNumberWarnings[field] {
-                Text("\(field) needs review. \(message)")
+                Text("\(field) needs review. \(message) Edit the field or press Return in it to confirm.")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
@@ -206,7 +206,7 @@ extension SettingsRootView {
                 } label: {
                     Label("Test", systemImage: "bolt")
                 }
-                .disabled(!model.canAddDraftHost || model.isTestingDraftHost)
+                .disabled(!model.canAddDraftHost || !model.draftNumberWarnings.isEmpty || model.isTestingDraftHost)
                 Button {
                     NSApp.keyWindow?.makeFirstResponder(nil)
                     guard model.draftNumberWarnings.isEmpty else { return }
@@ -217,7 +217,7 @@ extension SettingsRootView {
                 } label: {
                     Label(model.draftActionTitle, systemImage: model.editingHostID == nil ? "plus" : "checkmark")
                 }
-                .disabled(!model.canAddDraftHost)
+                .disabled(!model.canAddDraftHost || !model.draftNumberWarnings.isEmpty)
                 .accessibilityIdentifier("settings.hostEditor.save")
                 Button {
                     displayColorEditor.cancel {
@@ -234,7 +234,10 @@ extension SettingsRootView {
     private func hostNumberField(_ title: String, value: Binding<Double>) -> some View {
         let draftID = model.draftHostID
         return SettingsField(title) {
-            UnitNumberField(value: value, unit: "ms", width: 78) { warning in
+            UnitNumberField(value: Binding(
+                get: { value.wrappedValue },
+                set: { if draftID == model.draftHostID { value.wrappedValue = $0 } }
+            ), unit: "ms", width: 78) { warning in
                 guard draftID == model.draftHostID else { return }
                 model.draftNumberWarnings[title] = warning
             }
