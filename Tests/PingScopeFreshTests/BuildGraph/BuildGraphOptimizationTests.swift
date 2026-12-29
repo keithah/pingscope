@@ -783,6 +783,10 @@ final class BuildGraphOptimizationTests: XCTestCase {
 
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "\(temporaryRoot.path):/usr/bin:/bin"
+        // A simultaneous validation used to reserve this literal name on macOS.
+        let otherProfile = temporaryRoot.appendingPathComponent("pingscope-profile.XXXXXX.plist")
+        try Data("in use".utf8).write(to: otherProfile)
+        environment["TMPDIR"] = temporaryRoot.path
         environment["PING_SCOPE_TEST_MAIN_PROFILE"] = mainDecoded.path
         environment["PING_SCOPE_TEST_WIDGET_PROFILE"] = widgetDecoded.path
         environment["PING_SCOPE_TEST_CODESIGN_LOG"] = codesignLog.path
@@ -800,6 +804,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
         )
 
         XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(try String(contentsOf: otherProfile, encoding: .utf8), "in use")
         XCTAssertEqual(
             try Data(contentsOf: artifactRoot.appendingPathComponent("PingScope.app/Contents/embedded.provisionprofile")),
             try Data(contentsOf: mainProfile)

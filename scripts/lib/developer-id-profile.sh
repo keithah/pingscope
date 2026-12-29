@@ -14,7 +14,8 @@ validate_developer_id_profile() {
     return 1
   fi
 
-  decoded_profile=$(mktemp "${TMPDIR:-/tmp}/pingscope-profile.XXXXXX.plist")
+  # macOS mktemp only randomizes trailing Xs. A suffix makes concurrent runs collide.
+  decoded_profile=$(mktemp "${TMPDIR:-/tmp}/pingscope-profile.XXXXXX") || return 1
   if ! security cms -D -i "${profile_path}" > "${decoded_profile}" 2>/dev/null; then
     echo "Unable to decode Developer ID provisioning profile: ${profile_path}" >&2
     rm -f "${decoded_profile}"
