@@ -258,7 +258,12 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         let ids = Set((defaults.stringArray(forKey: Self.legacySampleDeletionDefaultsKey) ?? [])
             .compactMap(UUID.init(uuidString:)))
         if !ids.isEmpty {
-            await tombstoneStore.markPendingSampleDeletions(Array(ids))
+            do {
+                try await tombstoneStore.markPendingSampleDeletions(Array(ids))
+            } catch {
+                DebugLog.write("CloudKit legacy sample deletion mark failed; source retained")
+                return false
+            }
             let persisted: Set<UUID>?
             if let metadataStore = tombstoneStore as? any CloudSyncHistoryMetadataStoring {
                 persisted = try? await metadataStore.pendingSampleDeletions(matching: Array(ids))
@@ -693,11 +698,23 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         capturedOrder: CloudSyncHostSnapshotOrder,
         hostStore: any SharedHostStoring
     ) async throws -> SharedHostStoreState? {
-        let protectedIDs = Set(pendingDeletionOrdersByID.compactMap { id, order in
+        var protectedIDs = Set(pendingDeletionOrdersByID.compactMap { id, order in
             capturedOrder.precedes(order) ? id : nil
         }).union(confirmedDeletionOrderByID.compactMap { id, order in
             capturedOrder.precedes(order) ? id : nil
         })
+        // The receiver can suspend after comparing versions. Recheck the
+        // current reservation in the same turn as the store and metadata
+        // writes so a winning local edit keeps its queued upload.
+        for remote in versions {
+            let id = remote.config.id
+            guard let reservation = hostEditReservationsByID[id], !reservation.isSuperseded,
+                  retiredQueuedModifiedAtByID[id] != reservation.version.modifiedAt else { continue }
+            let local = reservation.version
+            if CloudSyncConflictResolver.resolve(local: local, remote: remote) == local {
+                protectedIDs.insert(id)
+            }
+        }
         var state = proposedState
         if !protectedIDs.isEmpty {
             // Ignore this receipt's edits to a later local incarnation. Rebase
@@ -2423,22 +2440,22 @@ public actor PingScopeCloudSyncService {
     /// host tombstones: a failed/interrupted upload is retried with backoff
     /// while enabled instead of leaving cloud copies to resurrect locally-pruned
     /// history on other devices (and this one, after a token reset).
-    public func deleteSamples(ids: [UUID]) async {
-        await markSampleDeletions(ids)
+    public func deleteSamples(ids: [UUID]) async throws {
+        try await markSampleDeletions(ids)
         await drainPendingSampleDeletions()
     }
 
     /// Durably queues sample deletions without attempting upload, so local
     /// deletion paths (prune loops, explicit deletes) never wait on
     /// CloudKit round-trips. Drain separately (or on next enable).
-    public func markSampleDeletions(_ ids: [UUID]) async {
+    public func markSampleDeletions(_ ids: [UUID]) async throws {
         // Queue while sync is requested, even during account recovery when
         // isSyncEnabled is temporarily false: the drain still requires an
         // active session before sending anything, and dropping the tombstone
         // would let a later fetch restore the sample. A parked runtime keeps
         // the saved preference; an explicit opt-out clears both signals.
         guard !ids.isEmpty, await shouldMirrorSampleDeletions() else { return }
-        await tombstoneStore.markPendingSampleDeletions(ids)
+        try await tombstoneStore.markPendingSampleDeletions(ids)
     }
 
     func shouldMirrorSampleDeletions() async -> Bool {
@@ -2618,7 +2635,7 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
             // Nonpersistent stores retain their in-memory fallback. Never
             // enqueue a remote deletion if their local delete fails.
             try await destination.deleteSamples(ids: ids)
-            await service.markSampleDeletions(ids)
+            try await service.markSampleDeletions(ids)
         }
     }
 

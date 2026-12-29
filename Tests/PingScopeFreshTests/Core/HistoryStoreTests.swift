@@ -60,12 +60,16 @@ final class HistoryStoreTests: XCTestCase {
         let url = temporaryHistoryURL()
         let store = SQLiteHistoryStore(url: url)
         let ids = (0..<501).map { _ in UUID() }
-        await store.markPendingSampleDeletions(ids)
+        try await store.markPendingSampleDeletions(ids)
         let batch = try await store.pendingSampleDeletionBatch(limit: 200)
         let matching = try await store.pendingSampleDeletions(matching: [ids[450], UUID()])
         XCTAssertEqual(batch, Array(ids.prefix(200)))
         XCTAssertEqual(matching, [ids[450]])
         try executeHistorySQL("DROP TABLE pending_sample_deletions;", url: url)
+        do {
+            try await store.markPendingSampleDeletions([UUID()])
+            XCTFail("a failed mark must not look like a durable deletion")
+        } catch {}
         do {
             _ = try await store.pendingSampleDeletions()
             XCTFail("a read error must not look like an empty outbox")
@@ -82,7 +86,7 @@ final class HistoryStoreTests: XCTestCase {
         let ids = try (1...5).map {
             try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", $0)))
         }
-        await store.markPendingSampleDeletions([ids[3], ids[1], ids[4], ids[0], ids[2]])
+        try await store.markPendingSampleDeletions([ids[3], ids[1], ids[4], ids[0], ids[2]])
 
         let first = try await store.pendingSampleDeletionBatch(limit: 2, after: nil)
         XCTAssertEqual(first, Array(ids.prefix(2)))
@@ -116,7 +120,7 @@ final class HistoryStoreTests: XCTestCase {
         let hostID = UUID()
         let deleted = PingResult.success(hostID: hostID, latency: .milliseconds(1))
         let visible = PingResult.success(hostID: hostID, latency: .milliseconds(2))
-        await store.markPendingSampleDeletions([deleted.id])
+        try await store.markPendingSampleDeletions([deleted.id])
         try await store.upsertRemoteSamples([deleted, visible])
         let rows = await store.samples(hostID: hostID, since: .distantPast, limit: 10)
         XCTAssertEqual(rows.map(\.id), [visible.id])
@@ -169,8 +173,8 @@ final class HistoryStoreTests: XCTestCase {
         let url = temporaryHistoryURL()
         let ids = (0..<10_001).map { _ in UUID() }
         let store = SQLiteHistoryStore(url: url)
-        await store.markPendingSampleDeletions(ids)
-        await store.markPendingSampleDeletions(Array(ids.prefix(3)))
+        try await store.markPendingSampleDeletions(ids)
+        try await store.markPendingSampleDeletions(Array(ids.prefix(3)))
 
         let reopened = SQLiteHistoryStore(url: url)
         let pending = try await reopened.pendingSampleDeletions()

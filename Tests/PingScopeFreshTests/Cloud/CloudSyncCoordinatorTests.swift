@@ -5781,7 +5781,7 @@ private struct GatedRemoteSQLiteHistoryStore: PingHistoryStore, CloudSyncHistory
     }
     func deleteSamples(ids: [UUID]) async throws { try await destination.deleteSamples(ids: ids) }
     func pendingSampleDeletions() async throws -> Set<UUID> { try await destination.pendingSampleDeletions() }
-    func markPendingSampleDeletions(_ ids: [UUID]) async { await destination.markPendingSampleDeletions(ids) }
+    func markPendingSampleDeletions(_ ids: [UUID]) async throws { try await destination.markPendingSampleDeletions(ids) }
     func confirmSampleDeletions(_ ids: [UUID]) async throws {
         try await destination.confirmSampleDeletions(ids)
         await afterConfirmation?.run()

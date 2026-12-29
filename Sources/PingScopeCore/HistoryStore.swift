@@ -63,7 +63,7 @@ public struct HistoryWeeklyDigestSample: Equatable, Sendable, Identifiable {
 /// without rewriting every ID into UserDefaults.
 public protocol PendingSampleDeletionStoring: Sendable {
     func pendingSampleDeletions() async throws -> Set<UUID>
-    func markPendingSampleDeletions(_ ids: [UUID]) async
+    func markPendingSampleDeletions(_ ids: [UUID]) async throws
     func confirmSampleDeletions(_ ids: [UUID]) async throws
 }
 
@@ -468,8 +468,8 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
         try await worker.pendingSampleDeletions(matching: ids)
     }
 
-    public func markPendingSampleDeletions(_ ids: [UUID]) async {
-        await worker.markPendingSampleDeletions(ids)
+    public func markPendingSampleDeletions(_ ids: [UUID]) async throws {
+        try await worker.markPendingSampleDeletions(ids)
     }
 
     public func confirmSampleDeletions(_ ids: [UUID]) async throws {
@@ -993,17 +993,13 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func markPendingSampleDeletions(_ ids: [UUID]) async {
+    func markPendingSampleDeletions(_ ids: [UUID]) async throws {
         guard !ids.isEmpty else { return }
-        do {
-            try await performWithSQLiteRetry {
-                try self.openIfNeeded()
-                try self.withImmediateTransaction {
-                    try self.markPendingSampleDeletionsSync(ids)
-                }
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            try self.withImmediateTransaction {
+                try self.markPendingSampleDeletionsSync(ids)
             }
-        } catch {
-            logger?("pending sample deletion mark failed: \(error)")
         }
     }
 

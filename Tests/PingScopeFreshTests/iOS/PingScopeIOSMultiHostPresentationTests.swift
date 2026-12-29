@@ -1035,6 +1035,8 @@ final class PingScopeIOSMultiHostPresentationTests: XCTestCase {
         let host = HostConfig(displayName: "Router", address: "router.example")
         let row = PingScopeIOSHostRowSnapshot(host: host, health: nil)
 
+        XCTAssertEqual(PingScopeIOSHostRowAction.focus.accessibilityHint(for: host.displayName), "Double-tap to focus Router.")
+        XCTAssertEqual(PingScopeIOSHostRowAction.edit.accessibilityHint(for: host.displayName), "Double-tap to edit Router.")
         XCTAssertEqual(
             PingScopeIOSAllHostsMonitorPresentation.rowPresentation(for: row, action: .focus).actionAccessibilityHint,
             "Double-tap to focus Router."

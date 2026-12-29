@@ -297,6 +297,13 @@ public struct PingScopeIOSAllHostsRowPresentation: Equatable, Sendable {
 public enum PingScopeIOSHostRowAction: Equatable, Sendable {
     case focus
     case edit
+
+    func accessibilityHint(for displayName: String) -> String {
+        switch self {
+        case .focus: "Double-tap to focus \(displayName)."
+        case .edit: "Double-tap to edit \(displayName)."
+        }
+    }
 }
 
 public enum PingScopeIOSDisplayMode: String, CaseIterable, Identifiable, Sendable {
@@ -485,17 +492,13 @@ public enum PingScopeIOSAllHostsMonitorPresentation {
         let latencyDescription = isUnavailable
             ? "unavailable"
             : "\(Int((row.latestLatencyMilliseconds ?? 0).rounded())) milliseconds"
-        let actionAccessibilityHint = switch action {
-        case .focus: "Double-tap to focus \(displayName)."
-        case .edit: "Double-tap to edit \(displayName)."
-        }
         return PingScopeIOSAllHostsRowPresentation(
             displayName: displayName,
             displayStatus: displayStatus,
             latencyText: latencyText,
             cacheLabel: row.isCached ? "Cached" : nil,
             accessibilityLabel: "\(displayName), \(row.endpointCaption), \(statusText), \(latencyDescription)",
-            actionAccessibilityHint: actionAccessibilityHint,
+            actionAccessibilityHint: action.accessibilityHint(for: displayName),
             resolvedColor: row.resolvedColor
         )
     }
@@ -1273,7 +1276,7 @@ public struct PingScopeIOSRootView: View {
                                 allHostsGraphPresentation: allHostsGraphPresentation
                             )
                         } else {
-                            hostRow(host, isActive: false, showsSparkline: true)
+                            hostRow(host, action: .focus, isActive: false, showsSparkline: true)
                         }
                     }
                     .buttonStyle(.plain)
@@ -1370,7 +1373,7 @@ public struct PingScopeIOSRootView: View {
                             )
                         } else {
                             hostRow(
-                                listedHost, isActive: item.usesFocusedSession,
+                                listedHost, action: .edit, isActive: item.usesFocusedSession,
                                 showsSparkline: true, showsActiveStar: item.showsActiveStar
                             )
                         }
@@ -1661,7 +1664,8 @@ public struct PingScopeIOSRootView: View {
     }
 
     private func hostRow(
-        _ listedHost: HostConfig, isActive: Bool, showsSparkline: Bool, showsActiveStar: Bool = false
+        _ listedHost: HostConfig, action: PingScopeIOSHostRowAction,
+        isActive: Bool, showsSparkline: Bool, showsActiveStar: Bool = false
     ) -> some View {
         let color = PingScopeIOSAllHostsMonitorPresentation
             .graphIdentityColor(for: listedHost)
@@ -1710,7 +1714,7 @@ public struct PingScopeIOSRootView: View {
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityHint(isActive ? "" : "Not currently monitored. Double tap to switch to this host.")
+        .accessibilityHint(action.accessibilityHint(for: listedHost.displayName.isEmpty ? "New Host" : listedHost.displayName))
     }
 
     private func allHostsRow(

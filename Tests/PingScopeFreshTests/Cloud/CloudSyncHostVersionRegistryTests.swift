@@ -6,6 +6,47 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testRemoteCommitRechecksLocalEditsReservedAfterConflictResolution() async throws {
+        for offset in [-1, 0, 1] {
+            try await withRegistry { registry in
+                let suite = "RemoteCommit.\(UUID().uuidString)"
+                let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+                let original = localHost()
+                var local = original
+                local.displayName = "Local edit"
+                var peer = original
+                peer.displayName = "Peer edit"
+                let sibling = HostConfig(displayName: "Sibling", address: "8.8.8.8")
+                let baseline = SharedHostStoreState(hosts: [original])
+                try store.save(baseline)
+                let time = Date()
+                await registry.recordConfirmed([CloudSyncHostVersion(config: original, modifiedAt: time.addingTimeInterval(-10))])
+                let receipt = CloudSyncHostSnapshotOrder()
+                let remote = CloudSyncHostVersion(config: peer, modifiedAt: time)
+                let before = await registry.conflictVersion(for: original)
+                XCTAssertEqual(CloudSyncConflictResolver.resolve(local: before, remote: remote), remote)
+
+                // The receiver can suspend for sample deletions after that decision.
+                let editedAt = time.addingTimeInterval(Double(offset))
+                try store.save(SharedHostStoreState(hosts: [local]))
+                await registry.reserveHostEdits([local], modifiedAt: editedAt)
+                let queued = await registry.changedVersions(for: [local], modifiedAt: editedAt)
+                XCTAssertEqual(queued.count, 1)
+                _ = try await registry.commitRemoteHostState(
+                    SharedHostStoreState(hosts: [peer, sibling]), replacing: baseline,
+                    versions: [remote, CloudSyncHostVersion(config: sibling, modifiedAt: time)],
+                    confirmingDeletions: [], capturedOrder: receipt, hostStore: store
+                )
+                let pending = await registry.filterStillCurrent(queued)
+                let confirmed = await registry.config(for: original.id)
+                XCTAssertEqual(store.load().state?.hosts, [offset >= 0 ? local : peer, sibling])
+                XCTAssertEqual(pending, offset >= 0 ? queued : [])
+                XCTAssertEqual(confirmed, offset >= 0 ? original : peer)
+            }
+        }
+    }
 
     func testRestorationCoalescesUUIDAliasesAndKeepsValidPeerMetadata() async throws {
         let suite = "HostAliases.\(UUID().uuidString)"

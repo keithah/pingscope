@@ -670,7 +670,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             recordIDs[1]: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120.0]),
             recordIDs[2]: CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: 180.0])
         ])
-        await service.markSampleDeletions(ids)
+        try await service.markSampleDeletions(ids)
         await service.drainPendingSampleDeletions()
         try await sleeper.waitForBackoffCount(1)
 
@@ -709,7 +709,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             await service.setEnabled(true, hosts: [])
             await service.drainPendingSampleDeletions()
             let id = UUID()
-            await service.markSampleDeletions([id])
+            try await service.markSampleDeletions([id])
             await boundary.failWholeUploads(count: 1, error: error)
             await service.drainPendingSampleDeletions()
             try await sleeper.waitForBackoffCount(1)
@@ -899,7 +899,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let ids = [UUID(), UUID()]
-        await service.markSampleDeletions(ids)
+        try await service.markSampleDeletions(ids)
         await boundary.failWholeUploads(count: 1, error: CKError(.unknownItem))
         await service.drainPendingSampleDeletions()
 
@@ -1054,7 +1054,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             }
             let rejected = Set(ids.prefix(rejectedCount))
             await boundary.setUnconfirmedDeletionIDs(rejected)
-            await service.markSampleDeletions(ids)
+            try await service.markSampleDeletions(ids)
 
             await service.drainPendingSampleDeletions()
 
@@ -1082,7 +1082,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let id = UUID()
-        await service.markSampleDeletions([id])
+        try await service.markSampleDeletions([id])
         await boundary.failWholeUploads(count: 8)
         await service.drainPendingSampleDeletions()
 
@@ -1112,7 +1112,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let id = UUID()
-        await service.markSampleDeletions([id])
+        try await service.markSampleDeletions([id])
         await history.failNextDeletionConfirmations(1)
         await service.drainPendingSampleDeletions()
         try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
@@ -1135,7 +1135,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let id = UUID()
-        await service.markSampleDeletions([id])
+        try await service.markSampleDeletions([id])
         await boundary.failWholeUploads(count: 1)
         await service.drainPendingSampleDeletions()
         try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
@@ -1159,7 +1159,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let id = UUID()
-        await service.markSampleDeletions([id])
+        try await service.markSampleDeletions([id])
         await boundary.failWholeUploads(count: 1)
         await service.drainPendingSampleDeletions()
         try await waitForDrain { sleeper.pendingBackoffCount() == 1 }
@@ -1178,7 +1178,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         XCTAssertEqual(batches, [[id]])
         XCTAssertEqual(sleeper.pendingBackoffCount(), 0)
 
-        await service.markSampleDeletions([UUID()])
+        try await service.markSampleDeletions([UUID()])
         await boundary.failWholeUploads(count: 1)
         await service.drainPendingSampleDeletions()
         try await waitForDrain { sleeper.backoffDelays().count == 2 }
@@ -1201,7 +1201,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.drainPendingSampleDeletions()
         let firstID = UUID()
         let secondID = UUID()
-        await service.markSampleDeletions([firstID])
+        try await service.markSampleDeletions([firstID])
         let uploadGate = ManualCloudSleeper()
         defer { uploadGate.cancelAll() }
         await boundary.setNextDeletionUploadHook { try? await uploadGate.sleep(for: .seconds(1)) }
@@ -1214,7 +1214,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         }
         defer { firstDrain.cancel() }
         try await uploadGate.waitForSleepStart()
-        await service.markSampleDeletions([secondID])
+        try await service.markSampleDeletions([secondID])
         let secondDrain = Task {
             await service.drainPendingSampleDeletions()
             secondFinished.fulfill()
@@ -1250,7 +1250,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             try? await history.deleteSamples(ids: [deleted.id])
             // This completes the cloud deletion and clears its tombstone
             // before the earlier query snapshot returns to the drain.
-            await service.deleteSamples(ids: [deleted.id])
+            do { try await service.deleteSamples(ids: [deleted.id]) } catch { XCTFail("Deletion failed: \(error)") }
         }
 
         _ = await service.uploadSamples([])
@@ -1298,7 +1298,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let deletedID = UUID()
-        await service.markSampleDeletions([deletedID])
+        try await service.markSampleDeletions([deletedID])
         let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
         try await history.appendAndWait([sample])
         await boundary.failWholeUploads(count: 1)
@@ -1398,7 +1398,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         await service.drainPendingSampleDeletions()
         let ids = (0..<501).map { _ in UUID() }
-        await service.markSampleDeletions(ids)
+        try await service.markSampleDeletions(ids)
         let gate = ManualCloudSleeper()
         defer { gate.cancelAll() }
         await boundary.setNextDeletionUploadHook { try? await gate.sleep(for: .seconds(1)) }
@@ -1666,7 +1666,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         registerCleanup(for: service)
         await service.setEnabled(false, hosts: [])
         let id = UUID()
-        await service.markSampleDeletions([id])
+        try await service.markSampleDeletions([id])
         let before = await boundary.deletionBatches()
         XCTAssertTrue(before.isEmpty)
         await service.setEnabled(true, hosts: [])
@@ -2260,6 +2260,30 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testDeleteSamplesReportsFailedMarkAndCanRetryAfterRepair() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("History.sqlite")
+        let history = SQLiteHistoryStore(url: url)
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        await service.setEnabled(true, hosts: [])
+        await service.drainPendingSampleDeletions()
+        let id = UUID()
+        try executeDrainHistorySQL("ALTER TABLE pending_sample_deletions RENAME TO hidden_deletions;", at: url)
+        do {
+            try await service.deleteSamples(ids: [id])
+            XCTFail("failed persistence must reach the caller before any upload")
+        } catch {}
+        let beforeRepair = await boundary.deletionBatches()
+        XCTAssertTrue(beforeRepair.isEmpty)
+        try executeDrainHistorySQL("ALTER TABLE hidden_deletions RENAME TO pending_sample_deletions;", at: url)
+        try await service.deleteSamples(ids: [id])
+        let afterRepair = await boundary.deletionBatches()
+        XCTAssertEqual(afterRepair, [[id]])
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testDeleteSamplesPropagatesDeletionsToCloudKit() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -2267,7 +2291,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         let deletedIDs = [UUID(), UUID()]
 
         await service.setEnabled(true, hosts: [])
-        await service.deleteSamples(ids: deletedIDs)
+        try await service.deleteSamples(ids: deletedIDs)
 
         let batches = await boundary.deletionBatches()
         XCTAssertEqual(batches.map(Set.init), [Set(deletedIDs)])
@@ -2290,7 +2314,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         registerCleanup(for: first)
         await first.setEnabled(true, hosts: [])
         let ids = (0..<10_001).map { _ in UUID() }
-        await first.markSampleDeletions(ids)
+        try await first.markSampleDeletions(ids)
         let persisted = try await firstStore.pendingSampleDeletions()
         XCTAssertEqual(persisted.count, 10_001)
         await first.setEnabled(false, hosts: [])
@@ -2321,7 +2345,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
 
         // Sync off: local deletion is local and must not create a CloudKit
         // tombstone or rewrite the defaults queue.
-        await service.deleteSamples(ids: [deletedID])
+        try await service.deleteSamples(ids: [deletedID])
         let tombstonesBeforeEnable = try await history.pendingSampleDeletions()
         let batchesBeforeEnable = await boundary.deletionBatches()
         XCTAssertTrue(tombstonesBeforeEnable.isEmpty)
@@ -2439,7 +2463,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await boundary.setAvailability(.unavailable)
         await service.setEnabled(true, hosts: [host])
         let deletedID = UUID()
-        await service.markSampleDeletions([deletedID])
+        try await service.markSampleDeletions([deletedID])
         let healthy = PingResult.success(hostID: host.id, latency: .milliseconds(2))
         try await history.appendAndWait([healthy])
         let deletionGate = ManualCloudSleeper()
