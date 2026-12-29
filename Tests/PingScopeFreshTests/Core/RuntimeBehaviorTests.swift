@@ -1145,6 +1145,35 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(presenter.rangeStatusLabel(for: health, range: .oneMinute, now: now), "No Recent Data")
     }
 
+    func testLiveReadoutAveragesLastThreeAttemptsWithoutMaskingLoss() {
+        let host = HostConfig(displayName: "Gateway", address: "192.168.101.1")
+        let now = Date(timeIntervalSince1970: 30_000)
+        var health = HostHealth(hostID: host.id)
+        var series = SampleSeries(hostID: host.id)
+        let presenter = DisplayStatePresenter()
+        func readout(_ result: PingResult) -> String {
+            series.append(result)
+            health.ingest(result)
+            return presenter.rangeStatusState(
+                for: host, health: health, range: .live, series: series, now: now
+            ).text
+        }
+
+        XCTAssertTrue(TimeRange.displayCases.contains(.live))
+        XCTAssertEqual(readout(.success(hostID: host.id, latency: .milliseconds(90), timestamp: now)), "90ms")
+        XCTAssertEqual(readout(.success(hostID: host.id, latency: .milliseconds(10), timestamp: now)), "50ms")
+        XCTAssertEqual(readout(.success(hostID: host.id, latency: .milliseconds(20), timestamp: now)), "40ms")
+        XCTAssertEqual(readout(.success(hostID: host.id, latency: .milliseconds(30), timestamp: now)), "20ms")
+        XCTAssertEqual(presenter.rangeStatusState(
+            for: host, health: health, range: .oneMinute, series: series, now: now
+        ).text, "30ms")
+        XCTAssertEqual(readout(.failure(hostID: host.id, reason: .timeout, timestamp: now)), "--ms")
+        XCTAssertEqual(readout(.success(hostID: host.id, latency: .milliseconds(10), timestamp: now)), "20ms")
+        XCTAssertEqual(presenter.rangeStatusState(
+            for: host, health: health, range: .live, series: series, now: now.addingTimeInterval(61)
+        ).text, "--ms")
+    }
+
     func testRangeStatusUsesRecentLatestResult() {
         let now = Date(timeIntervalSince1970: 30_000)
         let host = HostConfig(displayName: "Default Gateway", address: "192.168.101.1")
