@@ -53,6 +53,12 @@ public struct HistoryReportPresentation: Equatable, Sendable {
     public let hostName: String
     public let rangeLabel: String
     public let sampleCount: Int
+    public let isTruncated: Bool
+
+    public var sampleCountText: String {
+        let count = sampleCount == 1 ? "1 sample" : "\(sampleCount) samples"
+        return isTruncated ? "\(count) · Partial range" : count
+    }
     public let averageMilliseconds: Double?
     public let minimumMilliseconds: Double?
     public let p95Milliseconds: Double?
@@ -68,12 +74,14 @@ public struct HistoryReportPresentation: Equatable, Sendable {
         host: HostConfig,
         range: HistoryRange,
         samples: [PingResult],
-        mapSummary: HistoryMapSummary? = nil
+        mapSummary: HistoryMapSummary? = nil,
+        isTruncated: Bool = false
     ) {
         brand = "PingScope"
         hostName = host.displayName
         rangeLabel = range.rawValue
         sampleCount = samples.count
+        self.isTruncated = isTruncated
         let metrics = HistoryMetrics(samples: samples)
         averageMilliseconds = metrics.averageMilliseconds
         minimumMilliseconds = metrics.minimumMilliseconds

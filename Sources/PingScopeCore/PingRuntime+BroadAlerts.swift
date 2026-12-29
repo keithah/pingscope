@@ -36,6 +36,17 @@ struct BroadOutageAlertCoordinator {
             pendingAggregateRecovery = false
             pathAlertActive = false
         }
+        if !rules.alertTypes.contains(.internetLoss),
+           aggregateInternetOutageActive || pendingAggregateRecovery {
+            // Retire only aggregate ownership. Independently configured
+            // tier diagnoses and previously suppressed recoveries stay valid.
+            aggregateInternetOutageActive = false
+            pendingAggregateRecovery = false
+            pathAlertActive = false
+            outageHostIDs.removeAll()
+            remainingFailures.removeAll()
+            hasIndependentFailure = false
+        }
         guard rules.isEnabled, alertableHostIDs.count > 1 else {
             aggregateInternetOutageActive = false
             // Detection state must not outlive the configuration that produced
@@ -65,11 +76,12 @@ struct BroadOutageAlertCoordinator {
         let isOutage = failureRatio >= rules.internetLossFailureRatio
 
         if isOutage {
+            guard rules.alertTypes.contains(.internetLoss) else { return nil }
             if aggregateInternetOutageActive {
                 // A separate outage can start inside the previous cooldown.
                 // Keep trying until its first alert. A partial recovery still
                 // belongs to the original incident and needs no reminder.
-                guard !pathAlertActive, !pendingAggregateRecovery, rules.alertTypes.contains(.internetLoss) else {
+                guard !pathAlertActive, !pendingAggregateRecovery else {
                     return nil
                 }
                 return .internetLoss(latestResults)
@@ -79,13 +91,11 @@ struct BroadOutageAlertCoordinator {
             // notification is inside its cooldown. Keep disabled alert types
             // independent so users who opt out of internet-loss alerts still
             // receive the enabled per-host transitions.
-            if rules.alertTypes.contains(.internetLoss) {
-                aggregateInternetOutageActive = true
-                outageHostIDs = failedHostIDs
-                recoverySuppressionHostIDs.formUnion(
-                    Self.currentFailingAlertableHostIDs(hosts: hosts, healthByHost: healthByHost)
-                )
-            }
+            aggregateInternetOutageActive = true
+            outageHostIDs = failedHostIDs
+            recoverySuppressionHostIDs.formUnion(
+                Self.currentFailingAlertableHostIDs(hosts: hosts, healthByHost: healthByHost)
+            )
             return .internetLoss(latestResults)
         }
 

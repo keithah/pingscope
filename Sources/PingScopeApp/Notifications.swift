@@ -110,13 +110,14 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         await deliver([decision], hosts: hosts, waitForPendingAuthorization: waitForPendingAuthorization)
     }
 
+    @discardableResult
     func deliver(
         _ decisions: [AlertDecision],
         hosts: [HostConfig],
         waitForPendingAuthorization: Bool = true,
         validate: MacNotificationValidation? = nil
-    ) async {
-        guard !decisions.isEmpty, !Task.isCancelled else { return }
+    ) async -> [AlertDecision] {
+        guard !decisions.isEmpty, !Task.isCancelled else { return [] }
         // Never fire a system permission prompt from a background
         // alert path (it can appear at arbitrary moments, e.g. a fresh
         // install's first host-down seconds after launch). The launch refresh
@@ -125,27 +126,39 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         // (settings toggle/test). An already-open request may be awaited, but
         // delivery still requires an allowed permission state after it finishes.
         let authorization = await authorizationForDelivery(waitForPendingAuthorization: waitForPendingAuthorization)
-        guard authorization.allowed, !Task.isCancelled else { return }
+        guard authorization.allowed, !Task.isCancelled else { return [] }
         let currentDecisions = await validate?(decisions, authorization.waited) ?? decisions
-        guard !Task.isCancelled else { return }
-        guard let operations = notificationOperationsIfAvailable() else { return }
+        guard !Task.isCancelled else { return [] }
+        guard let operations = notificationOperationsIfAvailable() else { return [] }
 
-        await withTaskGroup(of: Void.self) { group in
+        return await withTaskGroup(of: AlertDecision?.self) { group in
             for decision in currentDecisions {
                 guard !Task.isCancelled else { break }
                 let request = Self.notificationRequest(for: decision, hosts: hosts)
                 group.addTask { [self] in
-                    guard !Task.isCancelled else { return }
-                    let outcome = await add(request, using: operations, category: decision.logCategory)
-                    // Runtime transitions have already consumed their cooldown.
-                    // One definite rejection gets one immediate retry with the
-                    // same identifier. Never replay an unconfirmed request.
-                    if outcome == .retry, !Task.isCancelled {
-                        _ = await add(request, using: operations, category: decision.logCategory)
-                    }
+                    let outcome = await addRuntimeRequest(request, using: operations, category: decision.logCategory)
+                    return outcome == .delivered ? decision : nil
                 }
             }
+            var delivered: [AlertDecision] = []
+            for await decision in group {
+                if let decision { delivered.append(decision) }
+            }
+            return delivered
         }
+    }
+
+    private func addRuntimeRequest(
+        _ request: UNNotificationRequest,
+        using operations: MacNotificationOperations,
+        category: String
+    ) async -> PingRuntime.AlertDelivery {
+        guard !Task.isCancelled else { return .suppressed }
+        let outcome = await add(request, using: operations, category: category)
+        // Retry a definite rejection once with the same identifier. A
+        // timeout has an unknown outcome and must never be retried here.
+        guard outcome == .retry, !Task.isCancelled else { return outcome }
+        return await add(request, using: operations, category: category)
     }
 
     /// Background gateway changes must not wait for or open a consent sheet.
@@ -156,7 +169,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
             return .suppressed
         }
         let request = Self.notificationRequest(for: decision, hosts: hosts)
-        return await add(request, using: operations, category: decision.logCategory)
+        return await addRuntimeRequest(request, using: operations, category: decision.logCategory)
     }
 
     // A stuck notification-center reply must not pin the runtime event stream.

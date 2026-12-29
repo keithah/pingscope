@@ -1309,6 +1309,27 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertFalse(decisions.contains(.upstreamDown), "\(decisions)")
     }
 
+    func testDisablingAggregateAlertsReleasesNewHostDownDuringOutage() {
+        let hosts = ["A", "B", "C", "D"].map { HostConfig(displayName: $0, address: "\($0).example") }
+        var rules = NotificationRuleSet(cooldown: .zero, alertTypes: [.internetLoss, .hostDown])
+        rules.internetLossFailureRatio = 0.75
+        let last = hosts[3]
+        var health = Dictionary(uniqueKeysWithValues: hosts.map { host in
+            var state = HostHealth(hostID: host.id, thresholds: host.thresholds)
+            state.ingest(host.id == last.id ? .success(hostID: host.id, latency: .milliseconds(10))
+                : .failure(hostID: host.id, reason: .timeout))
+            return (host.id, state)
+        })
+        var coordinator = BroadOutageAlertCoordinator()
+        guard case .internetLoss = coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules)
+            else { return XCTFail("Expected aggregate loss") }
+        coordinator.recordDelivered(.internetLoss, hosts: hosts, healthByHost: health)
+        rules.alertTypes.remove(.internetLoss)
+        health[last.id]?.ingest(.failure(hostID: last.id, reason: .timeout))
+        XCTAssertNil(coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules))
+        XCTAssertFalse(coordinator.shouldSuppressTransition(.hostDown(hostID: last.id), diagnosisAlert: nil, aggregateAlert: nil))
+    }
+
     func testPartialRecoveryAllowsIndependentPathFailureAndAnotherAggregateOutage() {
         let hosts = ["A", "B", "C"].map { HostConfig(displayName: $0, address: "\($0).example") }
         let rules = NotificationRuleSet(cooldown: .zero)

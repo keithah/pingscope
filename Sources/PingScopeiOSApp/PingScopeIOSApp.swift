@@ -679,7 +679,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
         let report = HistoryReportPresentation(
             host: snapshot.host,
             range: historyRange,
-            samples: historyPresentation.sourceSamples
+            samples: historyPresentation.sourceSamples,
+            isTruncated: historyPresentation.isTruncated
         )
         Task { @MainActor [weak self] in
             await self?.historyExportCoordinator?.requestReport(

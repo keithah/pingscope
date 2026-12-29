@@ -124,7 +124,7 @@ struct MacHistoryReportCard: View {
                         .font(.system(size: 38, weight: .bold, design: .monospaced))
                 }
                 Spacer()
-                Text("\(presentation.sampleCount) samples")
+                Text(presentation.sampleCountText)
                     .font(.subheadline.monospacedDigit().weight(.medium))
                     .foregroundStyle(.secondary)
             }

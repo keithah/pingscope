@@ -507,6 +507,9 @@ final class MacHistorySurfaceTests: XCTestCase {
         ))
 
         XCTAssertTrue(presentation.isTruncated)
+        let host = HostConfig(id: hostID, displayName: "Test", address: "test.example")
+        let report = MacHistoryReportPresentation.make(host: host, surface: presentation)
+        XCTAssertEqual(report?.content.sampleCountText, "1 sample · Partial range")
         XCTAssertFalse(presentation.isCollecting)
         XCTAssertEqual(
             presentation.truncatedText,

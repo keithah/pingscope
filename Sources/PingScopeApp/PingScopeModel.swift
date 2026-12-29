@@ -893,14 +893,18 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         alertTask?.cancel()
         alertTask = Task { [weak self, runtime, notificationDispatcher, notificationDeliveryObserver] in
             let events = await runtime.alerts()
+            var announcedPathOutage = false
             for await event in events {
                 guard self != nil else { return }
                 guard self?.notificationRules.isEnabled == true else { continue }
                 // Await here so an open permission prompt uses the runtime's
                 // bounded alert stream instead of creating a task per event.
                 // Neither the wait nor its validator retains the model.
-                await notificationDispatcher.deliver(
-                    event.decisions,
+                // The core knows which events it published. Only the
+                // dispatcher knows whether the system accepted an outage.
+                let eligible = event.decisions.filter { $0 != .pathRecovered || announcedPathOutage }
+                let delivered = await notificationDispatcher.deliver(
+                    eligible,
                     hosts: event.hosts,
                     waitForPendingAuthorization: event.decisions.contains(where: Self.isHostScopedAlert)
                 ) { [weak self, runtime] alerts, waited in
@@ -911,6 +915,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                     ) ?? false
                     let current = needsValidation ? await runtime.currentSnapshot() : nil
                     return await self?.validatedRuntimeAlerts(alerts, current: current) ?? []
+                }
+                if event.decisions.contains(.pathRecovered) { announcedPathOutage = false }
+                if event.decisions.contains(where: Self.isPathOutage) {
+                    announcedPathOutage = delivered.contains(where: Self.isPathOutage)
                 }
                 notificationDeliveryObserver?()
             }
@@ -1840,6 +1848,13 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    private static func isPathOutage(_ alert: AlertDecision) -> Bool {
+        switch alert {
+        case .internetLoss, .localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded: true
+        default: false
+        }
+    }
+
     private static func isHostScopedAlert(_ alert: AlertDecision) -> Bool {
         switch alert {
         case .hostDown, .recovered, .highLatency: true
@@ -1898,10 +1913,21 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             case let .highLatency(hostID):
                 permitted = notificationRules.alertTypes.contains(.highLatency) && eligibleHost(hostID)
                     && (current.healthByHost[hostID]?.latestResult?.latency ?? .zero) >= notificationRules.latencyThreshold
+            case .internetLoss:
+                // A host alert can hold the stream behind a prompt. Recheck
+                // an outage buffered there only after permission was granted.
+                let active = current.hosts.filter { eligibleHost($0.id) }
+                let latest = active.compactMap { current.healthByHost[$0.id]?.latestResult }
+                let engine = AlertDecisionEngine(rules: notificationRules)
+                permitted = active.count > 1 && latest.count == active.count
+                    && engine.internetLossCandidate(results: latest) != nil
+            case .localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded:
+                let diagnosis = NetworkPerspectiveDiagnoser().diagnose(
+                    hosts: current.hosts.filter { eligibleHost($0.id) }, healthByHost: current.healthByHost
+                )
+                var engine = AlertDecisionEngine(rules: notificationRules)
+                permitted = engine.diagnosisAlertCandidate(diagnosis)?.decision == alert
             default:
-                // Only host-scoped decisions join an existing permission
-                // request. Aggregate/diagnosis/informational decisions remain
-                // check-only, including their buffered path recovery edges.
                 permitted = false
             }
             let shouldDeliver = notificationRules.isEnabled && permitted
@@ -2051,14 +2077,16 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             while let change = pendingGatewayChange, !Task.isCancelled {
                 let dispatcher = notificationDispatcher
                 let hosts = snapshot.hosts
-                let outcome = await runtime.attemptNetworkChange(
+                _ = await runtime.attemptNetworkChange(
                     previousGateway: change.previous, currentGateway: change.current
                 ) { alert in
                     await dispatcher.deliverIfAuthorized(alert, hosts: hosts)
                 }
                 // Only a new destination supersedes an in-flight observation.
                 guard pendingGatewayChange?.id == change.id else { continue }
-                if outcome != .retry { pendingGatewayChange = nil }
+                // The dispatcher already retried a rejection. Do not
+                // replay this observation at the next half-hour poll.
+                pendingGatewayChange = nil
                 return
             }
         }

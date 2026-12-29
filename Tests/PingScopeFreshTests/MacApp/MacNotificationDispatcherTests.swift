@@ -722,6 +722,54 @@ final class MacNotificationDispatcherTests: XCTestCase {
         await fixture.close()
     }
 
+    func testOngoingOutageBufferedBehindHostPermissionGetsMatchingRecovery() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered], hasSecondHost: true,
+            didDeliver: { Task { await completions.record() } }
+        )
+        let peer = try XCTUnwrap(fixture.peer)
+        let prompt = Task { await fixture.dispatcher.requestAuthorization() }
+        defer { prompt.cancel() }
+        await waitUntil("prompt started") { await fixture.center.requestCount == 1 }
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("waiting for permission") { await fixture.center.permissionReadCount >= 2 }
+        fixture.model?.notificationRules.alertTypes.insert(.internetLoss)
+        await fixture.model?.notificationRulesTask?.value
+        await fixture.runtime.ingest(.failure(hostID: peer.id, reason: .timeout))
+        await fixture.center.finishRequest(state: .authorized, returned: true)
+        _ = await prompt.value
+        await waitUntil("backlog drained") { await completions.count == 2 }
+        await fixture.ingestRecovery()
+        await fixture.runtime.ingest(.success(hostID: peer.id, latency: .milliseconds(10)))
+        await waitUntil("recovered") { await completions.count == 3 }
+        let titles = await fixture.center.deliveredTitles
+        XCTAssertEqual(titles.suffix(2), ["Internet connection lost", "Network path recovered"])
+        await fixture.close()
+    }
+
+    func testSkippedBroadOutageDoesNotAnnounceRecoveryAfterLaterGrant() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.internetLoss, .recovered], hasSecondHost: true,
+            didDeliver: { Task { await completions.record() } }
+        )
+        let peer = try XCTUnwrap(fixture.peer)
+        await fixture.center.resetPermission(to: .denied)
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await fixture.runtime.ingest(.failure(hostID: peer.id, reason: .timeout))
+        await waitUntil("path alert checked") { await completions.count == 1 }
+        await fixture.center.resetPermission(to: .authorized)
+        await fixture.ingestRecovery()
+        await fixture.runtime.ingest(.success(hostID: peer.id, latency: .milliseconds(10)))
+        await waitUntil("path recovery checked") { await completions.count == 2 }
+        let titles = await fixture.center.deliveredTitles
+        XCTAssertTrue(titles.isEmpty)
+        await fixture.close()
+    }
+
     func testModelDoesNotReplayBufferedBroadOutageAndPathRecoveryAfterHostPermissionWait() async throws {
         let finished = XCTestExpectation(description: "host and broad backlog completed")
         finished.expectedFulfillmentCount = 3
@@ -961,7 +1009,7 @@ final class MacNotificationDispatcherTests: XCTestCase {
             model.handleGatewayObservation(.detected(second), resolvedHost: nil)
             await model.gatewayDeliveryTask?.value
             let afterFailure = await fixture.center.deliveredTitles
-            XCTAssertTrue(afterFailure.isEmpty)
+            XCTAssertEqual(afterFailure, ["Network changed"], "a stable route may not be observed again for 30 minutes")
             for _ in 0..<2 {
                 model.handleGatewayObservation(.detected(second), resolvedHost: nil)
                 await model.gatewayDeliveryTask?.value

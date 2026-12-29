@@ -79,7 +79,8 @@ struct MacHistoryReportPresentation: Equatable, Sendable, Identifiable {
             host: host,
             range: surface.range,
             samples: surface.samples,
-            mapSummary: surface.mapPresentation.summary
+            mapSummary: surface.mapPresentation.summary,
+            isTruncated: surface.isTruncated
         ))
     }
 
