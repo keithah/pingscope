@@ -75,6 +75,10 @@ final class MacPowerActivityMonitor {
         overlay || popover || primaryWindow
     }
 
+    static func holdsFocus(primaryWindow: Bool, overlayIsKey: Bool) -> Bool {
+        primaryWindow || overlayIsKey
+    }
+
     func setUIVisible(_ visible: Bool) {
         guard uiVisible != visible else { return }
         uiVisible = visible

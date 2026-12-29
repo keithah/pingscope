@@ -64,6 +64,10 @@ final class MacPowerActivityMonitorTests: XCTestCase {
                 overlay: mask & 1 != 0, popover: mask & 2 != 0, primaryWindow: mask & 4 != 0
             )
             XCTAssertEqual(visible, mask != 0)
+            for key in [false, true] {
+                let holdsFocus = MacPowerActivityMonitor.holdsFocus(primaryWindow: mask & 4 != 0, overlayIsKey: key)
+                XCTAssertEqual(holdsFocus, key || mask & 4 != 0)
+            }
         }
     }
 
@@ -94,7 +98,8 @@ final class MacPowerActivityMonitorTests: XCTestCase {
         XCTAssertTrue(history.contains("updatePowerMonitorUIVisibility()"))
         XCTAssertTrue(update.contains("primaryWindow: hasVisiblePrimaryWindow"))
         XCTAssertTrue(update.contains("overlayController?.window?.isKeyWindow == true"))
-        XCTAssertFalse(update.contains("overlayController?.window?.isVisible == true\n            || detachedPopoverWindow"))
+        let primaryEnd = try XCTUnwrap(update.range(of: "private var hasFocusHoldingWindow: Bool"))
+        XCTAssertFalse(update[..<primaryEnd.lowerBound].contains("overlayController"))
         XCTAssertTrue(update.contains("settingsWindowController?.window?.isVisible == true"))
         XCTAssertTrue(update.contains("historyWindowController?.window?.isVisible == true"))
     }

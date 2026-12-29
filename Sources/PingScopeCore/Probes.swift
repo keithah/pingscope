@@ -417,11 +417,7 @@ public struct TimeoutProbe: PingProbe {
 
     public func measure(_ host: HostConfig) async -> PingResult {
         guard host.hasSupportedMethod else {
-            return .failure(
-                hostID: host.id,
-                reason: .unsupportedMethod,
-                metadata: ProbeMetadata(note: "Host method is not supported by this version")
-            ).withHostMetadata(from: host)
+            return .unsupportedMethod(for: host)
         }
         let race = SynchronousFirstResult<PingResult>()
         let measurementTask = BoundedTaskLifetime {

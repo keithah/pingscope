@@ -8,6 +8,16 @@ public protocol ProbeFactory: Sendable {
     func makeProbe(for method: PingMethod) async -> any PingProbe
 }
 
+extension PingResult {
+    static func unsupportedMethod(for host: HostConfig) -> PingResult {
+        .failure(
+            hostID: host.id,
+            reason: .unsupportedMethod,
+            metadata: ProbeMetadata(note: "Host method is not supported by this version")
+        ).withHostMetadata(from: host)
+    }
+}
+
 public struct HostTester: Sendable {
     private let probeFactory: any ProbeFactory
 
@@ -19,11 +29,7 @@ public struct HostTester: Sendable {
         guard host.isMeasurementSupported else {
             // Probing a newer build's method with the TCP fallback would
             // fabricate latency/failures for the wrong protocol.
-            return .failure(
-                hostID: host.id,
-                reason: .unsupportedMethod,
-                metadata: ProbeMetadata(note: "Host method is not supported by this version")
-            ).withHostMetadata(from: host)
+            return .unsupportedMethod(for: host)
         }
         guard host.validationErrors.isEmpty else {
             return .failure(

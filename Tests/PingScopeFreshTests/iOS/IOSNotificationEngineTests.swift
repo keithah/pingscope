@@ -557,11 +557,12 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
-    func testStalledScheduleDoesNotBlockLaterNetworkChangesOrConsumeCooldown() async {
+    func testStalledNetworkChangeReturnsAndCoalescesOnlyUntilTheCooldownExpires() async {
         let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let clock = NotificationTestMonotonicClock()
         let engine = PingScopeIOSNotificationEngine(
             center: center, rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.networkChange]),
-            scheduleTimeout: .milliseconds(50)
+            scheduleTimeout: .milliseconds(50), monotonicNow: { clock.now }
         )
         let finished = expectation(description: "second event returned while the first add was still suspended")
         let delivery = Task {
@@ -570,12 +571,39 @@ final class IOSNotificationEngineTests: XCTestCase {
             finished.fulfill()
         }
         await fulfillment(of: [finished], timeout: 2)
+        let blocked = await center.scheduleAttemptCount()
+        XCTAssertEqual(blocked, 1)
+        clock.advance(by: .seconds(300))
+        await engine.evaluateNetworkChange(previousGateway: "c", currentGateway: "d")
         let attempts = await center.scheduleAttemptCount()
         let delivered = await center.recordedRequests()
         XCTAssertEqual(attempts, 2)
         XCTAssertEqual(delivered.count, 1)
         await center.releaseSchedule()
         await delivery.value
+    }
+
+    func testLateNetworkChangeAcknowledgementStartsCooldownAtAcceptance() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let clock = NotificationTestMonotonicClock()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.networkChange]),
+            scheduleTimeout: .milliseconds(50), monotonicNow: { clock.now }
+        )
+        await engine.evaluateNetworkChange(previousGateway: "a", currentGateway: "b")
+        clock.advance(by: .seconds(200))
+        let confirmation = expectation(description: "late delivery recorded the current monotonic time")
+        clock.observeNextRead { confirmation.fulfill() }
+        await center.releaseSchedule()
+        await fulfillment(of: [confirmation], timeout: 2)
+        clock.advance(by: .seconds(100))
+        await engine.evaluateNetworkChange(previousGateway: "b", currentGateway: "c")
+        let duringCooldown = await center.scheduleAttemptCount()
+        XCTAssertEqual(duringCooldown, 1)
+        clock.advance(by: .seconds(200))
+        await engine.evaluateNetworkChange(previousGateway: "c", currentGateway: "d")
+        let afterCooldown = await center.scheduleAttemptCount()
+        XCTAssertEqual(afterCooldown, 2)
     }
 
     func testNetworkChangeScheduleFailureLeavesCooldownAvailable() async {
@@ -1667,8 +1695,19 @@ private final class NotificationTestMonotonicClock: @unchecked Sendable {
         current = start
     }
 
+    private var onRead: (@Sendable () -> Void)?
+
+    func observeNextRead(_ callback: @escaping @Sendable () -> Void) {
+        lock.withLock { onRead = callback }
+    }
+
     var now: ContinuousClock.Instant {
-        lock.withLock { current }
+        let (instant, callback) = lock.withLock {
+            defer { onRead = nil }
+            return (current, onRead)
+        }
+        callback?()
+        return instant
     }
 
     func advance(by duration: Duration) {

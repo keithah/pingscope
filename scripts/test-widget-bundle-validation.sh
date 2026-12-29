@@ -51,11 +51,11 @@ if [[ $# == 2 && "$1" == -e ]]; then
     cat "${PINGSCOPE_VALIDATOR_DEFAULTS_STUB}"
     printf '\n%s\n' "$2"
   } | "${PINGSCOPE_VALIDATOR_REAL_SWIFT}" -module-cache-path "${PINGSCOPE_VALIDATOR_MODULE_CACHE}" -
-elif [[ $# == 1 && "$1" == - ]]; then
+elif [[ $# == 3 && "$1" == -package-name && "$2" == PingScope && "$3" == - ]]; then
   {
     cat "${PINGSCOPE_VALIDATOR_DEFAULTS_STUB}"
     cat
-  } | "${PINGSCOPE_VALIDATOR_REAL_SWIFT}" -module-cache-path "${PINGSCOPE_VALIDATOR_MODULE_CACHE}" -
+  } | "${PINGSCOPE_VALIDATOR_REAL_SWIFT}" -module-cache-path "${PINGSCOPE_VALIDATOR_MODULE_CACHE}" "$@"
 else
   echo 'FAIL: unexpected Swift invocation in validator fixture' >&2
   exit 1
@@ -87,6 +87,10 @@ run_case() {
   fi
   if [[ "${observed}" != "${expected}" ]]; then
     echo "FAIL: ${name}: expected ${expected}, observed ${observed}" >&2
+    cat "${directory}/output.log" >&2
+    failures=$((failures + 1))
+  elif [[ "${expected}" == fail ]] && ! grep -q '^FAIL: neither PingScopeWidgetSnapshot nor legacy widgetData can be decoded' "${directory}/output.log"; then
+    echo "FAIL: ${name}: validator failed before checking the fixture payloads" >&2
     cat "${directory}/output.log" >&2
     failures=$((failures + 1))
   elif [[ "${expected}" == pass ]] && ! grep -q '^PASS: widget bundle validation passed' "${directory}/output.log"; then

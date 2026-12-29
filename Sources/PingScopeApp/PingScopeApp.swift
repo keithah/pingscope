@@ -642,7 +642,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// so an always-on overlay does not stop a closing popover from returning
     /// focus to the previously frontmost app.
     private var hasFocusHoldingWindow: Bool {
-        hasVisiblePrimaryWindow || overlayController?.window?.isKeyWindow == true
+        MacPowerActivityMonitor.holdsFocus(
+            primaryWindow: hasVisiblePrimaryWindow,
+            overlayIsKey: overlayController?.window?.isKeyWindow == true
+        )
     }
 
     private func updatePowerMonitorUIVisibility() {

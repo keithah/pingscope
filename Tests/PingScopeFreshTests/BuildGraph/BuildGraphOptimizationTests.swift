@@ -416,7 +416,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertFalse(settings.contains("Section(\"Session\")"))
         XCTAssertFalse(source.contains("private var remainingText: String"))
         XCTAssertTrue(source.contains("private var runControl: some View"))
-        XCTAssertTrue(source.contains("Text(\"Live\").tag(Optional(MonitorSessionDuration.continuous))"))
+        XCTAssertTrue(source.contains("runControlSegment(label: Text(\"Live\"), duration: .continuous, selectedDuration: selectedDuration)"))
     }
 
     func testAppStoreSchemeDoesNotBuildDeveloperIDApp() throws {

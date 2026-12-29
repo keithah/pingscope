@@ -44,7 +44,9 @@ require_entitlement "${WIDGET_PATH}" "com.apple.security.app-sandbox" "widget sa
 {
 cat "${ROOT_DIR}/Sources/PingScopeExtensionSupport/WidgetTimelineSupport.swift" \
     "${ROOT_DIR}/Sources/PingScopeExtensionSupport/WidgetMultiHostGraphPresentation.swift" \
-    "${ROOT_DIR}/Sources/PingScopeExtensionSupport/WidgetSnapshotData.swift"
+    "${ROOT_DIR}/Sources/PingScopeExtensionSupport/LossyArray.swift" \
+    "${ROOT_DIR}/Sources/PingScopeExtensionSupport/WidgetSnapshotData.swift" \
+    "${ROOT_DIR}/Sources/PingScopeExtensionSupport/LegacyWidgetData.swift"
 sed '/^import PingScopeExtensionSupport$/d' "${ROOT_DIR}/PingScopeWidget/WidgetData.swift"
 cat <<'SWIFT'
 let suite = ProcessInfo.processInfo.environment["PING_SCOPE_APP_GROUP"] ?? "6R7S5GA944.group.com.hadm.PingScope"
@@ -66,6 +68,6 @@ if snapshot == nil {
 }
 print("Widget defaults: PingScopeWidgetSnapshot=\(fresh?.count ?? 0) bytes widgetData=\(legacy?.count ?? 0) bytes")
 SWIFT
-} | swift -
+} | swift -package-name PingScope -
 
 echo "PASS: widget bundle validation passed (${WIDGET_PATH})"

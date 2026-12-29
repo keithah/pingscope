@@ -1196,7 +1196,7 @@ public struct PingScopeIOSRootView: View {
     private var runControl: some View {
         let selectedDuration = session?.phase() == .ended ? nil : session?.duration
         return HStack(spacing: 4) {
-            runControlSegment(label: Text("Live").tag(Optional(MonitorSessionDuration.continuous)), duration: .continuous, selectedDuration: selectedDuration)
+            runControlSegment(label: Text("Live"), duration: .continuous, selectedDuration: selectedDuration)
             runControlSegment(label: Text("30s"), duration: .thirtySeconds, selectedDuration: selectedDuration)
             runControlSegment(label: Text("1m"), duration: .oneMinute, selectedDuration: selectedDuration)
             runControlSegment(label: Text("Stop"), duration: nil, selectedDuration: selectedDuration)

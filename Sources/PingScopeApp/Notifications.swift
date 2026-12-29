@@ -132,9 +132,10 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
 
         await withTaskGroup(of: Void.self) { group in
             for decision in currentDecisions {
+                guard !Task.isCancelled else { break }
+                let request = Self.notificationRequest(for: decision, hosts: hosts)
                 group.addTask { [self] in
                     guard !Task.isCancelled else { return }
-                    let request = Self.notificationRequest(for: decision, hosts: hosts)
                     _ = await add(request, using: operations, category: decision.logCategory)
                 }
             }

@@ -395,7 +395,7 @@ public struct AlertDecisionEngine: Sendable {
         guard let (type, decision) = candidate, rules.alertTypes.contains(type) else {
             return nil
         }
-        guard shouldSend(type, hostID: result.hostID, at: result.timestamp) else {
+        guard shouldSend(type, hostID: result.hostID) else {
             return nil
         }
         return TransitionAlertCandidate(
@@ -412,7 +412,7 @@ public struct AlertDecisionEngine: Sendable {
     /// candidate. Callers that awaited before scheduling must revalidate so a
     /// newer delivered alert cannot be duplicated inside its cooldown window.
     public func canDeliver(_ candidate: TransitionAlertCandidate) -> Bool {
-        shouldSend(candidate.type, hostID: candidate.hostID, at: candidate.date)
+        shouldSend(candidate.type, hostID: candidate.hostID)
     }
 
     /// Records that `candidate` was actually delivered, starting its per-host
@@ -448,7 +448,7 @@ public struct AlertDecisionEngine: Sendable {
         else {
             return nil
         }
-        guard shouldSend(.networkChange, at: date) else { return nil }
+        guard shouldSend(.networkChange) else { return nil }
         return .networkChange(previousGateway: previousGateway, currentGateway: currentGateway)
     }
 
@@ -485,12 +485,13 @@ public struct AlertDecisionEngine: Sendable {
         }
         let failureRatio = Double(failedCount) / Double(results.count)
         guard failureRatio >= rules.internetLossFailureRatio else { return nil }
-        guard shouldSend(.internetLoss, at: date) else { return nil }
+        guard shouldSend(.internetLoss) else { return nil }
         return .internetLoss
     }
 
-    public mutating func commitInternetLoss(at date: Date = Date()) {
-        _ = date
+    /// Keep the date argument for source compatibility. Cooldown begins
+    /// at delivery on the monotonic clock, independent of sample dates.
+    public mutating func commitInternetLoss(at _: Date = Date()) {
         let key = CooldownKey(type: .internetLoss, hostID: nil)
         lastSentMonotonicAt[key] = monotonicNow()
     }
@@ -547,7 +548,7 @@ public struct AlertDecisionEngine: Sendable {
             guard diagnosisStreakCount >= rules.pathDegradedConsecutiveSamples else { return nil }
         }
         guard signature != lastAlertedDiagnosisSignature else { return nil }
-        guard shouldSend(candidate.type, at: date) else { return nil }
+        guard shouldSend(candidate.type) else { return nil }
         return DiagnosisAlertCandidate(
             decision: candidate.decision,
             type: candidate.type,
@@ -564,8 +565,7 @@ public struct AlertDecisionEngine: Sendable {
         lastAlertedDiagnosisSignature = candidate.signature
     }
 
-    private func shouldSend(_ type: AlertType, hostID: UUID? = nil, at date: Date) -> Bool {
-        _ = date
+    private func shouldSend(_ type: AlertType, hostID: UUID? = nil) -> Bool {
         let key = CooldownKey(type: type, hostID: hostID)
         guard let lastMonotonic = lastSentMonotonicAt[key] else { return true }
         // Always enforce cooldown with monotonic elapsed time: wall-clock

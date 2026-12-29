@@ -58,6 +58,7 @@ APPLESCRIPT
 osascript -e 'tell application "System Events" to if not UI elements enabled then error "Accessibility is not enabled for this terminal"'
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+stop_pingscope_for_defaults_restore || fail "PingScope is still running. No settings were changed."
 snapshot_pingscope_defaults
 
 trap 'run_pingscope_exit_cleanup cleanup_fullscreen_app' EXIT

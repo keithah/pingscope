@@ -1243,13 +1243,18 @@ final class RuntimeBehaviorTests: XCTestCase {
     }
 
     func testRuntimePartialRecoveryDoesNotTurnAnOutageIntoASuppressingTierDiagnosis() async {
+        await checkRepeatedOutageAfterPartialRecovery(cooldown: .zero, expectedLossAlerts: 2)
+        await checkRepeatedOutageAfterPartialRecovery(cooldown: .seconds(300), expectedLossAlerts: 1)
+    }
+
+    private func checkRepeatedOutageAfterPartialRecovery(cooldown: Duration, expectedLossAlerts: Int) async {
         let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
         let service = HostConfig(displayName: "Service", address: "service.example", tier: .remoteService, thresholds: thresholds)
         let upstream = HostConfig(displayName: "DNS", address: "1.1.1.1", tier: .upstream, thresholds: thresholds)
         let runtime = PingRuntime(
             hostStore: HostStore(defaultHosts: [service, upstream]),
             scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
-            notificationRules: NotificationRuleSet(cooldown: .zero, diagnosisSensitivity: .sensitive)
+            notificationRules: NotificationRuleSet(cooldown: cooldown, diagnosisSensitivity: .sensitive)
         )
         let stream = await runtime.alerts()
         let now = Date(timeIntervalSince1970: 11_000)
@@ -1261,7 +1266,7 @@ final class RuntimeBehaviorTests: XCTestCase {
         await runtime.ingest(.success(hostID: service.id, latency: .milliseconds(5), timestamp: now.addingTimeInterval(5)))
         await runtime.stop()
         let decisions = await collectDecisions(from: stream)
-        XCTAssertEqual(decisions.filter { $0 == .internetLoss }.count, 2, "\(decisions)")
+        XCTAssertEqual(decisions.filter { $0 == .internetLoss }.count, expectedLossAlerts, "\(decisions)")
         XCTAssertEqual(decisions.filter { $0 == .pathRecovered }.count, 1, "\(decisions)")
         XCTAssertFalse(decisions.contains(.upstreamDown), "\(decisions)")
     }

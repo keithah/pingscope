@@ -175,10 +175,12 @@ struct SettingsRootView: View {
     private var settingsFooter: some View {
         HStack {
             Button("Reset to Defaults", role: .destructive) {
+                NSApp.keyWindow?.makeFirstResponder(nil)
                 showsResetConfirmation = true
             }
             Spacer()
             Button("Quit PingScope") {
+                NSApp.keyWindow?.makeFirstResponder(nil)
                 NSApp.terminate(nil)
             }
             Button("Done") {

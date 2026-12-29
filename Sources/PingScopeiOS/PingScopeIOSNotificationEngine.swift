@@ -139,7 +139,8 @@ public actor PingScopeIOSNotificationEngine {
     /// scheduling, so an overlapping ingest could otherwise generate and
     /// schedule the same transition twice before the first commits.
     private var pendingScheduleKeys: Set<PendingScheduleKey> = []
-    private var isSchedulingNetworkChange = false
+    private var networkChangeID: UUID?
+    private var networkChangeTimedOutAt: ContinuousClock.Instant?
     private var isSchedulingInternetLoss = false
 
     public init(
@@ -317,14 +318,30 @@ public actor PingScopeIOSNotificationEngine {
         at date: Date = Date()
     ) async {
         guard await permitsScheduling() else { return }
-        guard !isSchedulingNetworkChange, let decision = decisionEngine.networkChangeCandidate(
+        // A timed-out add can still succeed. Coalesce changes until its
+        // reply or one cooldown interval, so a missing reply cannot block
+        // network alerts permanently. A late success starts a fresh cooldown.
+        if networkChangeID != nil {
+            guard let timedOut = networkChangeTimedOutAt,
+                  timedOut.duration(to: monotonicNow()) >= decisionEngine.rules.cooldown else { return }
+        }
+        guard !Task.isCancelled, let decision = decisionEngine.networkChangeCandidate(
             previousGateway: previousGateway,
             currentGateway: currentGateway,
             at: date
         ) else { return }
-        isSchedulingNetworkChange = true
-        defer { isSchedulingNetworkChange = false }
-        if await schedule(decision) { decisionEngine.commitNetworkChange() }
+        let id = UUID()
+        networkChangeID = id
+        networkChangeTimedOutAt = nil
+        await schedule(decision, networkID: id)
+        if networkChangeID == id { networkChangeTimedOutAt = monotonicNow() }
+    }
+
+    private func finishNetworkChange(_ id: UUID, delivered: Bool) {
+        guard networkChangeID == id else { return }
+        networkChangeID = nil
+        networkChangeTimedOutAt = nil
+        if delivered { decisionEngine.commitNetworkChange() }
     }
 
     private func internetLossDecision(at date: Date) -> AlertDecision? {
@@ -350,10 +367,16 @@ public actor PingScopeIOSNotificationEngine {
     }
 
     @discardableResult
-    private func schedule(_ decision: AlertDecision) async -> Bool {
+    private func schedule(_ decision: AlertDecision, networkID: UUID? = nil) async -> Bool {
         let request = PingScopeIOSNotificationRequest(decision: decision, hosts: hosts)
-        let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) { [center] in
-            try await center.schedule(request)
+        let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) { [weak self, center] in
+            do {
+                try await center.schedule(request)
+                if let networkID { await self?.finishNetworkChange(networkID, delivered: true) }
+            } catch {
+                if let networkID { await self?.finishNetworkChange(networkID, delivered: false) }
+                throw error
+            }
         }
         switch result {
         case .success: return true

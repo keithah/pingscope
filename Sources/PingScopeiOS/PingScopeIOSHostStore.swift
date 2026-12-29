@@ -80,6 +80,15 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             hostStoreLogger.error("Default host seed suite unavailable; default host IDs will be non-deterministic across processes")
             return nil
         }
+        func readOrCreateSeed() -> String {
+            if let existing = defaults.string(forKey: seedKey), !existing.isEmpty {
+                return existing
+            }
+            let generated = UUID().uuidString
+            defaults.set(generated, forKey: seedKey)
+            defaults.synchronize()
+            return generated
+        }
         if let containerURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: suiteName
         ) {
@@ -91,26 +100,14 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
                     close(fd)
                 }
                 if flock(fd, LOCK_EX) == 0 {
-                    if let existing = defaults.string(forKey: seedKey), !existing.isEmpty {
-                        return existing
-                    }
-                    let generated = UUID().uuidString
-                    defaults.set(generated, forKey: seedKey)
-                    defaults.synchronize()
-                    return generated
+                    return readOrCreateSeed()
                 }
             }
             hostStoreLogger.error("Default host seed lock failed; using uncoordinated seed fallback")
         } else {
             hostStoreLogger.error("App group container unavailable for default host seed lock")
         }
-        if let existing = defaults.string(forKey: seedKey), !existing.isEmpty {
-            return existing
-        }
-        let generated = UUID().uuidString
-        defaults.set(generated, forKey: seedKey)
-        defaults.synchronize()
-        return generated
+        return readOrCreateSeed()
     }
 
     private static func stableDefaultHostID(seed: String, index: Int) -> UUID {
