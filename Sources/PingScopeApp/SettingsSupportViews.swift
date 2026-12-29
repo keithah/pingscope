@@ -302,7 +302,7 @@ struct UnitNumberField: View {
     @State private var text: String
     @State private var showsValidationError = false
     @State private var isEditing = false
-    private let validationMessage = "Enter a finite number between -1,000,000,000 and 1,000,000,000. The previous value was kept."
+    private let validationMessage = "Enter a valid number for this setting. The previous value was kept."
 
     init(value: Binding<Double>, unit: String, width: CGFloat) {
         self._value = value

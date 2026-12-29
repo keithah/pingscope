@@ -93,37 +93,42 @@ struct OverlayView: View {
         }
     }
 
-    private var ringCompact: some View {
+    @ViewBuilder
+    private func ringLabels(compact: Bool) -> some View {
         let presentation = viewModel.presentation
-        return HStack(spacing: 10) {
+        if presentation.showsAllHosts {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(latencyNumberText)
+                    .font(.system(size: compact ? 24 : 28, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(focusedRingColor)
+                if presentation.menuBarState.text.hasSuffix("ms") {
+                    Text("ms")
+                        .font(.system(size: compact ? 11 : 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Text(presentation.primaryHostAddress)
+                .underline()
+                .font(.system(size: compact ? 13 : 15, weight: .semibold, design: .monospaced))
+                .foregroundStyle(focusedRingColor)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .copyableAddress(presentation.primaryHostAddress)
+        }
+        Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
+            .font(.system(size: compact ? 11 : 12, weight: .medium))
+            .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
+            .lineLimit(1)
+    }
+
+    private var ringCompact: some View {
+        HStack(spacing: 10) {
             PulseHealthRing(progress: ringProgress, color: focusedRingColor, lineWidth: 6)
                 .frame(width: 58, height: 58)
                 .overlay { focusedRingReading(size: 14) }
             VStack(alignment: .leading, spacing: 2) {
-                if presentation.showsAllHosts {
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(latencyNumberText)
-                            .font(.system(size: 24, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(focusedRingColor)
-                        if presentation.menuBarState.text.hasSuffix("ms") {
-                            Text("ms")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
-                    Text(presentation.primaryHostAddress)
-                        .underline()
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(focusedRingColor)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .copyableAddress(presentation.primaryHostAddress)
-                }
-                Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
-                    .lineLimit(1)
+                ringLabels(compact: true)
             }
             Spacer(minLength: 0)
         }
@@ -143,30 +148,7 @@ struct OverlayView: View {
                 .frame(width: 76, height: 76)
                 .overlay { focusedRingReading(size: 18) }
             VStack(alignment: .leading, spacing: 5) {
-                if presentation.showsAllHosts {
-                    HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(latencyNumberText)
-                            .font(.system(size: 28, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(focusedRingColor)
-                        if presentation.menuBarState.text.hasSuffix("ms") {
-                            Text("ms")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
-                    Text(presentation.primaryHostAddress)
-                        .underline()
-                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(focusedRingColor)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .copyableAddress(presentation.primaryHostAddress)
-                }
-                Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
-                    .lineLimit(1)
+                ringLabels(compact: false)
                 HStack(spacing: 10) {
                     Text("avg \(presentation.displayPresentation.primaryStats.averageMilliseconds.map { "\(Int($0.rounded()))ms" } ?? "--")")
                     Text("loss \(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%")

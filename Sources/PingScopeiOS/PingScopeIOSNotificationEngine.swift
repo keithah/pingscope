@@ -119,6 +119,7 @@ public actor PingScopeIOSNotificationEngine {
     }
 
     private let center: any PingScopeIOSNotificationScheduling
+    private let scheduleTimeout: Duration
     private var decisionEngine: AlertDecisionEngine
     private var hosts: [HostConfig]
     private var hostByID: [UUID: HostConfig]
@@ -146,10 +147,12 @@ public actor PingScopeIOSNotificationEngine {
         rules: NotificationRuleSet = NotificationRuleSet(),
         hosts: [HostConfig] = [],
         includesAllHosts: Bool = false,
+        scheduleTimeout: Duration = .seconds(5),
         monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         let sanitizedHosts = HostConfig.sanitizedHosts(hosts)
         self.center = center
+        self.scheduleTimeout = scheduleTimeout
         self.monotonicNow = monotonicNow
         self.decisionEngine = AlertDecisionEngine(rules: rules, monotonicNow: monotonicNow)
         self.hosts = sanitizedHosts
@@ -198,6 +201,14 @@ public actor PingScopeIOSNotificationEngine {
     public func update(hosts: [HostConfig], includesAllHosts: Bool) {
         let sanitizedHosts = HostConfig.sanitizedHosts(hosts)
         let activeHostIDs = Set(sanitizedHosts.map(\.id))
+        // Editing a different host can leave this controller running. Keep its
+        // pending transition only for the same, still-alertable endpoint.
+        downWhileAwaitingConsent.formIntersection(sanitizedHosts.compactMap { host in
+            guard let previous = hostByID[host.id], host.isEnabled, host.hasSupportedMethod,
+                  host.notifications != .muted, previous.address == host.address,
+                  previous.method == host.method, previous.port == host.port else { return nil }
+            return host.id
+        })
         let previousLifetimes = hostLifetimeByID
         hostLifetimeByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map {
             ($0.id, previousLifetimes[$0.id] ?? UUID())
@@ -208,12 +219,14 @@ public actor PingScopeIOSNotificationEngine {
         // Each controller resets its live health at session/scope reconfiguration;
         // stale results must not make the first new failure look like an
         // all-host internet outage.
-        downWhileAwaitingConsent.removeAll(keepingCapacity: true)
         latestResultByHostID.removeAll(keepingCapacity: true)
         decisionEngine.prune(activeHostIDs: activeHostIDs)
     }
 
     public func update(rules: NotificationRuleSet) {
+        if !rules.isEnabled || !rules.alertTypes.contains(.hostDown) {
+            downWhileAwaitingConsent.removeAll()
+        }
         decisionEngine.rules = rules
     }
 
@@ -234,7 +247,7 @@ public actor PingScopeIOSNotificationEngine {
         }
         guard authorized else {
             if cachedAuthorization?.needsConsentCheck == true, currentStatus == .down, previousStatus != .down,
-               decisionEngine.rules.alertTypes.contains(.hostDown) {
+               decisionEngine.rules.isEnabled, decisionEngine.rules.alertTypes.contains(.hostDown) {
                 downWhileAwaitingConsent.insert(result.hostID)
             }
             return
@@ -338,10 +351,18 @@ public actor PingScopeIOSNotificationEngine {
 
     @discardableResult
     private func schedule(_ decision: AlertDecision) async -> Bool {
-        do {
-            try await center.schedule(PingScopeIOSNotificationRequest(decision: decision, hosts: hosts))
-            return true
-        } catch {
+        let request = PingScopeIOSNotificationRequest(decision: decision, hosts: hosts)
+        let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) { [center] in
+            try await center.schedule(request)
+        }
+        switch result {
+        case .success: return true
+        case .cancelled: return false
+        case .timeout:
+            notificationLogger.error("Notification delivery timed out category=\(decision.logCategory, privacy: .public)")
+            return false
+        case let .failure(failure):
+            let error = failure.error
             // Authorization may have been revoked since it was cached;
             // force a re-read on the next ingest instead of trusting it.
             cachedAuthorization = nil

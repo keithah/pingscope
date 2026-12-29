@@ -81,6 +81,20 @@ final class NotificationDispatcherTests: XCTestCase {
         }
     }
 
+    func testStalledAddReleasesDeliveryAndLogsTheTimeout() async {
+        let probe = NotificationBackendProbe(status: .authorized)
+        let log = NotificationLogProbe()
+        var backend = probe.makeBackend()
+        backend.add = { _ in try await Task.sleep(for: .seconds(2)) }
+        let dispatcher = MacNotificationDispatcher(
+            logger: { log.append($0) }, operations: backend, scheduleTimeout: .milliseconds(50)
+        )
+        await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+        let delivered = await dispatcher.deliverIfAuthorized(.hostDown(hostID: host.id), hosts: [host])
+        XCTAssertFalse(delivered)
+        XCTAssertEqual(log.messages().filter { $0.contains("delivery timed out") }.count, 2)
+    }
+
     func testDeliverSchedulesWithoutPromptingWhenAuthorized() async {
         let probe = NotificationBackendProbe(status: .authorized)
         let dispatcher = MacNotificationDispatcher(logger: { _ in }, operations: probe.makeBackend())

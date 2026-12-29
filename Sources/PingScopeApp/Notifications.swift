@@ -85,17 +85,20 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     private let operations: MacNotificationOperations?
     private let settingsTimeout: Duration
     private let requestTimeout: Duration
+    private let scheduleTimeout: Duration
 
     init(
         logger: (@Sendable (String) -> Void)? = { DebugLog.write($0) },
         operations: MacNotificationOperations? = nil,
         settingsTimeout: Duration = .seconds(2),
-        requestTimeout: Duration = .seconds(120)
+        requestTimeout: Duration = .seconds(120),
+        scheduleTimeout: Duration = .seconds(5)
     ) {
         self.logger = logger
         self.operations = operations
         self.settingsTimeout = settingsTimeout
         self.requestTimeout = requestTimeout
+        self.scheduleTimeout = scheduleTimeout
         super.init()
     }
 
@@ -129,13 +132,10 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
 
         await withTaskGroup(of: Void.self) { group in
             for decision in currentDecisions {
-                group.addTask { [logger] in
+                group.addTask { [self] in
                     guard !Task.isCancelled else { return }
-                    do {
-                        try await operations.add(Self.notificationRequest(for: decision, hosts: hosts))
-                    } catch {
-                        logger?("notification delivery failed category=\(decision.logCategory) code=\((error as NSError).code)")
-                    }
+                    let request = Self.notificationRequest(for: decision, hosts: hosts)
+                    _ = await add(request, using: operations, category: decision.logCategory)
                 }
             }
         }
@@ -147,13 +147,29 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         guard permission.allowed, !Task.isCancelled, let operations = notificationOperationsIfAvailable() else {
             return false
         }
-        do {
-            try await operations.add(Self.notificationRequest(for: decision, hosts: hosts))
-            return true
-        } catch {
-            logger?("notification delivery failed category=\(decision.logCategory) code=\((error as NSError).code)")
-            return false
+        let request = Self.notificationRequest(for: decision, hosts: hosts)
+        return await add(request, using: operations, category: decision.logCategory)
+    }
+
+    // A stuck notification-center reply must not pin the runtime event stream.
+    // Timeout leaves delivery unconfirmed, so never resubmit the same request.
+    private func add(
+        _ request: UNNotificationRequest,
+        using operations: MacNotificationOperations,
+        category: String
+    ) async -> Bool {
+        let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) {
+            try await operations.add(request)
         }
+        switch result {
+        case .success: return true
+        case .cancelled: return false
+        case .timeout:
+            logger?("notification delivery timed out category=\(category)")
+        case let .failure(failure):
+            logger?("notification delivery failed category=\(category) code=\((failure.error as NSError).code)")
+        }
+        return false
     }
 
     private static func notificationRequest(for decision: AlertDecision, hosts: [HostConfig]) -> UNNotificationRequest {
@@ -242,13 +258,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
         )
 
-        do {
-            try await operations.add(request)
-            return true
-        } catch {
-            logger?("test notification delivery failed code=\((error as NSError).code)")
-            return false
-        }
+        return await add(request, using: operations, category: "test")
     }
 
     private func authorizationForDelivery(waitForPendingAuthorization: Bool) async -> (allowed: Bool, waited: Bool) {

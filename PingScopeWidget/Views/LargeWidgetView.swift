@@ -55,8 +55,8 @@ struct LargeWidgetView: View {
                         .padding(.vertical, 1)
                     }
                 }
-            } else if let data = entry.data {
-                ForEach(data.hostResults, id: \.host.id) { host, result in
+            } else if let rows = entry.data?.hostResults, !rows.isEmpty {
+                ForEach(rows, id: \.host.id) { host, result in
                     HStack {
                         Circle()
                             .fill(WidgetStatusStyle.color(for: result))
@@ -73,12 +73,14 @@ struct LargeWidgetView: View {
                                 .font(.caption.monospacedDigit().weight(.medium))
                                 .foregroundColor(.secondary)
                         } else {
-                            Text("Timeout")
+                            Text(result.missingLatencyLabel)
                                 .font(.caption)
-                                .foregroundColor(.red)
+                                .foregroundColor(result.isSuccess ? .secondary : .red)
                         }
                     }
                 }
+            } else {
+                Text("No monitoring data")
             }
 
             Spacer()

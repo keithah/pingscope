@@ -79,8 +79,7 @@ public actor PingScopeCloudSyncActivationController {
             await service.setEnabled(false, hosts: hosts)
             return PingScopeCloudSyncActivationState(isEnabled: false, statusText: "Off")
         }
-        defaults.removeObject(forKey: PingScopeCloudSyncPreference.requiresConsentKey)
-        defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
+        PingScopeCloudSyncPreference.recordConsent(true, in: defaults)
         return await attemptEnable(
             hosts: hosts,
             automaticFailureCount: nil,

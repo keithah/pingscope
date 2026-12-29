@@ -907,8 +907,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             hostScope: hostScope
         )
         hosts = persisted.hosts
-        guard let savedHost = hosts.first(where: { $0.id == normalizedHost.id }) else { return }
-        enqueueCloudHostEdit(savedHost)
+        guard let savedHost = enqueueCloudHostEdit(id: normalizedHost.id, in: persisted.hosts) else { return }
         guard hostScope == .allHosts else {
             if !savedHost.isEnabled {
                 // Disabling the focused host stops monitoring instead of
@@ -1679,9 +1678,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             let updatedHost = hosts[index]
             applyAllHostsGatewaySelection(update)
             let persisted = persistHostSelection(selectedHostID: update.selectedHostID)
-            if let savedHost = persisted.hosts.first(where: { $0.id == updatedHost.id }) {
-                enqueueCloudHostEdit(savedHost)
-            }
+            enqueueCloudHostEdit(id: updatedHost.id, in: persisted.hosts)
 
             if hostScope == .allHosts {
                 guard await reconcileAllHostsAndRestorePostconditions(context: context) else {
@@ -1705,17 +1702,13 @@ private final class PingScopeIOSAppModel: ObservableObject {
             if hostScope == .allHosts {
                 applyAllHostsGatewaySelection(update)
                 let persisted = persistHostSelection(selectedHostID: update.selectedHostID)
-                if let savedHost = persisted.hosts.first(where: { $0.id == createdHost.id }) {
-                    enqueueCloudHostEdit(savedHost)
-                }
+                enqueueCloudHostEdit(id: createdHost.id, in: persisted.hosts)
                 guard await reconcileAllHostsAndRestorePostconditions(context: context) else {
                     return false
                 }
             } else {
                 let persisted = persistLocalHostState(hosts: hosts, selectedHostID: createdHost.id, hostScope: .focused)
-                if let savedHost = persisted.hosts.first(where: { $0.id == createdHost.id }) {
-                    enqueueCloudHostEdit(savedHost)
-                }
+                enqueueCloudHostEdit(id: createdHost.id, in: persisted.hosts)
                 await switchToHostAsync(
                     createdHost,
                     restartDuration: activeRestartDuration,
@@ -1967,8 +1960,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
         )
     }
 
-    private func enqueueCloudHostEdit(_ savedHost: HostConfig) {
-        guard let cloudSyncService else { return }
+    @discardableResult
+    private func enqueueCloudHostEdit(id: UUID, in persistedHosts: [HostConfig]) -> HostConfig? {
+        guard let cloudSyncService else { return persistedHosts.first { $0.id == id } }
         // Captured at queue time: a queued upload must not mint a fresh
         // timestamp that beats a remote edit accepted while it waited.
         let uploadModifiedAt = Date()
@@ -1977,11 +1971,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
         // work; startup fetches must see its floor after a quit. This
         // reservation is separate from upload acknowledgement. Keep
         // sends serialized and off the local settings save path.
-        cloudHostMutations.enqueue {
+        return cloudHostMutations.enqueuePersistedEdit(id: id, in: persistedHosts) { savedHost in
             await cloudSyncService.reserveHostEdits(
                 [savedHost], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
             )
-        } upload: {
+        } upload: { savedHost in
             await cloudSyncService.uploadHosts(
                 [savedHost], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
             )

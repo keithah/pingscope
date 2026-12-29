@@ -2643,6 +2643,22 @@ final class HistoryStoreTests: XCTestCase {
     /// its only reader (the widget's fallback path) must decode with `.iso8601`.
     /// The default strategy always throws on the Date fields, which silently
     /// killed the widget's legacy fallback branch.
+    func testLegacyWidgetKeepsUnmeasuredHostWithoutInventingAFailure() async throws {
+        let suiteName = "pingscope-widget-no-sample-\(UUID())"
+        let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let host = WidgetHost(id: UUID(), displayName: "H", address: "1.1.1.1", method: .tcp, port: 443, isPrimary: true)
+        await store.save(WidgetSnapshot(
+            primaryHostID: host.id, hosts: [host], health: [], recentSamples: [],
+            networkStatus: .connected, generatedAt: Date()
+        ))
+        let raw = try XCTUnwrap(defaults.data(forKey: WidgetSnapshotStore.legacyKey))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        XCTAssertEqual((object["hosts"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((object["results"] as? [[String: Any]])?.count, 0)
+    }
+
     func testLegacyWidgetBlobRoundTripsWithISO8601Decoder() async throws {
         let suiteName = "pingscope-widget-legacy-tests-\(UUID().uuidString)"
         let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")

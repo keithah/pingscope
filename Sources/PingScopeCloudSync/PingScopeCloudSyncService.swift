@@ -7,8 +7,25 @@ public enum PingScopeCloudSyncPreference {
     public static let enabledKey = "PingScope.CloudSync.Enabled"
     public static let automaticStartFailureCountKey = "PingScope.CloudSync.AutomaticStartFailureCount"
 
+    // The activation controller and the service run on different actors. Keep
+    // the opt-in and purge writes ordered as pairs, even across those actors.
+    private static let consentLock = NSRecursiveLock()
+
+    static func recordConsent(_ allowed: Bool, in defaults: UserDefaults) {
+        consentLock.withLock {
+            if allowed {
+                defaults.removeObject(forKey: requiresConsentKey)
+            } else {
+                defaults.set(true, forKey: requiresConsentKey)
+            }
+            defaults.set(allowed, forKey: enabledKey)
+        }
+    }
+
     public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        !defaults.bool(forKey: requiresConsentKey) && defaults.bool(forKey: enabledKey)
+        consentLock.withLock {
+            !defaults.bool(forKey: requiresConsentKey) && defaults.bool(forKey: enabledKey)
+        }
     }
 }
 
@@ -338,12 +355,6 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         guard confirmedAccountIdentifier != identifier else { return }
         confirmedAccountIdentifier = identifier
         defaults.set(identifier, forKey: Self.confirmedAccountDefaultsKey)
-    }
-
-    func recordZonePurge() {
-        defaults.set(true, forKey: PingScopeCloudSyncPreference.requiresConsentKey)
-        defaults.set(false, forKey: PingScopeCloudSyncPreference.enabledKey)
-        clearConfirmedAccount()
     }
 
     func clearConfirmedAccount() {
@@ -1260,6 +1271,7 @@ public actor PingScopeCloudSyncService {
     private let hostStore: any SharedHostStoring
     private let receiver: CloudSyncRemoteReceiver
     private let coordinator: PingScopeCloudSyncCoordinator
+    private let syncDefaults: UserDefaults
     private let versions: CloudSyncHostVersionRegistry
     private let tombstoneStore: any PendingSampleDeletionStoring
     private var acceptedHostStateHandler: PingScopeCloudSyncAcceptedHostStateHandler?
@@ -1317,6 +1329,7 @@ public actor PingScopeCloudSyncService {
         historyStore: any PingHistoryStore,
         hostStore: any SharedHostStoring
     ) {
+        self.syncDefaults = .standard
         let versions = CloudSyncHostVersionRegistry(metadataStore: historyStore as? any CloudSyncHistoryMetadataStoring)
         let tombstoneStore = (historyStore as? any PendingSampleDeletionStoring) ?? versions
         let receiver = CloudSyncRemoteReceiver(
@@ -1355,6 +1368,7 @@ public actor PingScopeCloudSyncService {
             try await Task.sleep(for: $0)
         }
     ) {
+        self.syncDefaults = UserDefaults(suiteName: registrySuiteName) ?? .standard
         let versions = CloudSyncHostVersionRegistry(
             suiteName: registrySuiteName,
             metadataStore: historyStore as? any CloudSyncHistoryMetadataStoring,
@@ -1545,8 +1559,12 @@ public actor PingScopeCloudSyncService {
         cancelHostReplay()
         cancelScheduledHostDeletionRetry()
         _ = beginStoppingSampleDrain()
+        // A newer user opt-in may arrive at the first suspension. Never
+        // overwrite it when retirement finishes.
+        PingScopeCloudSyncPreference.recordConsent(false, in: syncDefaults)
+        hostReplayPending = true
         await coordinator.retirePurgedZone(serviceLifecycleGeneration: transition)
-        await versions.recordZonePurge()
+        await versions.clearConfirmedAccount()
         if isCurrentTransition(transition) { await syncPausedAfterPurge?() }
     }
 
@@ -2849,6 +2867,7 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
                 guard !ids.isEmpty else { break }
                 let batch = Set(ids)
                 guard batch != previousIDs else {
+                    DebugLog.write("CloudKit mirrored prune stopped because the local delete made no progress")
                     mirrorFailed = true
                     break
                 }
@@ -2856,6 +2875,9 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
                 try Task.checkCancellation()
                 try await deleteLocallyAndQueue(ids: ids)
             } catch {
+                if !Task.isCancelled {
+                    DebugLog.write("CloudKit mirrored prune failed, rows retained: \(cloudSyncErrorSummary(error))")
+                }
                 mirrorFailed = true
                 break
             }

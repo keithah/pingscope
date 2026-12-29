@@ -4,6 +4,41 @@ import PingScopeCore
 
 final class LiveMonitorSessionControllerTests: XCTestCase {
     @MainActor
+    func testHostEditQueueUsesOnlyPersistedTargetDuringConcurrentGatewayChanges() async {
+        let mutations = PingScopeIOSHostMutationQueue()
+        let gate = IOSLifecycleGate()
+        let reserved = expectation(description: "both versions reserved")
+        let sent = expectation(description: "both versions uploaded")
+        let peer = HostConfig(displayName: "Other", address: "other.example")
+        var gateway = HostConfig(displayName: "Gateway", address: "192.0.2.1")
+        var reservations: [HostConfig] = []
+        var uploads: [HostConfig] = []
+
+        func submit(_ persisted: [HostConfig]) -> HostConfig? {
+            mutations.enqueuePersistedEdit(id: gateway.id, in: persisted) { host in
+                reservations.append(host)
+                if reservations.count == 2 { reserved.fulfill() }
+            } upload: { host in
+                if uploads.isEmpty { await gate.block() }
+                uploads.append(host)
+                if uploads.count == 2 { sent.fulfill() }
+            }
+        }
+
+        let created = gateway
+        XCTAssertEqual(submit([peer, created]), created)
+        XCTAssertNil(submit([peer]))
+        gateway.address = "192.0.2.2"
+        XCTAssertEqual(submit([gateway, peer]), gateway)
+        await fulfillment(of: [reserved], timeout: 2)
+        XCTAssertEqual(reservations, [created, gateway])
+        XCTAssertTrue(uploads.isEmpty)
+        await gate.release()
+        await fulfillment(of: [sent], timeout: 2)
+        XCTAssertEqual(uploads, [created, gateway])
+    }
+
+    @MainActor
     func testHostMutationQueueReservesDeletionAndRestoreWhileFirstUploadIsBlocked() async {
         let mutations = PingScopeIOSHostMutationQueue()
         let gate = IOSLifecycleGate()

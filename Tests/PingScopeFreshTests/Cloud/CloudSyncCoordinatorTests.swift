@@ -3702,6 +3702,11 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let state = await activation.setEnabledByUser(true, hosts: [host])
         let starts = await fixture.boundary.startsAfterPurge
         XCTAssertTrue(state.isEnabled)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+        XCTAssertTrue(PingScopeCloudSyncPreference.isEnabled(in: defaults))
+        let relaunched = PingScopeCloudSyncActivationController(service: fixture.service, defaultsSuiteName: fixture.suiteName)
+        let persisted = await relaunched.activatePersisted(hosts: [host])
+        XCTAssertTrue(persisted.isEnabled)
         XCTAssertEqual(starts, 1)
         await fixture.service.setEnabled(false, hosts: [])
     }

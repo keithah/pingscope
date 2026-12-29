@@ -3,6 +3,31 @@ import XCTest
 @testable import PingScopeExtensionSupport
 
 final class WidgetSnapshotDataDecodingTests: XCTestCase {
+    func testLegacyWidgetMatchesLatestResultsByIDAndSanitizesLatency() throws {
+        let a = UUID(), b = UUID(), c = UUID(), unmeasured = UUID()
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let hosts = [a, b, c, unmeasured, a].map {
+            LegacyWidgetData.SimplifiedHost(id: $0, name: $0.uuidString, address: "fixture.example")
+        }
+        for invalid in [Double.nan, .infinity, -.infinity, -1, .greatestFiniteMagnitude] {
+            let results: [LegacyWidgetData.SimplifiedPingResult] = [
+                .init(hostID: b, latencyMS: 27, isSuccess: false, timestamp: timestamp),
+                .init(hostID: a, latencyMS: 43, isSuccess: true, timestamp: timestamp),
+                .init(hostID: UUID(), latencyMS: 35, isSuccess: true, timestamp: timestamp),
+                .init(hostID: c, latencyMS: invalid, isSuccess: true, timestamp: timestamp),
+                .init(hostID: a, latencyMS: 51, isSuccess: true, timestamp: timestamp.addingTimeInterval(-1))
+            ]
+            for index in results.indices {
+                let rotated = Array(results[index...]) + Array(results[..<index])
+                let rows = LegacyWidgetData(results: rotated, hosts: hosts, lastUpdate: timestamp).hostResults
+                XCTAssertEqual(rows.map(\.host.id), [a, b, c])
+                XCTAssertEqual(rows.map(\.result.hostID), [a, b, c])
+                XCTAssertEqual(rows.map(\.result.latencyMS), [43, nil, invalid == .greatestFiniteMagnitude ? 3_600_000 : nil])
+                XCTAssertEqual(rows.map(\.result.missingLatencyLabel), ["--", "Timeout", "--"])
+            }
+        }
+    }
+
     func testStoppedMonitoringSurvivesRoundTripAndDoesNotClaimLiveConnectivity() throws {
         let payload = Data("""
         {"hosts":[], "networkStatus":"connected", "generatedAt":0,

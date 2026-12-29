@@ -74,7 +74,7 @@ struct SmallWidgetView: View {
             return SmallWidgetRingPresentation(
                 hostName: host.name,
                 latency: result.isSuccess ? result.latencyMS : nil,
-                failureText: result.isSuccess ? "--" : "Timeout",
+                failureText: result.missingLatencyLabel,
                 color: WidgetStatusStyle.color(for: result),
                 progress: result.isSuccess
                     ? WidgetStatusStyle.ringProgress(forLatency: result.latencyMS)
@@ -86,7 +86,7 @@ struct SmallWidgetView: View {
         return SmallWidgetRingPresentation(
             hostName: "PingScope",
             latency: nil,
-            failureText: "Idle",
+            failureText: entry.snapshot?.pendingMeasurementLabel ?? "Waiting",
             color: .gray,
             progress: 0,
             isFailure: false

@@ -208,7 +208,7 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
                 isStale: (try? container.decodeIfPresent(Bool.self, forKey: .isStale)) ?? nil ?? true,
                 failureMessage: try container.decodeIfPresent(String.self, forKey: .failureMessage),
                 mode: (try? container.decodeIfPresent(PingScopeLiveActivityMode.self, forKey: .mode)) ?? nil ?? .focused,
-                hostRows: LossyHostRows.decode(from: container, forKey: .hostRows),
+                hostRows: (try? container.decode(LossyArray<PingScopeLiveActivityHostRow>.self, forKey: .hostRows))?.elements ?? [],
                 showsDynamicIslandDetails: try container.decodeIfPresent(Bool.self, forKey: .showsDynamicIslandDetails) ?? true
             )
         }
@@ -264,51 +264,6 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
             duration: (try? container.decodeIfPresent(PingScopeLiveActivityDuration.self, forKey: .duration)) ?? nil ?? .continuous,
             identityColor: (try? container.decodeIfPresent(WidgetGraphDisplayColor.self, forKey: .identityColor)) ?? nil
         )
-    }
-}
-
-/// Per-row lossy decode: one malformed/foreign host row must not kill the
-/// whole ContentState.
-private enum LossyHostRows {
-    static func decode(
-        from container: KeyedDecodingContainer<PingScopeLiveActivityAttributes.ContentState.CodingKeys>,
-        forKey key: PingScopeLiveActivityAttributes.ContentState.CodingKeys
-    ) -> [PingScopeLiveActivityHostRow] {
-        guard var unkeyed = try? container.nestedUnkeyedContainer(forKey: key) else { return [] }
-        var rows: [PingScopeLiveActivityHostRow] = []
-        while !unkeyed.isAtEnd {
-            if let row = try? unkeyed.decode(PingScopeLiveActivityHostRow.self) {
-                rows.append(row)
-            } else if (try? unkeyed.decode(FlexibleValue.self)) == nil {
-                break
-            }
-        }
-        return rows
-    }
-
-    private enum FlexibleValue: Decodable {
-        case scalar, array, object
-        init(from decoder: any Decoder) throws {
-            if let single = try? decoder.singleValueContainer() {
-                if single.decodeNil() { self = .scalar; return }
-                if (try? single.decode(Bool.self)) != nil { self = .scalar; return }
-                if (try? single.decode(Double.self)) != nil { self = .scalar; return }
-                if (try? single.decode(String.self)) != nil { self = .scalar; return }
-            }
-            if var nested = try? decoder.unkeyedContainer() {
-                while !nested.isAtEnd, (try? nested.decode(FlexibleValue.self)) != nil {}
-                self = .array
-                return
-            }
-            _ = try decoder.container(keyedBy: FlexibleKeys.self)
-            self = .object
-        }
-        private struct FlexibleKeys: CodingKey {
-            var stringValue: String
-            var intValue: Int?
-            init?(stringValue: String) { self.stringValue = stringValue }
-            init?(intValue: Int) { stringValue = String(intValue); self.intValue = intValue }
-        }
     }
 }
 

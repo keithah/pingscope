@@ -188,28 +188,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showOverlay() {
         DebugLog.write("AppDelegate.showOverlay called overlayControllerNil=\(overlayController == nil)")
         if overlayController == nil {
-            let view = OverlayView(viewModel: overlayViewModel)
             let window = OverlayWindow(contentRect: model.overlayFrame)
-            window.contentView = OverlayContainerView(
-                rootView: view,
-                isCompact: { [weak self] in self?.overlayViewModel.presentation.compactMode ?? false },
-                hostOptions: { [weak self] in self?.overlayHostOptions() ?? [] },
-                onToggleCompact: { [weak self] in self?.toggleOverlayCompactMode() },
-                onDetails: { [weak self] in self?.openPopoverFromOverlay() },
-                onSettings: { [weak self] in self?.openSettings() },
-                onClose: { [weak self] in self?.hideOverlay() },
-                onSelectHost: { [weak self] id in
-                    self?.overlayViewModel.selectHost(id)
-                },
-                onSelectAllHosts: { [weak self] in self?.overlayViewModel.selectAllHosts() },
-                showsAllHosts: { [weak self] in self?.overlayViewModel.presentation.showsAllHosts ?? false },
-                showsLegend: { [weak self] in self?.overlayViewModel.presentation.showsLegend ?? false },
-                onToggleLegend: { [weak self] in
-                    self?.overlayViewModel.toggleLegend()
-                },
-                primaryAddress: { [weak self] in self?.overlayViewModel.presentation.primaryHostAddress ?? "" },
-                capturesGraphClicks: { [weak self] in (self?.overlayViewModel.presentation.displayMode ?? .signal) == .signal }
-            )
+            window.contentView = makeOverlayContent()
             window.delegate = model
             overlayController = NSWindowController(window: window)
         }
@@ -345,7 +325,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshOverlayContent() {
-        overlayController?.window?.contentView = OverlayContainerView(
+        overlayController?.window?.contentView = makeOverlayContent()
+        applyOverlayBehavior()
+    }
+
+    private func makeOverlayContent() -> OverlayContainerView {
+        OverlayContainerView(
             rootView: OverlayView(viewModel: overlayViewModel),
             isCompact: { [weak self] in self?.overlayViewModel.presentation.compactMode ?? false },
             hostOptions: { [weak self] in self?.overlayHostOptions() ?? [] },
@@ -365,7 +350,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             primaryAddress: { [weak self] in self?.overlayViewModel.presentation.primaryHostAddress ?? "" },
             capturesGraphClicks: { [weak self] in (self?.overlayViewModel.presentation.displayMode ?? .signal) == .signal }
         )
-        applyOverlayBehavior()
     }
 
     private func overlayHostOptions() -> [(UUID, String, Bool)] {

@@ -19,9 +19,9 @@ struct MediumWidgetView: View {
                     }
                     WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
                 }
-            } else if let data = entry.data {
+            } else if let rows = entry.data?.hostResults, !rows.isEmpty {
                 HStack(alignment: .top, spacing: 10) {
-                    ForEach(data.hostResults.prefix(3), id: \.host.id) { host, result in
+                    ForEach(rows.prefix(3), id: \.host.id) { host, result in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 5) {
                                 Circle()
@@ -38,9 +38,9 @@ struct MediumWidgetView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundColor(.secondary)
                             } else {
-                                Text("Timeout")
+                                Text(result.missingLatencyLabel)
                                     .font(.caption2)
-                                    .foregroundColor(.red)
+                                    .foregroundColor(result.isSuccess ? .secondary : .red)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

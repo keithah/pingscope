@@ -65,8 +65,8 @@ For App Store builds, install through the App Store once published.
 
 - Left-click the menu bar item to open the live popover.
 - Right-click the menu bar item for overlay, update, settings, and quit actions. Quit is also in the popover's gear menu.
-- In the overlay, click the graph to open the popover.
-- Right-click the overlay for compact mode, host selection, popover, settings, or close.
+- Drag the overlay to move it. Click the graph to open the popover or click the host address to copy it.
+- Right-click the overlay to copy or open the focused host address, switch hosts, toggle compact mode, open the popover or settings, or close the overlay.
 - Use Settings to add/edit hosts, select the primary host, configure notifications, export history, and control display behavior.
 
 Status colors:
