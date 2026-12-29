@@ -3281,7 +3281,7 @@ private actor RecoveryDrainBoundary: CloudSyncEngineBoundary {
     func hostConfigs() -> [HostConfig] { uploadedHosts }
 }
 
-private final class MutableDrainHostStore: SharedHostStoring, @unchecked Sendable {
+private final class MutableDrainHostStore: CloudSyncFixtureHostStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var state: SharedHostStoreState
     private let failsSave: Bool
@@ -3303,7 +3303,7 @@ private final class MutableDrainHostStore: SharedHostStoring, @unchecked Sendabl
     }
 }
 
-private final class DrainHardeningHostStore: SharedHostStoring, @unchecked Sendable {
+private final class DrainHardeningHostStore: CloudSyncFixtureHostStoring, @unchecked Sendable {
     private let hosts: [HostConfig]
 
     init(hosts: [HostConfig]) { self.hosts = hosts }

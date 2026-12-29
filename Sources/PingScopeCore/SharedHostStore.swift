@@ -151,33 +151,13 @@ public protocol SharedHostStoring: Sendable {
     /// list from an edit that changed values and reverted to the same state.
     func revision() -> UInt64
     func hostRevision(_ id: UUID) -> UInt64
+    /// Compare and save atomically with respect to other writes.
     func save(_ state: SharedHostStoreState, ifHostListMatches expectedHosts: [HostConfig]) throws -> Bool
     func save(
         _ state: SharedHostStoreState,
         ifHostListMatches expectedHosts: [HostConfig],
         matchingRevision expectedRevision: UInt64
     ) throws -> Bool
-}
-
-public extension SharedHostStoring {
-    func revision() -> UInt64 { 0 }
-    func hostRevision(_ id: UUID) -> UInt64 { 0 }
-
-    func save(_ state: SharedHostStoreState, ifHostListMatches expectedHosts: [HostConfig]) throws -> Bool {
-        let currentHosts = load().state.map { HostConfig.sanitizedHosts($0.hosts) } ?? []
-        guard currentHosts == HostConfig.sanitizedHosts(expectedHosts) else { return false }
-        try save(state)
-        return true
-    }
-
-    func save(
-        _ state: SharedHostStoreState,
-        ifHostListMatches expectedHosts: [HostConfig],
-        matchingRevision expectedRevision: UInt64
-    ) throws -> Bool {
-        guard revision() == expectedRevision else { return false }
-        return try save(state, ifHostListMatches: expectedHosts)
-    }
 }
 
 /// UserDefaults persistence shared by both applications.

@@ -2511,6 +2511,25 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertNil(weakOldDelegate.value, file: file, line: line)
     }
 
+    func testBlockedEngineCancellationStillReleasesHandleAndAllowsRestart() async throws {
+        let fixture = makeRealBoundaryFixture(forceCancelTimeout: .milliseconds(100))
+        let gate = DeferredCancellationGate()
+        fixture.host.setCancellationHook { await gate.run() }
+        try await fixture.boundary.start()
+        let outcome = await TimeoutRace.run(.seconds(2), joinTimeout: .zero) {
+            await fixture.boundary.stop()
+        }
+        let events = await fixture.host.events()
+        await gate.release()
+        guard case .success = outcome else { return XCTFail("CloudKit cancellation blocked shutdown") }
+        XCTAssertEqual(events.suffix(2), [.cancel, .release])
+        await assertBoundaryIsInactive(fixture.boundary)
+        try await fixture.boundary.start()
+        await fixture.boundary.stop()
+        let finalEvents = await fixture.host.events()
+        XCTAssertEqual(finalEvents.filter { $0 == .release }.count, 2)
+    }
+
     func testRealBoundaryStartedStopReleasesEngineWithoutDeletingSharedSubscriptionAndBecomesInactive() async throws {
         let fixture = makeRealBoundaryFixture()
 
@@ -4470,7 +4489,32 @@ private final class LockedCloudReceiverClock: @unchecked Sendable {
     func set(_ date: Date) { lock.withLock { self.date = date } }
 }
 
-private final class LockedSharedHostStore: SharedHostStoring, @unchecked Sendable {
+// These fixtures simulate persistence and injected failures only. Tests of
+// concurrent edits and revisions use the production UserDefaults store.
+protocol CloudSyncFixtureHostStoring: SharedHostStoring {}
+
+extension CloudSyncFixtureHostStoring {
+    func revision() -> UInt64 { 0 }
+    func hostRevision(_ id: UUID) -> UInt64 { 0 }
+
+    func save(_ state: SharedHostStoreState, ifHostListMatches expectedHosts: [HostConfig]) throws -> Bool {
+        let currentHosts = load().state.map { HostConfig.sanitizedHosts($0.hosts) } ?? []
+        guard currentHosts == HostConfig.sanitizedHosts(expectedHosts) else { return false }
+        try save(state)
+        return true
+    }
+
+    func save(
+        _ state: SharedHostStoreState,
+        ifHostListMatches expectedHosts: [HostConfig],
+        matchingRevision expectedRevision: UInt64
+    ) throws -> Bool {
+        guard revision() == expectedRevision else { return false }
+        return try save(state, ifHostListMatches: expectedHosts)
+    }
+}
+
+private final class LockedSharedHostStore: CloudSyncFixtureHostStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var state: SharedHostStoreState
     private var saves = 0
@@ -4509,7 +4553,7 @@ private enum FailingSharedHostStoreError: Error {
     case forcedSaveFailure
 }
 
-private final class FailingOnceSharedHostStore: SharedHostStoring, @unchecked Sendable {
+private final class FailingOnceSharedHostStore: CloudSyncFixtureHostStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var state: SharedHostStoreState
     private var saveAttempts = 0
@@ -5095,6 +5139,7 @@ private func makeRealBoundaryFixture(
     failedRecordSaveIDs: Set<CKRecord.ID> = [],
     stateKey: String = "CloudSyncBoundaryTests-\(UUID().uuidString)",
     onRemoteChanges: @escaping CKSyncEngineBoundary.RemoteChangeHandler = { _, _ in },
+    forceCancelTimeout: Duration = .seconds(5),
     cancelSyncEngine: @escaping @Sendable (CKSyncEngine) async -> Void = {
         await $0.cancelOperations()
     }
@@ -5111,6 +5156,7 @@ private func makeRealBoundaryFixture(
         stateKey: stateKey,
         subscriptionID: subscriptionID,
         onRemoteChanges: onRemoteChanges,
+        forceCancelTimeout: forceCancelTimeout,
         cancelSyncEngine: cancelSyncEngine
     )
     return RealBoundaryFixture(
@@ -5158,6 +5204,7 @@ private final class RecordingCloudKitEngineHost: CloudKitEngineHosting, @uncheck
     private var recordedStatePresenceAtEngineCreation: [Bool] = []
     private var fetchHook: (@Sendable (PingScopeCKSyncEngineDelegate) async -> Void)?
     private var sendHook: (@Sendable (PingScopeCKSyncEngineDelegate) async -> Void)?
+    private var cancellationHook: (@Sendable () async -> Void)?
     private var engineConstructionFailures = 0
 
     init(
@@ -5279,11 +5326,17 @@ private final class RecordingCloudKitEngineHost: CloudKitEngineHosting, @uncheck
         lock.withLock { fetchHook = hook }
     }
 
+    func setCancellationHook(_ hook: @escaping @Sendable () async -> Void) {
+        lock.withLock { cancellationHook = hook }
+    }
+
     func cancelOperations(on handle: CloudKitEngineHandle) async {
-        lock.withLock {
-            guard activeHandles.contains(handle) else { return }
+        let hook = lock.withLock { () -> (@Sendable () async -> Void)? in
+            guard activeHandles.contains(handle) else { return nil }
             recordedEvents.append(.cancel)
+            return cancellationHook
         }
+        await hook?()
     }
 
     func releaseEngine(_ handle: CloudKitEngineHandle) {

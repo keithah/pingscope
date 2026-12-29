@@ -945,6 +945,31 @@ final class BuildGraphOptimizationTests: XCTestCase {
         }
     }
 
+    func testPrivacyRendererRejectsUnsupportedMarkupBeforeWriting() throws {
+        let root = try repositoryRoot()
+        let files = FileManager.default
+        let copy = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: copy) }
+        let script = copy.appendingPathComponent("scripts/sync-privacy-policy.py")
+        try files.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.copyItem(at: root.appendingPathComponent("scripts/sync-privacy-policy.py"), to: script)
+        let policy = copy.appendingPathComponent("PRIVACY.md")
+        let generated = copy.appendingPathComponent("deploy/site/privacy.html")
+        for text in [
+            "Title\n===", "---", "A | B\n--- | ---\n1 | 2", "- item", "## Heading",
+            "*strong*", "![image](https://example.com)", "[terms](terms.html)", "[[nested]](https://example.com)"
+        ] {
+            try ("# Privacy\n\n" + text).write(to: policy, atomically: true, encoding: .utf8)
+            let result = try runShellCommand(
+                executable: URL(fileURLWithPath: "/usr/bin/env"), arguments: ["python3", script.path]
+            )
+            XCTAssertNotEqual(result.status, 0, text)
+            XCTAssertTrue(result.output.contains("Unsupported Markdown"), text)
+            XCTAssertFalse(files.fileExists(atPath: generated.path), text)
+            try? files.removeItem(at: generated)
+        }
+    }
+
     func testPublishedPrivacyPolicyIsGeneratedFromPrivacyMarkdown() throws {
         let root = try repositoryRoot()
         let result = try runShellCommand(

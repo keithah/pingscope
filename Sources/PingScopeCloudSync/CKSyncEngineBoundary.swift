@@ -437,6 +437,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private let engineHost: any CloudKitEngineHosting
     private let onRemoteChanges: RemoteChangeHandler
     private let cancelSyncEngine: SyncEngineCancellation
+    private let forceCancelTimeout: Duration
     private var resourcesInitialized = false
     private var delegate: PingScopeCKSyncEngineDelegate?
     private var engineHandle: CloudKitEngineHandle?
@@ -461,6 +462,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         self.engineHost = LiveCloudKitEngineHost(containerIdentifier: containerIdentifier)
         self.onRemoteChanges = onRemoteChanges
         self.cancelSyncEngine = { await $0.cancelOperations() }
+        self.forceCancelTimeout = .seconds(5)
     }
 
     init(
@@ -468,6 +470,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         stateKey: String,
         subscriptionID: CKSubscription.ID,
         onRemoteChanges: @escaping RemoteChangeHandler = { _, _ in },
+        forceCancelTimeout: Duration = .seconds(5),
         cancelSyncEngine: @escaping SyncEngineCancellation = { await $0.cancelOperations() }
     ) {
         self.stateKey = stateKey
@@ -475,6 +478,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         self.engineHost = engineHost
         self.onRemoteChanges = onRemoteChanges
         self.cancelSyncEngine = cancelSyncEngine
+        self.forceCancelTimeout = forceCancelTimeout
     }
 
     public func accountAvailability() async throws -> CloudSyncAccountAvailability {
@@ -572,7 +576,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             // finishing. Revoke persistence before the first cleanup await.
             delegate.retirePersistedStateOwnership()
             DebugLog.write("CloudKit engine startup failed: \(cloudSyncErrorSummary(error))")
-            await engineHost.cancelOperations(on: engineHandle)
+            await cancelEngineWithinDeadline(engineHandle)
             engineHost.releaseEngine(engineHandle)
             // Drop this activation before the state-actor await so a retry
             // cannot reuse it and accept a delayed failure callback. A newer
@@ -590,6 +594,20 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         }
     }
 
+    /// Cancellation may never return, including after a failed startup.
+    /// Keep the request scoped to this handle. An already cancelled caller
+    /// must still initiate teardown, so give cleanup its own bounded task.
+    private func cancelEngineWithinDeadline(_ handle: CloudKitEngineHandle) async {
+        await Task { [engineHost, forceCancelTimeout] in
+            let outcome = await TimeoutRace.run(forceCancelTimeout, joinTimeout: .zero) {
+                await engineHost.cancelOperations(on: handle)
+            }
+            if case .timeout = outcome {
+                DebugLog.write("CloudKit engine cancellation timed out before release")
+            }
+        }.value
+    }
+
     public func stop() async {
         startupState.reset()
         remoteApplyRecoveryTask?.cancel()
@@ -605,7 +623,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             // Bounded via the shared race: a hung engine cancellation must
             // not hang disable or recovery forever. The 5s race timeout plus
             // the bounded join (2s default) caps this at about 7s, then we
-            // proceed to cancelOperations and release.
+            // allow at most 5s for the fallback cancellation before release.
             let outcome = await TimeoutRace.run(.seconds(5)) {
                 await delegate.awaitDeferredCancellation()
             }
@@ -631,7 +649,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             completedDeferredCancellation = false
         }
         if let engineHandle, !completedDeferredCancellation {
-            await engineHost.cancelOperations(on: engineHandle)
+            await cancelEngineWithinDeadline(engineHandle)
         }
         // Never delete the CKDatabaseSubscription here: it is shared by
         // every device on the iCloud account, and deleting it while another

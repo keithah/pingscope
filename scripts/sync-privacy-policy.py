@@ -78,7 +78,7 @@ def render() -> str:
         is_title = index == 0 and block.startswith("# ") and "\n" not in block
         prose = INLINE.sub("", block[2:] if is_title else block)
         if re.search(
-            r"(?m)^\s*(?:#+\s|[-+]\s|\d+[.)]\s|>|~{3})|[`*\[\]]|~~|__|(?<!\w)_(?=\S)",
+            r"(?m)^\s*(?:#+\s|[-+]\s|\d+[.)]\s|>|~{3}|[=-]+[ \t]*$|(?:-[ \t]*){3,}$)|[|`*\[\]]|~~|__|(?<!\w)_(?=\S)",
             prose,
         ):
             raise SystemExit("Unsupported Markdown in PRIVACY.md. Use plain paragraphs, inline code or links.")
