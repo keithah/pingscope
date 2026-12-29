@@ -11,10 +11,20 @@ extension PingScopeCloudSyncService: PingScopeCloudSyncControlling {}
 public struct PingScopeCloudSyncActivationState: Equatable, Sendable {
     public let isEnabled: Bool
     public let statusText: String
+    /// A paused startup can keep the user's opt-in for the next launch.
+    /// In that case the stopped engine's status would hide the retry message.
+    public let shouldObserveStatus: Bool
 
     public init(isEnabled: Bool, statusText: String) {
         self.isEnabled = isEnabled
         self.statusText = statusText
+        self.shouldObserveStatus = false
+    }
+
+    fileprivate init(startedWith status: PingScopeCloudSyncStatus) {
+        self.isEnabled = true
+        self.statusText = status.settingsText
+        self.shouldObserveStatus = true
     }
 }
 
@@ -108,10 +118,7 @@ public actor PingScopeCloudSyncActivationController {
         case .idle, .syncing:
             defaults.set(0, forKey: PingScopeCloudSyncPreference.automaticStartFailureCountKey)
             defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
-            return PingScopeCloudSyncActivationState(
-                isEnabled: true,
-                statusText: status.settingsText
-            )
+            return PingScopeCloudSyncActivationState(startedWith: status)
         case .accountUnavailable:
             return await parkDisabled(
                 message: "Private iCloud account unavailable",

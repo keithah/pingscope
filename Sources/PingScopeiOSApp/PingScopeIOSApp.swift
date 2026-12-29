@@ -1079,7 +1079,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             guard let self, generation == cloudSyncConfigurationGeneration else { return }
             isCloudSyncEnabled = state.isEnabled
             cloudSyncStatusText = state.statusText
-            guard state.isEnabled, let service = cloudSyncService else { return }
+            guard state.shouldObserveStatus, let service = cloudSyncService else { return }
             cloudSyncStatusTask = Task { @MainActor [weak self] in
                 for await status in await service.statusUpdates() {
                     guard !Task.isCancelled, let self, generation == self.cloudSyncConfigurationGeneration,

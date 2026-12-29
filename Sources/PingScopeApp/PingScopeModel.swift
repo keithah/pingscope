@@ -1784,7 +1784,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             isCloudSyncEnabled = state.isEnabled
             isApplyingCloudSyncActivationState = false
             cloudSyncStatusText = state.statusText
-            guard state.isEnabled, let service = cloudSyncService else { return }
+            guard state.shouldObserveStatus, let service = cloudSyncService else { return }
             cloudSyncStatusTask = Task { @MainActor [weak self] in
                 for await status in await service.statusUpdates() {
                     guard !Task.isCancelled, let self, generation == self.cloudSyncConfigurationGeneration,

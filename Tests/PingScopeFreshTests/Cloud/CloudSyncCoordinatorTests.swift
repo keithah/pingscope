@@ -1170,6 +1170,9 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(defaults.integer(forKey: PingScopeCloudSyncPreference.automaticStartFailureCountKey), 1)
         XCTAssertTrue(state.statusText.contains("retry"))
         XCTAssertTrue(state.statusText.contains("missingContainerEntitlement"))
+        let parkedStatus = await service.status()
+        XCTAssertEqual(parkedStatus, .off)
+        XCTAssertFalse(state.shouldObserveStatus, "The parked engine would overwrite the retry instructions with Off")
     }
 
     func testAutomaticFailuresRetryUntilThresholdThenDisablePersistedPreference() async {
@@ -1314,6 +1317,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(state.isEnabled, "the toggle must expose the saved opt-in so the user can revoke it")
         XCTAssertTrue(state.statusText.contains("paused"))
+        XCTAssertFalse(state.shouldObserveStatus, "Manual opt-in can survive a failed start without a running engine")
         // The user's explicit preference survives a transient failure; only
         // repeated AUTOMATIC startup failures may turn it off.
         XCTAssertTrue(defaults.bool(forKey: PingScopeCloudSyncPreference.enabledKey))
@@ -1363,6 +1367,21 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: PingScopeCloudSyncPreference.enabledKey))
         XCTAssertEqual(availabilityCallCount, 0)
         XCTAssertTrue(state.statusText.contains("repeated startup failures"))
+    }
+
+    func testOnlySuccessfulActivationStartsObservingRuntimeStatus() async {
+        let suite = "CloudSyncObservationTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for status in [PingScopeCloudSyncStatus.idle, .syncing] {
+            let service = RecordingActivationService(status: status)
+            let controller = PingScopeCloudSyncActivationController(service: service, defaultsSuiteName: suite)
+            let started = await controller.setEnabledByUser(true, hosts: [])
+            XCTAssertTrue(started.shouldObserveStatus)
+            XCTAssertEqual(started.statusText, status.settingsText)
+            let stopped = await controller.setEnabledByUser(false, hosts: [])
+            XCTAssertFalse(stopped.shouldObserveStatus)
+        }
     }
 
     func testSettingsStatusTracksAccountLossRecoveryAndDisableAfterActivation() async throws {
