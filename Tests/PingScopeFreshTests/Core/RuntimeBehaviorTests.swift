@@ -3245,12 +3245,10 @@ private struct CancellationTrackingProbe: PingProbe {
 
     func measure(_ host: HostConfig) async -> PingResult {
         await tracker.markStarted()
-        return await withTaskCancellationHandler {
-            try? await Task.sleep(for: .seconds(60))
-            return .failure(hostID: host.id, reason: .timeout)
-        } onCancel: {
-            Task { await tracker.markCancelled() }
-        }
+        try? await Task.sleep(for: .seconds(60))
+        // Record cancellation before the scheduler finishes joining the probe.
+        if Task.isCancelled { await tracker.markCancelled() }
+        return .failure(hostID: host.id, reason: .timeout)
     }
 }
 

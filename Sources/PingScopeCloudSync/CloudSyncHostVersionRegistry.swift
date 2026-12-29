@@ -138,6 +138,16 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     }
     private var farFutureAnchorsByID: [UUID: [FarFutureAnchor]]
 
+    // Decode each dictionary value independently. One unreadable entry
+    // must not make valid peers look like newly edited local hosts.
+    private struct StoredConfig: Decodable {
+        let config: HostConfig?
+
+        init(from decoder: Decoder) {
+            config = try? HostConfig(from: decoder)
+        }
+    }
+
     // UUID parsing ignores case, but defaults and JSON dictionary keys do not.
     // Prefer the canonical spelling written by persist() when aliases coexist.
     private static func hostValues<Value>(_ entries: [String: Value]) -> [UUID: Value] {
@@ -200,7 +210,15 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                 negativeInfinity: "-Infinity",
                 nan: "NaN"
             )
-            persistedConfigs = (try? decoder.decode([String: HostConfig].self, from: data)) ?? [:]
+            do {
+                let entries = try decoder.decode([String: StoredConfig].self, from: data)
+                persistedConfigs = entries.compactMapValues(\.config)
+                let dropped = entries.count - persistedConfigs.count
+                if dropped > 0 { DebugLog.write("CloudKit host baselines skipped unreadable entries count=\(dropped)") }
+            } catch {
+                DebugLog.write("CloudKit host baseline dictionary could not be decoded")
+                persistedConfigs = [:]
+            }
         } else {
             persistedConfigs = [:]
         }
@@ -729,6 +747,10 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             state.hosts = desiredOrder.compactMap { desiredByID[$0] }
             if let id = originalState.primaryHostID, protectedIDs.contains(id) { state.primaryHostID = id }
             if let id = originalState.selectedHostID, protectedIDs.contains(id) { state.selectedHostID = id }
+            // Restoring a protected host may displace a remote addition at
+            // capacity. Match the store's limit before computing accepted
+            // versions and notifying observers of the committed state.
+            state = state.sanitized()
         }
         // Another task can load this same store while the receipt is suspended.
         // Rebase from the receipt's own baseline, independent of the last reader.

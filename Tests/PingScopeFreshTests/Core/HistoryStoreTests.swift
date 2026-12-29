@@ -63,7 +63,7 @@ final class HistoryStoreTests: XCTestCase {
         try await store.markPendingSampleDeletions(ids)
         let batch = try await store.pendingSampleDeletionBatch(limit: 200)
         let matching = try await store.pendingSampleDeletions(matching: [ids[450], UUID()])
-        XCTAssertEqual(batch, Array(ids.prefix(200)))
+        XCTAssertEqual(batch, Array(ids.sorted { $0.uuidString < $1.uuidString }.prefix(200)))
         XCTAssertEqual(matching, [ids[450]])
         try executeHistorySQL("DROP TABLE pending_sample_deletions;", url: url)
         do {
@@ -89,7 +89,9 @@ final class HistoryStoreTests: XCTestCase {
         try await store.markPendingSampleDeletions([ids[3], ids[1], ids[4], ids[0], ids[2]])
 
         let first = try await store.pendingSampleDeletionBatch(limit: 2, after: nil)
+        let shortPage = try await store.pendingSampleDeletionBatch(limit: 2)
         XCTAssertEqual(first, Array(ids.prefix(2)))
+        XCTAssertEqual(shortPage, first)
         let cursor = try XCTUnwrap(first.last)
         try await store.confirmSampleDeletions([cursor])
         let second = try await store.pendingSampleDeletionBatch(limit: 2, after: cursor)

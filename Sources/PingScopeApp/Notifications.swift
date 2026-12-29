@@ -243,9 +243,9 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         return .unknown
     }
 
-    func sendTestNotification() async -> Bool {
-        guard await ensureAuthorization(), !Task.isCancelled else { return false }
-        guard let operations = notificationOperationsIfAvailable() else { return false }
+    func sendTestNotification() async -> PingRuntime.AlertDelivery {
+        guard await ensureAuthorization(), !Task.isCancelled else { return .suppressed }
+        guard let operations = notificationOperationsIfAvailable() else { return .suppressed }
 
         let content = UNMutableNotificationContent()
         content.title = "PingScope Notifications"
@@ -260,7 +260,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
         )
 
-        return await add(request, using: operations, category: "test") == .delivered
+        return await add(request, using: operations, category: "test")
     }
 
     private func authorizationForDelivery(waitForPendingAuthorization: Bool) async -> (allowed: Bool, waited: Bool) {

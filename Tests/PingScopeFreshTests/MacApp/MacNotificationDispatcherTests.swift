@@ -35,7 +35,7 @@ final class MacNotificationDispatcherTests: XCTestCase {
         await gate.finish(())
         let prompts = await center.requestCount
         let titles = await center.deliveredTitles
-        XCTAssertTrue(sent)
+        XCTAssertEqual(sent, .delivered)
         XCTAssertEqual(prompts, 0)
         XCTAssertEqual(titles, ["PingScope Notifications"])
     }
@@ -213,7 +213,7 @@ final class MacNotificationDispatcherTests: XCTestCase {
         )
         await dispatcher.deliver(.networkChange(previousGateway: "192.168.1.1", currentGateway: "192.168.2.1"), hosts: [])
         let sent = await dispatcher.sendTestNotification()
-        XCTAssertFalse(sent)
+        XCTAssertEqual(sent, .retry)
         await fulfillment(of: [logged], timeout: 1)
     }
 
@@ -875,6 +875,19 @@ final class MacNotificationDispatcherTests: XCTestCase {
         XCTAssertEqual(disabledModel.notificationPermissionState, .notDetermined)
         let disabledCount = await disabledFake.requestCount
         XCTAssertEqual(disabledCount, 0, "disabled rules must not trigger the launch prompt")
+    }
+
+    func testUnconfirmedTestNotificationDoesNotReportFailure() async throws {
+        let fixture = try NotificationModelFixture(scheduleTimeout: .milliseconds(50))
+        let model = try XCTUnwrap(fixture.model)
+        await fixture.center.resetPermission(to: .authorized)
+        await fixture.center.holdNextAdd()
+        model.sendTestNotification()
+        await waitUntil("test response") { await model.notificationRequestMessage != "Scheduling test..." }
+        XCTAssertEqual(model.notificationRequestMessage, "macOS hasn't confirmed the test notification yet.")
+        await fixture.center.releaseAdd()
+        await waitUntil("late acceptance") { await fixture.center.deliveredTitles.count == 1 }
+        await fixture.close()
     }
 
     func testGatewayTimeoutDoesNotRetryAnUnconfirmedChange() async throws {

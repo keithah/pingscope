@@ -892,11 +892,15 @@ public actor PingScopeCloudSyncService {
                 guard try hostStore.save(
                     state, ifHostListMatches: original, matchingRevision: revision
                 ) else { continue }
-            } catch { return }
+            } catch {
+                DebugLog.write("CloudKit host reconciliation save failed: \(cloudSyncErrorSummary(error))")
+                return
+            }
             for id in changedIDs { pendingHostReconciliations[id] = nil }
             await acceptedHostStateHandler?(state)
             return
         }
+        DebugLog.write("CloudKit host reconciliation deferred after three revision conflicts")
     }
 
     func samplesDidBecomeDurable() {

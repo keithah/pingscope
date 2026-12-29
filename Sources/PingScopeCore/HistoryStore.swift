@@ -453,11 +453,11 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
     }
 
     public func pendingSampleDeletions() async throws -> Set<UUID> {
-        Set(try await worker.pendingSampleDeletionBatch(limit: Int.max))
+        Set(try await worker.pendingSampleDeletionBatch(limit: Int.max, after: nil))
     }
 
     public func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
-        try await worker.pendingSampleDeletionBatch(limit: limit)
+        try await worker.pendingSampleDeletionBatch(limit: limit, after: nil)
     }
 
     public func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID] {
@@ -932,17 +932,6 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         } catch {
             logger?("history delete failed: \(error)")
             return
-        }
-    }
-
-    func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
-        guard limit > 0 else { return [] }
-        return try await performWithSQLiteRetry {
-            try self.openIfNeeded()
-            return try self.withStatement("SELECT id FROM pending_sample_deletions ORDER BY rowid ASC LIMIT ?;") { statement in
-                sqlite3_bind_int64(statement, 1, Int64(limit))
-                return try self.sampleDeletionIDs(from: statement)
-            }
         }
     }
 

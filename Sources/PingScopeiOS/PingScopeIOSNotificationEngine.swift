@@ -215,16 +215,20 @@ public actor PingScopeIOSNotificationEngine {
 
     public func update(hosts: [HostConfig], includesAllHosts: Bool) {
         let sanitizedHosts = HostConfig.sanitizedHosts(hosts)
-        let activeHostIDs = Set(sanitizedHosts.map(\.id))
-        // Editing a different host can leave this controller running. Keep its
-        // pending transition only for the same, still-alertable endpoint.
+        // A reused UUID at another endpoint must not inherit a streak,
+        // cooldown or late delivery from the previous endpoint.
         let updatedHosts = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
+        let retainedIDs = Set(sanitizedHosts.compactMap { host -> UUID? in
+            guard let previous = hostByID[host.id], previous.address == host.address,
+                  previous.probeConfigurationMethodKey == host.probeConfigurationMethodKey,
+                  previous.port == host.port else { return nil }
+            return host.id
+        })
         deferredOutages = deferredOutages.filter { id, _ in
-            guard let previous = hostByID[id], let host = updatedHosts[id] else { return false }
+            guard retainedIDs.contains(id), let host = updatedHosts[id] else { return false }
             return host.isEnabled && host.hasSupportedMethod && host.notifications != .muted
-                && previous.address == host.address && previous.method == host.method && previous.port == host.port
         }
-        let previousLifetimes = hostLifetimeByID
+        let previousLifetimes = hostLifetimeByID.filter { retainedIDs.contains($0.key) }
         hostLifetimeByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map {
             ($0.id, previousLifetimes[$0.id] ?? UUID())
         })
@@ -238,7 +242,7 @@ public actor PingScopeIOSNotificationEngine {
         downEdgeByHostID.removeAll(keepingCapacity: true)
         let lifetimes = Set(hostLifetimeByID.values)
         pendingTransitions = pendingTransitions.filter { lifetimes.contains($0.key.hostLifetime) }
-        decisionEngine.prune(activeHostIDs: activeHostIDs)
+        decisionEngine.prune(activeHostIDs: retainedIDs)
     }
 
     public func update(rules: NotificationRuleSet) {

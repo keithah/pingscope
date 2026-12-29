@@ -1468,6 +1468,22 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testStarlinkDetectionMatchesSecondDishBeforeMovingFirstDish() async throws {
+        try await withDetectedHostFixture(isStarlink: true) { model, runtime, first in
+            let second = HostConfig(displayName: "Second dish", address: "192.168.100.5", method: .starlink, port: first.port)
+            await runtime.upsertHost(second)
+            await runtime.selectPrimaryHost(second.id)
+            var detected = HostConfig.defaultStarlinkDish
+            detected.address = second.address
+            model.syncStarlinkHost(detected)
+            await model.waitForHostMutationCommits()
+            let after = await runtime.currentSnapshot()
+            XCTAssertEqual(after.hosts, [first, second])
+            XCTAssertEqual(after.primaryHostID, second.id)
+            XCTAssertTrue(after.primaryIsExplicit)
+        }
+    }
+
     func testStarlinkSyncLeavesAutomaticAndExplicitPrimaryOwnershipIntact() async throws {
         for explicit in [false, true] {
             try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, dish in

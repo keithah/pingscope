@@ -874,6 +874,39 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
     }
 
+    func testRetargetedHostDoesNotInheritPendingLatencyCooldown() async throws {
+        let host = makeHost()
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        addTeardownBlock { await center.releaseSchedule() }
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .seconds(300), alertTypes: [.highLatency],
+                latencyThreshold: .milliseconds(100), highLatencyConsecutiveSamples: 1
+            ),
+            hosts: [host]
+        )
+        let first = Task {
+            await engine.ingest(
+                .success(hostID: host.id, latency: .milliseconds(500)),
+                previousStatus: .healthy, currentStatus: .degraded
+            )
+        }
+        defer { first.cancel() }
+        try await center.waitForScheduleStart()
+        var changed = host
+        changed.address = "new.example"
+        await engine.update(hosts: [changed], includesAllHosts: false)
+        await center.releaseSchedule()
+        await first.value
+        await engine.ingest(
+            .success(hostID: host.id, latency: .milliseconds(501)),
+            previousStatus: .healthy, currentStatus: .degraded
+        )
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 2)
+    }
+
     func testLateHighLatencyAcceptanceCoalescesOngoingStreak() async throws {
         let host = makeHost()
         let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)

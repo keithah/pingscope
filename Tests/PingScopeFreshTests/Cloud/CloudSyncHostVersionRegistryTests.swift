@@ -6,6 +6,58 @@ import XCTest
 /// reaches iCloud, so they are pinned directly rather than through the
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
+    func testCorruptConfigDoesNotDiscardAValidPeerOnRestart() async throws {
+        let suite = "PartialConfig.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let peer = localHost()
+        let invalid = UUID()
+        let original = CloudSyncHostVersionRegistry(suiteName: suite)
+        await original.recordConfirmed([CloudSyncHostVersion(config: peer, modifiedAt: Date())])
+        let key = "PingScope.CloudSync.HostConfig"
+        let data = try XCTUnwrap(defaults.data(forKey: key))
+        var configs = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        configs[invalid.uuidString] = "unreadable host"
+        defaults.set(try JSONSerialization.data(withJSONObject: configs), forKey: key)
+
+        let restored = CloudSyncHostVersionRegistry(suiteName: suite)
+        let confirmed = await restored.config(for: peer.id)
+        let invalidConfig = await restored.config(for: invalid)
+        XCTAssertEqual(confirmed, peer)
+        XCTAssertNil(invalidConfig)
+    }
+
+    func testRestoredHostAtCapacityCannotAcknowledgeAnOverflowingRemoteAddition() async throws {
+        try await withRegistry { registry in
+            let suite = "RemoteCapacity.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+            let hosts = (0..<64).map { HostConfig(displayName: "Host \($0)", address: "host\($0).example") }
+            let restored = hosts[63]
+            let baseline = SharedHostStoreState(hosts: hosts, primaryHostID: restored.id, selectedHostID: restored.id)
+            try store.save(baseline)
+            let receipt = CloudSyncHostSnapshotOrder()
+            let extra = HostConfig(displayName: "Peer", address: "peer.example")
+            let proposal = SharedHostStoreState(hosts: Array(hosts.dropLast()) + [extra])
+
+            // While the receipt waits, delete and restore the same configuration.
+            // The host list is equal to the baseline again, so no rebase is needed.
+            let deletion = await registry.markPendingDeletion(restored.id)
+            await registry.confirmDeletion(restored.id, snapshotOrder: deletion)
+            await registry.reserveHostEdits([restored], modifiedAt: Date())
+            let committed = try await registry.commitRemoteHostState(
+                proposal, replacing: baseline,
+                versions: [CloudSyncHostVersion(config: extra, modifiedAt: Date())],
+                confirmingDeletions: [restored.id], capturedOrder: receipt, hostStore: store
+            )
+            let extraVersion = await registry.config(for: extra.id)
+            XCTAssertNil(committed, "the local restoration leaves no room for another host")
+            XCTAssertNil(extraVersion, "a host absent from storage cannot be confirmed")
+            XCTAssertEqual(store.load().state, baseline)
+        }
+    }
+
     func testRemoteCommitRechecksLocalEditsReservedAfterConflictResolution() async throws {
         for offset in [-1, 0, 1] {
             try await withRegistry { registry in

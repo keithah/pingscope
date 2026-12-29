@@ -1313,10 +1313,14 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     func sendTestNotification() {
         notificationRequestMessage = "Scheduling test..."
         Task { @MainActor [weak self, notificationDispatcher] in
-            let sent = await notificationDispatcher.sendTestNotification()
+            let outcome = await notificationDispatcher.sendTestNotification()
             let state = await notificationDispatcher.refreshedPermissionState()
-            self?.applyNotificationSettings(state, testSent: sent)
-            self?.notificationRequestMessage = sent ? "Test notification scheduled" : "Could not schedule test notification"
+            self?.applyNotificationSettings(state, testSent: outcome == .delivered)
+            self?.notificationRequestMessage = switch outcome {
+            case .delivered: "Test notification scheduled"
+            case .unconfirmed: "macOS hasn't confirmed the test notification yet."
+            case .suppressed, .retry: "Could not schedule test notification"
+            }
         }
     }
 
