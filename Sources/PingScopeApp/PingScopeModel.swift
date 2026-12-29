@@ -502,7 +502,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     private var hasCurrentLiveRangeResult: Bool {
         guard let latestResult = snapshot.primaryHealth?.latestResult else { return false }
-        return latestResult.timestamp >= Date().addingTimeInterval(-selectedRange.duration)
+        return selectedRange == .live || latestResult.timestamp >= selectedRange.startDate(endingAt: Date())
     }
 
     var menuBarGlyphContent: MenuBarGlyphContent {
@@ -1002,10 +1002,11 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         lastHistoryKey = key
         recomputeDisplayPresentation(visibleHistorySamples: [])
         historyTask?.cancel()
+        guard range != .live else { return }
         historyTask = Task { [runtime] in
             let samples = await runtime.historySamples(
                 hostID: hostID,
-                since: Date().addingTimeInterval(-range.duration),
+                since: range.startDate(endingAt: Date()),
                 limit: Self.visibleHistorySampleLimit(for: range)
             )
             await MainActor.run {
@@ -1021,7 +1022,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     static func visibleHistorySampleLimit(for range: TimeRange) -> Int {
-        max(300, min(4_000, Int(range.duration.rounded(.up)) + 300))
+        guard let duration = range.duration else { return 0 }
+        return max(300, min(4_000, Int(duration.rounded(.up)) + 300))
     }
 
     private func scheduleDisplayPresentationRecompute() {

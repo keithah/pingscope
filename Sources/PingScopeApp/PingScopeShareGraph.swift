@@ -130,7 +130,7 @@ struct PingScopeShareGraphImage: View {
             }
             Spacer(minLength: 24)
             VStack(alignment: .trailing, spacing: 10) {
-                Text(presentation.range.rawValue)
+                Text(presentation.range.graphLabel)
                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
@@ -179,7 +179,7 @@ struct PingScopeShareGraphImage: View {
                 sampleTableRow(row)
             }
             if presentation.sampleRows.isEmpty {
-                Text("No samples in the last \(presentation.range.rawValue).")
+                Text(presentation.range == .live ? "No samples yet." : "No samples in the last \(presentation.range.rawValue).")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 48)

@@ -280,6 +280,36 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         )
     }
 
+    func testLiveDisplayLimitsEachHostAndSeparatesPingsAcrossLoss() {
+        let host = HostConfig(displayName: "Primary", address: "1.1.1.1")
+        let peer = HostConfig(displayName: "Peer", address: "8.8.8.8")
+        let now = Date(timeIntervalSince1970: 500)
+        var primary = SampleSeries(hostID: host.id)
+        var secondary = SampleSeries(hostID: peer.id)
+        for index in 0..<4 {
+            let date = now.addingTimeInterval(Double(index - 3) * 40)
+            primary.append(index == 2
+                ? .failure(hostID: host.id, reason: .timeout, timestamp: date)
+                : .success(hostID: host.id, latency: .milliseconds(10), timestamp: date))
+            secondary.append(.success(hostID: peer.id, latency: .milliseconds(5), timestamp: date))
+        }
+        let snapshot = RuntimeSnapshot(
+            hosts: [host, peer], primaryHostID: host.id, healthByHost: [:],
+            samplesByHost: [host.id: primary, peer.id: secondary]
+        )
+        let display = PingScopeDisplayPresentation(
+            snapshot: snapshot, selectedRange: .live, visibleHistorySamples: primary.samples,
+            includesAllHosts: true, presenter: DisplayStatePresenter(), now: now
+        )
+        XCTAssertEqual(display.visibleSamples, Array(primary.samples.suffix(3)))
+        XCTAssertEqual(display.recentVisibleSamples, Array(primary.samples.suffix(3).reversed()))
+        XCTAssertEqual(display.primaryStats.received, 2)
+        XCTAssertEqual(display.allHostGraphSeries.map { $0.samples.count }, [3, 3])
+        let segments = display.primaryGraphData.smoothedPathSegments(size: CGSize(width: 100, height: 40))
+        XCTAssertEqual(segments.map { $0.points.count }, [1, 1])
+        XCTAssertEqual(PingScopeModel.visibleHistorySampleLimit(for: .live), 0)
+    }
+
     func testDisplayPresentationConsumesPreparedSamplesWithoutMaterializingThemAgain() {
         let host = HostConfig(displayName: "Primary", address: "1.1.1.1")
         let preparedSample = PingResult.success(

@@ -50,11 +50,11 @@ struct PingScopeDisplayPreparation {
         selectedRange: TimeRange,
         now: Date
     ) -> [HostLatencyGraphSeries] {
-        let cutoff = now.addingTimeInterval(-selectedRange.duration)
+        let presenter = DisplayStatePresenter()
         let primaryHostID = snapshot.primaryHost?.id
         return snapshot.hosts.compactMap { host in
             guard host.isEnabled else { return nil }
-            let samples = snapshot.samplesByHost[host.id]?.samples(since: cutoff) ?? []
+            let samples = presenter.visibleSamples(in: snapshot.samplesByHost[host.id], range: selectedRange, now: now)
             return HostLatencyGraphSeries(
                 host: host,
                 samples: samples,

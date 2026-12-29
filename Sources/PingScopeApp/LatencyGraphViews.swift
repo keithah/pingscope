@@ -121,7 +121,7 @@ struct RecentSamplesView: View {
     }
 
     private var emptyMessage: String {
-        if let range {
+        if let range, range != .live {
             return "No samples in the last \(range.rawValue)."
         }
         return "No samples yet."
@@ -246,7 +246,7 @@ struct LatencySparkline: View {
 
     var body: some View {
         Canvas { context, size in
-            guard graphData.points.count > 1 else { return }
+            guard !graphData.points.isEmpty else { return }
             let lineSegments = graphData.smoothedPathSegments(size: size)
             for segment in lineSegments {
                 context.stroke(
@@ -386,7 +386,7 @@ struct MultiHostLatencyGraph: View {
             context.stroke(
                 Path(segment.path),
                 with: .color(hostSeries.source.color.opacity(hostSeries.source.isPrimary ? 1 : 0.72)),
-                lineWidth: hostSeries.source.isPrimary ? 2.2 : 1.5
+                style: StrokeStyle(lineWidth: hostSeries.source.isPrimary ? 2.2 : 1.5, lineCap: .round)
             )
         }
     }

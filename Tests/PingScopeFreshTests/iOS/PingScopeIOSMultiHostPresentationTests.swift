@@ -1,8 +1,64 @@
 import XCTest
+import PingScopeHistoryKit
 @testable import PingScopeCore
 @testable import PingScopeiOS
 
 final class PingScopeIOSMultiHostPresentationTests: XCTestCase {
+    func testScrubbingLiveTimeoutDoesNotFallBackToLatestLatency() {
+        let id = UUID()
+        let now = Date(timeIntervalSince1970: 100)
+        let samples: [PingResult] = [
+            .success(hostID: id, latency: .milliseconds(12), timestamp: now.addingTimeInterval(-1)),
+            .failure(hostID: id, reason: .timeout, timestamp: now),
+            .success(hostID: id, latency: .milliseconds(24), timestamp: now.addingTimeInterval(1))
+        ]
+        let data = PingScopeIOSLatencyGraphData(samples: samples, range: .live, endDate: samples[2].timestamp)
+        let failure = GraphScrubReading.nearest(to: now, live: data.liveSamples, points: data.points)
+        XCTAssertNil(failure.milliseconds(fallback: 24))
+        XCTAssertEqual(GraphScrubReading.inactive.milliseconds(fallback: 24), 24)
+        XCTAssertEqual(GraphScrubReading.nearest(to: now, live: [], points: data.points), .sample(12))
+        XCTAssertEqual(GraphScrubReading.nearest(to: samples[2].timestamp, live: samples, points: data.points), .sample(24))
+    }
+
+    func testLiveRangeStartsImmediatelyAndRollsPastHistoryAndOldPings() {
+        let id = UUID()
+        let samples = makeSuccessfulResults(count: 5, hostID: id)
+        let now = Date(timeIntervalSince1970: 200)
+        let presenter = DisplayStatePresenter()
+        var series = SampleSeries(hostID: id)
+        XCTAssertTrue(presenter.mergedSamples(history: samples, live: [], range: .live).isEmpty)
+        for (index, sample) in samples.enumerated() {
+            series.append(sample)
+            let expected = Array(samples.prefix(index + 1).suffix(3))
+            XCTAssertEqual(presenter.visibleSamples(in: series, range: .live, now: now), expected)
+            XCTAssertEqual(presenter.mergedSamples(history: samples, live: series.samples, range: .live), expected)
+        }
+        XCTAssertTrue(presenter.visibleSamples(in: series, range: .oneMinute, now: now).isEmpty)
+    }
+
+    func testLiveGraphsCountFailuresAndUseThreePingsPerHost() {
+        let id = UUID()
+        let peer = UUID()
+        let now = Date(timeIntervalSince1970: 90)
+        let samples = makeSuccessfulResults(count: 4, hostID: id) + [
+            PingResult.failure(hostID: id, reason: .timeout, timestamp: now)
+        ]
+        let focused = PingScopeIOSGraphPresentation(samples: samples, range: .live, endDate: now)
+        XCTAssertEqual(focused.renderData.liveSamples, Array(samples.suffix(3)))
+        XCTAssertEqual(focused.stats.transmitted, 3)
+        XCTAssertEqual(focused.stats.received, 2)
+        XCTAssertEqual(focused.renderData.points.map(\.latencyMilliseconds), [2, 3])
+        let graph = PingScopeIOSAllHostsMonitorPresentation.graphPresentation(from: [
+            PingScopeIOSHostGraphSeries(hostID: id, samples: samples),
+            PingScopeIOSHostGraphSeries(hostID: peer, samples: makeSuccessfulResults(count: 6, hostID: peer))
+        ], range: .live, endDate: now)
+        XCTAssertEqual(graph.graphData(for: id)?.liveSamples, focused.renderData.liveSamples)
+        XCTAssertEqual(graph.statistics.transmitted, 6)
+        XCTAssertEqual(graph.statistics.received, 5)
+        XCTAssertEqual(graph.startDate, samples[2].timestamp)
+        XCTAssertEqual(graph.graphData(for: peer)?.points.map(\.latencyMilliseconds), [3, 4, 5])
+    }
+
     func testFocusedIOSRingUsesCustomAndAutomaticIdentityColorsInBothAppearances() {
         let hosts = [
             HostConfig(

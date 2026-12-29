@@ -1,12 +1,28 @@
 import Foundation
 import PingScopeCore
 
+public extension TimeRange {
+    func graphSamples(_ samples: [PingResult], endingAt end: Date) -> [PingResult] {
+        if self == .live {
+            return Array(samples.lazy.filter { $0.timestamp <= end }.suffix(Self.liveSampleCount))
+        }
+        let start = startDate(endingAt: end)
+        return samples.filter { $0.timestamp >= start && $0.timestamp <= end }
+    }
+}
+
 public struct PingScopeIOSGraphPresentation: Sendable, Equatable {
     public let renderData: PingScopeIOSLatencyGraphData
     public let stats: SampleStats
 
     public init(samples: [PingResult], range: TimeRange, endDate: Date = Date()) {
-        self.renderData = PingScopeIOSLatencyGraphData(samples: samples, range: range, endDate: endDate)
+        let samples = range.graphSamples(samples, endingAt: endDate)
+        self.renderData = PingScopeIOSLatencyGraphData(
+            samples: samples,
+            startDate: range.startDate(endingAt: endDate, oldestSample: samples.first?.timestamp),
+            endDate: endDate,
+            isLive: range == .live
+        )
         self.stats = SampleStats(samples: samples)
     }
 }
@@ -75,16 +91,21 @@ public struct PingScopeIOSLatencyGraphData: Sendable, Equatable {
     public let endDate: Date
     public let scale: LatencyGraphScale
     public let points: [PingScopeIOSLatencyGraphPoint]
+    /// Keep failed attempts available for Live markers and scrubbing.
+    public let liveSamples: [PingResult]
 
     public init(samples: [PingResult], range: TimeRange, endDate: Date = Date()) {
+        let samples = range == .live ? range.graphSamples(samples, endingAt: endDate) : samples
         self.init(
             samples: samples,
-            startDate: endDate.addingTimeInterval(-range.duration),
-            endDate: endDate
+            startDate: range.startDate(endingAt: endDate, oldestSample: samples.first?.timestamp),
+            endDate: endDate,
+            isLive: range == .live
         )
     }
 
-    public init(samples: [PingResult], startDate: Date, endDate: Date) {
+    public init(samples: [PingResult], startDate: Date, endDate: Date, isLive: Bool = false) {
+        self.liveSamples = isLive ? samples : []
         self.endDate = endDate
         self.startDate = startDate
         var maximumLatency: Double?
@@ -101,6 +122,7 @@ public struct PingScopeIOSLatencyGraphData: Sendable, Equatable {
     public init(historyPoints: [HistoryChartPoint], startDate: Date, endDate: Date) {
         self.startDate = startDate
         self.endDate = endDate
+        self.liveSamples = []
         self.points = historyPoints.map {
             PingScopeIOSLatencyGraphPoint(
                 timestamp: $0.timestamp,

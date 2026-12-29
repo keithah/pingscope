@@ -17,12 +17,12 @@ extension PingScopeModel {
         let primaryHost = snapshot.primaryHost
         let range = options.range
         let visibleHistorySamples: [PingResult]
-        if showsAllHosts {
+        if showsAllHosts || range == .live {
             visibleHistorySamples = []
         } else if let hostID = primaryHost?.id {
             visibleHistorySamples = await runtime.historySamples(
                 hostID: hostID,
-                since: now.addingTimeInterval(-range.duration),
+                since: range.startDate(endingAt: now),
                 limit: Self.visibleHistorySampleLimit(for: range)
             )
         } else {

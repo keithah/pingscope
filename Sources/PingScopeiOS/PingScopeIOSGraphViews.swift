@@ -18,12 +18,65 @@ final class PingScopeIOSPathProjectionMemo<Key: Hashable, Value> {
     }
 }
 
+enum GraphScrubReading: Equatable {
+    case inactive
+    case sample(Double?)
+
+    func milliseconds(fallback: Double?) -> Double? {
+        switch self {
+        case .inactive: fallback
+        case .sample(let value): value
+        }
+    }
+
+    static func nearest(to date: Date, live: [PingResult], points: [PingScopeIOSLatencyGraphPoint]) -> Self {
+        if let sample = live.min(by: { lhs, rhs in
+            let left = abs(lhs.timestamp.timeIntervalSince(date))
+            let right = abs(rhs.timestamp.timeIntervalSince(date))
+            return left == right ? lhs.timestamp < rhs.timestamp : left < right
+        }) {
+            return .sample(sample.latency?.milliseconds)
+        }
+        guard let point = PingScopeIOSLatencyGraphPoint.nearest(to: date, in: points) else { return .inactive }
+        return .sample(point.latencyMilliseconds)
+    }
+}
+
 #if os(iOS)
+private func drawLivePings(
+    _ data: PingScopeIOSLatencyGraphData, scale: LatencyGraphScale,
+    color: Color, context: inout GraphicsContext, size: CGSize
+) {
+    let duration = max(data.endDate.timeIntervalSince(data.startDate), 1)
+    var previous: CGPoint?
+    for sample in data.liveSamples {
+        let x = size.width * sample.timestamp.timeIntervalSince(data.startDate) / duration
+        guard let latency = sample.latency?.milliseconds else {
+            context.fill(Path(CGRect(x: x - 1, y: size.height * 0.2, width: 2, height: size.height * 0.8)), with: .color(.red))
+            previous = nil
+            continue
+        }
+        let y = size.height * (1 - latency / max(scale.axisMaximumMilliseconds, 1))
+        let point = CGPoint(x: x, y: y)
+        if let previous {
+            var path = Path()
+            path.move(to: previous)
+            path.addLine(to: point)
+            context.stroke(path, with: .color(color), lineWidth: 2)
+        }
+        context.fill(Path(ellipseIn: CGRect(x: x - 3, y: y - 3, width: 6, height: 6)), with: .color(color))
+        previous = point
+    }
+}
+
 struct SignalHeroGraphCard: View {
     let renderData: PingScopeIOSLatencyGraphData
+    private var graphDuration: TimeInterval {
+        max(renderData.endDate.timeIntervalSince(renderData.startDate), 1)
+    }
     let range: TimeRange
     let color: Color
-    @Binding var scrubbedLatencyMilliseconds: Double?
+    @Binding var scrubReading: GraphScrubReading
     let onStepRange: (Int) -> Void
     let onSwipeHost: (Int) -> Void
     @StateObject private var pathMemo = PingScopeIOSSmoothedPathMemo()
@@ -38,6 +91,10 @@ struct SignalHeroGraphCard: View {
                 GeometryReader { proxy in
                     Canvas { context, size in
                         drawGrid(context: &context, size: size)
+                        if range == .live {
+                            drawLivePings(renderData, scale: renderData.scale, color: graphColor, context: &context, size: size)
+                            return
+                        }
                         let linePath = drawLinePath(size: size)
                         drawFill(linePath: linePath, context: &context, size: size)
                         drawLine(linePath: linePath, context: &context)
@@ -48,7 +105,11 @@ struct SignalHeroGraphCard: View {
             }
             HStack {
                 Color.clear.frame(width: yAxisWidth + 8)
-                Text(renderData.startDate, style: .time)
+                if range == .live {
+                    Text(range.graphLabel)
+                } else {
+                    Text(renderData.startDate, style: .time)
+                }
                 Spacer()
                 Text("now")
             }
@@ -94,23 +155,24 @@ struct SignalHeroGraphCard: View {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 let x = min(max(value.location.x, 0), max(size.width, 1))
-                scrubbedLatencyMilliseconds = latency(atX: x, width: size.width)
+                scrubReading = reading(atX: x, width: size.width)
             }
             .onEnded { value in
                 if abs(value.translation.width) > 72, abs(value.translation.width) > abs(value.translation.height) * 1.4 {
                     onSwipeHost(value.translation.width < 0 ? 1 : -1)
                 }
-                scrubbedLatencyMilliseconds = nil
+                scrubReading = .inactive
             }
     }
 
-    private func latency(atX x: CGFloat, width: CGFloat) -> Double? {
+    private func reading(atX x: CGFloat, width: CGFloat) -> GraphScrubReading {
         let ratio = min(max(Double(x / max(width, 1)), 0), 1)
-        let targetDate = renderData.startDate.addingTimeInterval(range.duration * ratio)
-        return PingScopeIOSLatencyGraphPoint.nearest(
+        let targetDate = renderData.startDate.addingTimeInterval(graphDuration * ratio)
+        return .nearest(
             to: targetDate,
-            in: renderData.points
-        )?.latencyMilliseconds
+            live: renderData.liveSamples,
+            points: renderData.points
+        )
     }
 
     private func drawGrid(context: inout GraphicsContext, size: CGSize) {
@@ -136,7 +198,7 @@ struct SignalHeroGraphCard: View {
         let axisMax = max(renderData.scale.axisMaximumMilliseconds, 1)
         return renderData.points.map { pointValue in
             let elapsed = pointValue.timestamp.timeIntervalSince(renderData.startDate)
-            let x = size.width * CGFloat(min(max(elapsed / range.duration, 0), 1))
+            let x = size.width * CGFloat(min(max(elapsed / graphDuration, 0), 1))
             let y = size.height - (size.height * CGFloat(min(pointValue.latencyMilliseconds / axisMax, 1)))
             return CGPoint(x: x, y: y)
         }
@@ -146,8 +208,8 @@ struct SignalHeroGraphCard: View {
         guard renderData.points.count > 1, var fillPath = linePath else { return }
         let last = renderData.points.last!
         let first = renderData.points.first!
-        let lastX = size.width * CGFloat(min(max(last.timestamp.timeIntervalSince(renderData.startDate) / range.duration, 0), 1))
-        let firstX = size.width * CGFloat(min(max(first.timestamp.timeIntervalSince(renderData.startDate) / range.duration, 0), 1))
+        let lastX = size.width * CGFloat(min(max(last.timestamp.timeIntervalSince(renderData.startDate) / graphDuration, 0), 1))
+        let firstX = size.width * CGFloat(min(max(first.timestamp.timeIntervalSince(renderData.startDate) / graphDuration, 0), 1))
         fillPath.addLine(to: CGPoint(x: lastX, y: size.height))
         fillPath.addLine(to: CGPoint(x: firstX, y: size.height))
         fillPath.closeSubpath()
@@ -172,8 +234,11 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
     }
 
     let presentation: PingScopeIOSAllHostsGraphPresentation
+    private var graphDuration: TimeInterval {
+        max(presentation.endDate.timeIntervalSince(presentation.startDate), 1)
+    }
     let range: TimeRange
-    @Binding var scrubbedLatencyMilliseconds: Double?
+    @Binding var scrubReading: GraphScrubReading
     let onStepRange: (Int) -> Void
     @StateObject private var pathMemo = PingScopeIOSSmoothedPathMemo()
 
@@ -194,7 +259,7 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
                                 drawLine(series, scale: scale, context: &context, size: size)
                             }
                         }
-                        if !Self.hasLatencyData(in: renderSeries) {
+                        if !Self.hasSamples(in: renderSeries) {
                             Text("No samples in range")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
@@ -206,7 +271,11 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
             }
             HStack {
                 Color.clear.frame(width: yAxisWidth + 8)
-                Text(presentation.startDate, style: .time)
+                if range == .live {
+                    Text(range.graphLabel)
+                } else {
+                    Text(presentation.startDate, style: .time)
+                }
                 Spacer()
                 Text("now")
             }
@@ -232,8 +301,8 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
         }
     }
 
-    private static func hasLatencyData(in renderSeries: [RenderSeries]) -> Bool {
-        renderSeries.contains { !$0.renderData.points.isEmpty }
+    private static func hasSamples(in renderSeries: [RenderSeries]) -> Bool {
+        renderSeries.contains { !$0.renderData.points.isEmpty || !$0.renderData.liveSamples.isEmpty }
     }
 
     private func yAxisLabels(scale: LatencyGraphScale) -> some View {
@@ -265,20 +334,21 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 let x = min(max(value.location.x, 0), max(size.width, 1))
-                scrubbedLatencyMilliseconds = latency(atX: x, width: size.width)
+                scrubReading = reading(atX: x, width: size.width)
             }
             .onEnded { _ in
-                scrubbedLatencyMilliseconds = nil
+                scrubReading = .inactive
             }
     }
 
-    private func latency(atX x: CGFloat, width: CGFloat) -> Double? {
+    private func reading(atX x: CGFloat, width: CGFloat) -> GraphScrubReading {
         let ratio = min(max(Double(x / max(width, 1)), 0), 1)
-        let targetDate = presentation.startDate.addingTimeInterval(range.duration * ratio)
-        return PingScopeIOSLatencyGraphPoint.nearest(
+        let targetDate = presentation.startDate.addingTimeInterval(graphDuration * ratio)
+        return .nearest(
             to: targetDate,
-            in: presentation.chronologicalPoints
-        )?.latencyMilliseconds
+            live: presentation.series.flatMap { $0.renderData.liveSamples },
+            points: presentation.chronologicalPoints
+        )
     }
 
     private func drawGrid(context: inout GraphicsContext, size: CGSize) {
@@ -297,6 +367,10 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
         context: inout GraphicsContext,
         size: CGSize
     ) {
+        if range == .live {
+            drawLivePings(series.renderData, scale: scale, color: series.color, context: &context, size: size)
+            return
+        }
         guard series.renderData.points.count > 1 else { return }
         pathMemo.prepare(forSeriesCount: presentation.series.count)
         context.stroke(
@@ -306,7 +380,7 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
                 let axisMaximum = max(scale.axisMaximumMilliseconds, 1)
                 let points = series.renderData.points.map { pointValue in
                     let elapsed = pointValue.timestamp.timeIntervalSince(presentation.startDate)
-                    let x = size.width * CGFloat(min(max(elapsed / range.duration, 0), 1))
+                    let x = size.width * CGFloat(min(max(elapsed / graphDuration, 0), 1))
                     let y = size.height - (size.height * CGFloat(min(pointValue.latencyMilliseconds / axisMaximum, 1)))
                     return CGPoint(x: x, y: y)
                 }
@@ -325,6 +399,10 @@ struct PingScopeIOSSparkline: View {
 
     var body: some View {
         Canvas { context, size in
+            if !renderData.liveSamples.isEmpty {
+                drawLivePings(renderData, scale: renderData.scale, color: color, context: &context, size: size)
+                return
+            }
             guard renderData.points.count > 1 else { return }
             let path = pathMemo.path(key: .init(renderData: renderData, size: size)) {
                 let axisMax = max(renderData.scale.axisMaximumMilliseconds, 1)

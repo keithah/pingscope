@@ -346,13 +346,15 @@ public enum PingScopeIOSAllHostsMonitorPresentation {
         range: TimeRange,
         endDate: Date
     ) -> [PingScopeIOSAllHostsGraphRenderSeries] {
-        let startDate = endDate.addingTimeInterval(-range.duration)
-        return series.map { source in
+        let visible = series.map { range.graphSamples($0.samples, endingAt: endDate) }
+        let oldest = visible.compactMap { $0.first?.timestamp }.min()
+        let startDate = range.startDate(endingAt: endDate, oldestSample: oldest)
+        return zip(series, visible).map { source, samples in
             PingScopeIOSAllHostsGraphRenderSeries(
                 hostID: source.hostID,
                 startDate: startDate,
                 endDate: endDate,
-                samples: samples(in: range, endingAt: endDate, from: source.samples),
+                samples: samples,
                 resolvedColor: source.resolvedColor
             )
         }
@@ -373,13 +375,14 @@ public enum PingScopeIOSAllHostsMonitorPresentation {
                 renderData: PingScopeIOSLatencyGraphData(
                     samples: source.samples,
                     startDate: source.startDate,
-                    endDate: source.endDate
+                    endDate: source.endDate,
+                    isLive: range == .live
                 ),
                 resolvedColor: source.resolvedColor
             )
         }
         return PingScopeIOSAllHostsGraphPresentation(
-            startDate: endDate.addingTimeInterval(-range.duration),
+            startDate: renderSeries.first?.startDate ?? range.startDate(endingAt: endDate),
             endDate: endDate,
             series: preparedSeries,
             statistics: SampleStats(samples: statisticsSamples)
@@ -440,13 +443,6 @@ public enum PingScopeIOSAllHostsMonitorPresentation {
 
     public static func stableColorIndex(for hostID: UUID, paletteCount: Int) -> Int {
         HostDisplayColorAutomaticPalette.stableIndex(for: hostID, paletteCount: paletteCount)
-    }
-
-    private static func samples(in range: TimeRange, endingAt endDate: Date, from samples: [PingResult]) -> [PingResult] {
-        let startDate = endDate.addingTimeInterval(-range.duration)
-        return samples.filter { sample in
-            sample.timestamp >= startDate && sample.timestamp <= endDate
-        }
     }
 
     private static func accessibilityStatusText(for status: HealthStatus) -> String {
@@ -548,7 +544,7 @@ public enum PingScopeIOSRootTab: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 final class PingScopeIOSAllHostsGraphPresentationMemo: ObservableObject {
     private struct CacheKey: Hashable {
-        let rangeDuration: TimeInterval
+        let range: TimeRange
         let endDate: Date
         let series: [SeriesKey]
     }
@@ -567,7 +563,7 @@ final class PingScopeIOSAllHostsGraphPresentationMemo: ObservableObject {
         endDate: Date
     ) -> PingScopeIOSAllHostsGraphPresentation {
         let key = CacheKey(
-            rangeDuration: range.duration,
+            range: range,
             endDate: endDate,
             series: series.map {
                 SeriesKey(
@@ -589,14 +585,14 @@ final class PingScopeIOSAllHostsGraphPresentationMemo: ObservableObject {
 
 #if os(iOS)
 private struct PingScopeIOSGraphReadingGroup<Reading: View, Graph: View>: View {
-    @State private var scrubbedLatencyMilliseconds: Double?
+    @State private var scrubReading: GraphScrubReading = .inactive
 
-    let reading: (Double?) -> Reading
-    let graph: (Binding<Double?>) -> Graph
+    let reading: (GraphScrubReading) -> Reading
+    let graph: (Binding<GraphScrubReading>) -> Graph
 
     init(
-        @ViewBuilder reading: @escaping (Double?) -> Reading,
-        @ViewBuilder graph: @escaping (Binding<Double?>) -> Graph
+        @ViewBuilder reading: @escaping (GraphScrubReading) -> Reading,
+        @ViewBuilder graph: @escaping (Binding<GraphScrubReading>) -> Graph
     ) {
         self.reading = reading
         self.graph = graph
@@ -604,8 +600,8 @@ private struct PingScopeIOSGraphReadingGroup<Reading: View, Graph: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            reading(scrubbedLatencyMilliseconds)
-            graph($scrubbedLatencyMilliseconds)
+            reading(scrubReading)
+            graph($scrubReading)
         }
     }
 }
@@ -902,11 +898,11 @@ public struct PingScopeIOSRootView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 monitorHeader
-                PingScopeIOSGraphReadingGroup { scrubbedLatencyMilliseconds in
-                    readingRow(scrubbedLatencyMilliseconds: scrubbedLatencyMilliseconds)
-                } graph: { scrubbedLatencyMilliseconds in
+                PingScopeIOSGraphReadingGroup { scrubReading in
+                    readingRow(scrubReading: scrubReading)
+                } graph: { scrubReading in
                     heroDisplay(
-                        scrubbedLatencyMilliseconds: scrubbedLatencyMilliseconds,
+                        scrubReading: scrubReading,
                         allHostsGraphPresentation: allHostsGraphPresentation
                     )
                     .frame(height: 206)
@@ -945,15 +941,15 @@ public struct PingScopeIOSRootView: View {
     }
 
     @ViewBuilder
-    private func readingRow(scrubbedLatencyMilliseconds: Double?) -> some View {
+    private func readingRow(scrubReading: GraphScrubReading) -> some View {
         if hostScope == .allHosts {
-            allHostsReadingRow(scrubbedLatencyMilliseconds: scrubbedLatencyMilliseconds)
+            allHostsReadingRow(scrubReading: scrubReading)
         } else {
-            focusedHostReadingRow(scrubbedLatencyMilliseconds: scrubbedLatencyMilliseconds)
+            focusedHostReadingRow(scrubReading: scrubReading)
         }
     }
 
-    private func focusedHostReadingRow(scrubbedLatencyMilliseconds: Double?) -> some View {
+    private func focusedHostReadingRow(scrubReading: GraphScrubReading) -> some View {
         let identityColor = PingScopeIOSFocusedSurfaceColors(host: host).identityColor.swiftUIColor
         return HStack(alignment: .top, spacing: 12) {
             Button {
@@ -981,7 +977,7 @@ public struct PingScopeIOSRootView: View {
 
             VStack(alignment: .trailing, spacing: 7) {
                 latencyReading(
-                    milliseconds: scrubbedLatencyMilliseconds ?? health.latestResult?.latency?.milliseconds,
+                    milliseconds: scrubReading.milliseconds(fallback: health.latestResult?.latency?.milliseconds),
                     size: 34,
                     identityColor: identityColor
                 )
@@ -990,7 +986,7 @@ public struct PingScopeIOSRootView: View {
         }
     }
 
-    private func allHostsReadingRow(scrubbedLatencyMilliseconds: Double?) -> some View {
+    private func allHostsReadingRow(scrubReading: GraphScrubReading) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Button {
                 isHostSwitcherPresented = true
@@ -1016,7 +1012,7 @@ public struct PingScopeIOSRootView: View {
             Spacer(minLength: 8)
 
             latencyReading(
-                milliseconds: scrubbedLatencyMilliseconds ?? allHostsCombinedLatencyMilliseconds,
+                milliseconds: scrubReading.milliseconds(fallback: allHostsCombinedLatencyMilliseconds),
                 size: 34
             )
         }
@@ -1024,7 +1020,7 @@ public struct PingScopeIOSRootView: View {
 
     @ViewBuilder
     private func heroDisplay(
-        scrubbedLatencyMilliseconds: Binding<Double?>,
+        scrubReading: Binding<GraphScrubReading>,
         allHostsGraphPresentation: PingScopeIOSAllHostsGraphPresentation
     ) -> some View {
         switch displayMode {
@@ -1033,7 +1029,7 @@ public struct PingScopeIOSRootView: View {
                 PingScopeIOSAllHostsSignalHeroGraphCard(
                     presentation: allHostsGraphPresentation,
                     range: selectedGraphRange,
-                    scrubbedLatencyMilliseconds: scrubbedLatencyMilliseconds,
+                    scrubReading: scrubReading,
                     onStepRange: stepRange
                 )
             } else {
@@ -1043,7 +1039,7 @@ public struct PingScopeIOSRootView: View {
                     color: PingScopeIOSAllHostsMonitorPresentation
                         .graphIdentityColor(for: host)
                         .swiftUIColor,
-                    scrubbedLatencyMilliseconds: scrubbedLatencyMilliseconds,
+                    scrubReading: scrubReading,
                     onStepRange: stepRange,
                     onSwipeHost: swipeHost
                 )
@@ -1053,11 +1049,11 @@ public struct PingScopeIOSRootView: View {
                 PingScopeIOSAllHostsConcentricRingHero(rows: allHostsMonitorRows, onSelectHost: onSelectHost)
             } else {
                 PingScopeIOSRingHero(
-                    latencyMilliseconds: scrubbedLatencyMilliseconds.wrappedValue ?? health.latestResult?.latency?.milliseconds,
+                    latencyMilliseconds: scrubReading.wrappedValue.milliseconds(fallback: health.latestResult?.latency?.milliseconds),
                     status: health.status,
                     statusLabel: health.status.displayName,
                     progress: ringProgress(
-                        for: scrubbedLatencyMilliseconds.wrappedValue ?? health.latestResult?.latency?.milliseconds
+                        for: scrubReading.wrappedValue.milliseconds(fallback: health.latestResult?.latency?.milliseconds)
                     ),
                     identityColor: PingScopeIOSFocusedSurfaceColors(host: host).ringColor?.swiftUIColor
                         ?? Color(iosStatusColor: health.status.iosStatusColor),
@@ -1069,12 +1065,14 @@ public struct PingScopeIOSRootView: View {
         }
     }
 
+    private static let graphRanges: [TimeRange] = [.live, .oneMinute, .fiveMinutes, .tenMinutes]
+
     private var rangePicker: some View {
         Picker("Range", selection: Binding(
             get: { selectedGraphRange },
             set: { onSelectGraphRange($0) }
         )) {
-            ForEach([TimeRange.oneMinute, .fiveMinutes, .tenMinutes]) { range in
+            ForEach(Self.graphRanges) { range in
                 Text(range.rawValue).tag(range)
             }
         }
@@ -1718,7 +1716,7 @@ public struct PingScopeIOSRootView: View {
     }
 
     private func stepRange(_ direction: Int) {
-        let ranges: [TimeRange] = [.oneMinute, .fiveMinutes, .tenMinutes]
+        let ranges = Self.graphRanges
         guard let index = ranges.firstIndex(of: selectedGraphRange) else { return }
         let nextIndex = min(max(index + direction, 0), ranges.count - 1)
         guard nextIndex != index else { return }

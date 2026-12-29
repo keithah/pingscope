@@ -275,7 +275,7 @@ struct StatusPopoverView: View {
         VStack(spacing: 6) {
             signalGraph
             HStack {
-                Text(viewModel.presentation.selectedRange.rawValue)
+                Text(viewModel.presentation.selectedRange.graphLabel)
                 Spacer()
                 Text("now")
             }
@@ -380,7 +380,7 @@ struct StatusPopoverView: View {
         VStack(spacing: 4) {
             LatencySparkline(graphData: viewModel.presentation.displayPresentation.primaryGraphData, color: ringColor)
             HStack {
-                Text(viewModel.presentation.selectedRange.rawValue)
+                Text(viewModel.presentation.selectedRange.graphLabel)
                 Spacer()
                 Text("now")
             }

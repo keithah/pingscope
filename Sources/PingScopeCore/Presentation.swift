@@ -121,19 +121,33 @@ public enum MenuBarFontWeight: String, Codable, Equatable, Sendable {
 }
 
 public enum TimeRange: String, CaseIterable, Identifiable, Sendable {
+    case live = "Live"
     case oneMinute = "1m"
     case fiveMinutes = "5m"
     case tenMinutes = "10m"
     case oneHour = "1h"
 
+    public static let liveSampleCount = 3
+
+    public var graphLabel: String {
+        self == .live ? "Last \(Self.liveSampleCount) pings" : rawValue
+    }
+
     public var id: String { rawValue }
 
     public static var displayCases: [TimeRange] {
-        [.oneMinute, .fiveMinutes, .tenMinutes, .oneHour]
+        allCases
     }
 
-    public var duration: TimeInterval {
+    public func startDate(endingAt end: Date, oldestSample: Date? = nil) -> Date {
+        if let duration { return end.addingTimeInterval(-duration) }
+        let fallback = end.addingTimeInterval(-1)
+        return min(oldestSample ?? fallback, fallback)
+    }
+
+    public var duration: TimeInterval? {
         switch self {
+        case .live: nil
         case .oneMinute: 60
         case .fiveMinutes: 300
         case .tenMinutes: 600
@@ -251,7 +265,7 @@ public struct DisplayStatePresenter: Sendable {
         }
 
         guard let latestResult = health?.latestResult,
-              latestResult.timestamp >= now.addingTimeInterval(-range.duration) else {
+              range == .live || latestResult.timestamp >= range.startDate(endingAt: now) else {
             return MenuBarState(
                 text: "--ms",
                 color: .gray,
@@ -264,7 +278,7 @@ public struct DisplayStatePresenter: Sendable {
 
     public func rangeStatusLabel(for health: HostHealth?, range: TimeRange, now: Date = Date()) -> String {
         guard let latestResult = health?.latestResult,
-              latestResult.timestamp >= now.addingTimeInterval(-range.duration) else {
+              range == .live || latestResult.timestamp >= range.startDate(endingAt: now) else {
             return "No Recent Data"
         }
         return health?.status.rawValue.capitalized ?? "No Data"
@@ -312,11 +326,13 @@ public struct DisplayStatePresenter: Sendable {
 
     public func visibleSamples(in series: SampleSeries?, range: TimeRange, now: Date = Date()) -> [PingResult] {
         guard let series else { return [] }
-        return series.samples(since: now.addingTimeInterval(-range.duration))
+        if range == .live { return series.recentSamples(limit: TimeRange.liveSampleCount) }
+        return series.samples(since: range.startDate(endingAt: now))
     }
 
     public func mergedSamples(history: [PingResult], live: [PingResult], range: TimeRange, now: Date = Date()) -> [PingResult] {
-        let cutoff = now.addingTimeInterval(-range.duration)
+        if range == .live { return Array(live.suffix(TimeRange.liveSampleCount)) }
+        let cutoff = range.startDate(endingAt: now)
         let historySamples = Self.ascendingSamples(history, since: cutoff)
         let liveSamples = Self.ascendingSamples(live, since: cutoff)
         var merged: [PingResult] = []
