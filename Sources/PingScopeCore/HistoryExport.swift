@@ -196,10 +196,12 @@ public enum HistoryExporter {
         // accepts "-inf", "-nan", and hex-float spellings as formulas.
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if numeric, isPlainDecimalNumber(trimmed) { return value }
-        // Some spreadsheet engines trim leading whitespace before evaluating,
-        // so inspect the first non-whitespace scalar (incl. BOM).
+        // Spreadsheet importers may discard whitespace and invisible formatting
+        // marks before checking for a formula. Preserve those marks in the value.
         let significant = value.unicodeScalars.drop { scalar in
-            CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar == "\u{FEFF}"
+            CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || scalar.properties.generalCategory == .format
+                || scalar.properties.isDefaultIgnorableCodePoint
         }
         guard let first = significant.first,
               ["=", "+", "-", "@"].contains(String(first)) else {

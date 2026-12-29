@@ -1963,6 +1963,10 @@ final class HistoryStoreTests: XCTestCase {
             ("\n-1", "\"'\n-1\""),
             ("\n@text", "\"'\n@text\""),
             (" \u{FEFF}\n\t=1", "\"' \u{FEFF}\n\t=1\""),
+            ("\u{200B}=1", "'\u{200B}=1"),
+            ("\u{2060} +1", "'\u{2060} +1"),
+            ("\u{200E}-1", "'\u{200E}-1"),
+            ("\u{202E}\u{FEFF}@text", "'\u{202E}\u{FEFF}@text"),
             ("\u{00A0}=1", "'\u{00A0}=1"),
             ("\u{000B}+1", "'\u{000B}+1"),
             ("\u{000C}-1", "'\u{000C}-1"),
@@ -1995,7 +1999,8 @@ final class HistoryStoreTests: XCTestCase {
             ("\u{00A0}ordinary text", "\u{00A0}ordinary text"),
             (" \n\u{FEFF}", "\" \n\u{FEFF}\""),
             ("line,\n\"quoted\"", "\"line,\n\"\"quoted\"\"\""),
-            ("\u{FEFF}ordinary text", "\u{FEFF}ordinary text")
+            ("\u{FEFF}ordinary text", "\u{FEFF}ordinary text"),
+            ("\u{2060}ordinary text", "\u{2060}ordinary text")
         ]
         for fixture in fixtures {
             let sample = PingResult.success(
