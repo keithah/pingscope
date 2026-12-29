@@ -46,12 +46,14 @@ public enum WidgetTimelineSchedule {
 
 public enum WidgetContentFreshness {
     public static let staleInterval = WidgetTimelineSchedule.staleInterval
+    private static let clockSkewAllowance: TimeInterval = 60
 
     public static func isStale(contentGeneratedAt: Date?, at date: Date) -> Bool {
         // No content at all is stale, not live: first-run widgets must not
         // render a reassuring "Live" blank state forever.
         guard let contentGeneratedAt else { return true }
-        return date.timeIntervalSince(contentGeneratedAt) >= staleInterval
+        let age = date.timeIntervalSince(contentGeneratedAt)
+        return !(-clockSkewAllowance..<staleInterval).contains(age)
     }
 }
 
@@ -70,14 +72,17 @@ public enum WidgetTimelineEntryMapper {
         now: Date,
         contentGeneratedAt: Date?
     ) -> [WidgetTimelineEntryMapping] {
-        WidgetTimelineSchedule.entryDates(
+        // A bad timestamp must not become live as the scheduled entries advance.
+        let timestamp = WidgetContentFreshness.isStale(contentGeneratedAt: contentGeneratedAt, at: now)
+            ? nil : contentGeneratedAt
+        return WidgetTimelineSchedule.entryDates(
             now: now,
-            contentGeneratedAt: contentGeneratedAt
+            contentGeneratedAt: timestamp
         ).map { date in
             WidgetTimelineEntryMapping(
                 date: date,
                 isStale: WidgetContentFreshness.isStale(
-                    contentGeneratedAt: contentGeneratedAt,
+                    contentGeneratedAt: timestamp,
                     at: date
                 )
             )

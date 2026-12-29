@@ -28,6 +28,7 @@ struct WidgetEntry: TimelineEntry {
     }
 
     var statusLabel: String {
-        snapshot?.statusLabel(at: date) ?? (isStale ? "Stale" : "Live")
+        if isStale { return "Stale" }
+        return snapshot?.statusLabel(at: date) ?? "Live"
     }
 }

@@ -240,12 +240,23 @@ final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
             now.addingTimeInterval(2 * WidgetTimelineSchedule.refreshInterval),
             now.addingTimeInterval(3 * WidgetTimelineSchedule.refreshInterval),
         ])
-        XCTAssertTrue(beyondHorizon.allSatisfy { !$0.isStale })
+        XCTAssertTrue(beyondHorizon.allSatisfy(\.isStale))
 
         let missing = WidgetTimelineEntryMapper.entries(now: now, contentGeneratedAt: nil)
         XCTAssertEqual(missing.map(\.date), beyondHorizon.map(\.date))
         // No content at all is stale, not live.
         XCTAssertTrue(missing.allSatisfy { $0.isStale })
+    }
+
+    func testFutureSnapshotCannotBecomeLiveAsTimelineAdvances() {
+        let now = Date(timeIntervalSince1970: 12_000)
+        for offset: TimeInterval in [61, 24 * 60 * 60] {
+            let timestamp = now.addingTimeInterval(offset)
+            XCTAssertTrue(WidgetContentFreshness.isStale(contentGeneratedAt: timestamp, at: now))
+            let entries = WidgetTimelineEntryMapper.entries(now: now, contentGeneratedAt: timestamp)
+            XCTAssertEqual(entries.first?.date, now)
+            XCTAssertTrue(entries.allSatisfy(\.isStale))
+        }
     }
 
     func testWidgetFamilyGraphPolicyIsConsistentForEveryFamilyWithRoom() {
