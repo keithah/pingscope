@@ -61,7 +61,23 @@ final class MacNotificationDispatcherTests: XCTestCase {
         XCTAssertEqual(prompts, 0)
     }
 
-    func testStalledSharedPromptReleasesDeliveryAndAllowsAnotherRequest() async {
+    func testTimedOutBackgroundReadRetriesOnceWithoutPrompting() async {
+        let center = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(
+            logger: nil, operations: center.operations, settingsTimeout: .milliseconds(100)
+        )
+        let gate = await center.holdNextPermissionRead()
+        await dispatcher.deliver(.internetLoss, hosts: [])
+        await gate.finish(())
+        let prompts = await center.requestCount
+        let reads = await center.permissionReadCount
+        let titles = await center.deliveredTitles
+        XCTAssertEqual(prompts, 0)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(titles, ["Internet connection lost"])
+    }
+
+    func testStalledSharedPromptReleasesDeliveryWithoutOpeningAnotherSheet() async {
         let center = NotificationOperationProbe(state: .notDetermined)
         let dispatcher = MacNotificationDispatcher(
             logger: nil, operations: center.operations, requestTimeout: .milliseconds(300)
@@ -80,18 +96,71 @@ final class MacNotificationDispatcherTests: XCTestCase {
         }
         await waitUntil("waiting delivery checked permission") { await center.permissionReadCount >= 2 }
         await fulfillment(of: [finished], timeout: 2)
-        await center.finishRequest(state: .notDetermined, returned: false)
         await request.value
         await delivery.value
         let titles = await center.deliveredTitles
         XCTAssertTrue(titles.isEmpty)
 
+        let pending = await dispatcher.requestAuthorizationState()
+        let promptCount = await center.requestCount
+        XCTAssertEqual(pending, .requesting)
+        XCTAssertEqual(promptCount, 1)
+        let response = XCTestExpectation(description: "late answer reaches the observer")
+        await dispatcher.observePendingAuthorization { state in
+            XCTAssertEqual(state, .denied)
+            response.fulfill()
+        }
+        await center.finishRequest(state: .denied, returned: false)
+        await fulfillment(of: [response], timeout: 1)
         await center.resetPermission(to: .notDetermined)
         let retry = Task { await dispatcher.requestAuthorization() }
         await waitUntil("a new prompt can start") { await center.requestCount == 2 }
         await center.finishRequest(state: .authorized, returned: true)
         let granted = await retry.value
         XCTAssertTrue(granted)
+    }
+
+    func testModelPreservesConfirmedStatusAcrossTestNotificationAndStaleSettings() async {
+        let center = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let suite = "tests.permission.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let model = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            notificationDispatcher: dispatcher
+        )
+        let read = await center.holdNextPermissionRead(returnCurrentStateAfterRelease: true, skippingReads: 1)
+        model.sendTestNotification()
+        await waitUntil("test scheduled and refreshing settings") { await center.permissionReadCount == 2 }
+        await center.resetPermission(to: .unknown)
+        await read.finish(())
+        await waitUntil("test confirmed the grant") { @MainActor in model.notificationPermissionState == .authorized }
+        model.refreshNotificationPermission()
+        await waitUntil("both stale reads returned") { await center.permissionReadCount >= 5 }
+        XCTAssertEqual(model.notificationPermissionState, .authorized)
+        await center.resetPermission(to: .denied)
+        model.refreshNotificationPermission()
+        await waitUntil("denial overrides the grant") { @MainActor in model.notificationPermissionState == .denied }
+    }
+
+    func testModelCanRecheckPermissionAfterDeadlineAndAcceptLateAnswer() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(
+            logger: nil, operations: center.operations, requestTimeout: .milliseconds(100)
+        )
+        let suite = "tests.permission.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let model = PingScopeModel(cloudSyncDefaultsSuiteName: suite, notificationDispatcher: dispatcher)
+        model.requestNotificationPermission()
+        await waitUntil("the permission controls are available again") { @MainActor in
+            model.notificationPermissionState == .unknown && model.notificationRequestMessage != nil
+        }
+        model.requestNotificationPermission()
+        await waitUntil("retry joined the open sheet") { @MainActor in model.notificationPermissionState == .unknown }
+        let prompts = await center.requestCount
+        XCTAssertEqual(prompts, 1)
+        await center.finishRequest(state: .authorized, returned: true)
+        await waitUntil("late answer updated Settings") { @MainActor in model.notificationPermissionState == .authorized }
     }
 
     func testConfirmedGrantSurvivesUndecidedSettingsForWaitingDeliveryOnly() async {

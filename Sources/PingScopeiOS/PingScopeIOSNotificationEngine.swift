@@ -50,9 +50,8 @@ public struct PingScopeIOSNotificationRequest: Equatable, Sendable {
     }
 
     public init(decision: AlertDecision, hosts: [HostConfig]) {
-        let hostNameByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0.displayName) })
         func hostName(_ id: UUID) -> String {
-            hostNameByID[id] ?? "Host"
+            hosts.first { $0.id == id }?.displayName ?? "Host"
         }
 
         switch decision {
@@ -164,16 +163,16 @@ public actor PingScopeIOSNotificationEngine {
     public func requestAuthorizationStatusIfNeeded() async -> PingScopeIOSNotificationAuthorization {
         let status = await refreshAuthorization()
         guard status == .notDetermined, !Task.isCancelled else { return status }
-        let granted = await center.requestAuthorization()
-        return await readAuthorization(confirmedGrant: granted && cachedAuthorization != .denied)
+        if await center.requestAuthorization(), cachedAuthorization != .denied {
+            // Foreground activation can start a newer read while the prompt's
+            // confirmation is pending. Both reads must see the same grant.
+            cachedAuthorization = .authorized
+        }
+        return await refreshAuthorization()
     }
 
     @discardableResult
     public func refreshAuthorization() async -> PingScopeIOSNotificationAuthorization {
-        await readAuthorization(confirmedGrant: false)
-    }
-
-    private func readAuthorization(confirmedGrant: Bool) async -> PingScopeIOSNotificationAuthorization {
         authorizationLookup &+= 1
         let lookup = authorizationLookup
         let status = await center.authorizationStatus()
@@ -183,8 +182,8 @@ public actor PingScopeIOSNotificationEngine {
         appliedAuthorizationLookup = lookup
         // Use a successful prompt while settings catch up, but recheck it on
         // the same schedule as a timed-out read. Never override a denial.
-        let pendingConfirmation = confirmedGrant && status.needsConsentCheck
-        let authorization = pendingConfirmation ? PingScopeIOSNotificationAuthorization.authorized : status
+        let pendingConfirmation = status.needsConsentCheck && cachedAuthorization?.permitsScheduling == true
+        let authorization = pendingConfirmation ? (cachedAuthorization ?? status) : status
         cachedAuthorization = authorization
         retryAuthorizationAt = status == .unknown || pendingConfirmation
             ? monotonicNow().advanced(by: .seconds(30)) : nil

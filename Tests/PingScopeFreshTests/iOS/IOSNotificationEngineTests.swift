@@ -4,6 +4,16 @@ import PingScopeiOS
 import XCTest
 
 final class IOSNotificationEngineTests: XCTestCase {
+    func testDuplicateHostIDsInNotificationInputKeepFirstName() {
+        let host = makeHost()
+        var duplicate = host
+        duplicate.displayName = "Duplicate"
+        let request = PingScopeIOSNotificationRequest(
+            decision: .hostDown(hostID: host.id), hosts: [host, duplicate]
+        )
+        XCTAssertEqual(request.title, "\(host.displayName) is down")
+    }
+
     func testNotificationRequestsMatchMacAlertSemantics() throws {
         let host = HostConfig(
             id: UUID(uuidString: "10000000-0000-0000-0000-000000000001")!,
@@ -178,14 +188,20 @@ final class IOSNotificationEngineTests: XCTestCase {
         )
         let status = await engine.requestAuthorizationStatusIfNeeded()
         XCTAssertEqual(status, .authorized)
-        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
-        await center.setAuthorization(.denied)
-        clock.advance(by: .seconds(30))
-        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
-        let attempts = await center.requests()
+        let foreground = await engine.refreshAuthorization()
+        XCTAssertEqual(foreground, .authorized)
+        for (offset, reply) in [PingScopeIOSNotificationAuthorization.unknown, .notDetermined, .denied].enumerated() {
+            await center.setAuthorization(reply)
+            clock.advance(by: .seconds(30))
+            await engine.ingest(
+                failure(host: host, at: Date(timeIntervalSince1970: Double(offset))),
+                previousStatus: .healthy, currentStatus: .down
+            )
+            let attempts = await center.requests()
+            XCTAssertEqual(attempts.count, min(offset + 1, 2))
+        }
         let lookups = await center.authorizationStatusCallCount()
-        XCTAssertEqual(attempts.count, 1)
-        XCTAssertEqual(lookups, 3)
+        XCTAssertEqual(lookups, 6)
     }
 
     func testHighLatencyUsesCoreConsecutiveSampleRule() async {

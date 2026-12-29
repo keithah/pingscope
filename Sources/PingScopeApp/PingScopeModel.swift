@@ -1218,16 +1218,41 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     func refreshNotificationPermission() {
         Task { @MainActor [weak self, notificationDispatcher] in
-            let state = await notificationDispatcher.permissionState()
-            self?.notificationPermissionState = state
+            let state = await notificationDispatcher.refreshedPermissionState()
+            guard let self, notificationPermissionState != .requesting else { return }
+            applyNotificationSettings(state)
             // One prompt at launch when alerts are enabled but permission was
             // never determined — delivery itself is check-only, so without
             // this fresh installs would silently never notify.
-            if state == .notDetermined,
-               self?.notificationRules.isEnabled == true,
+            if state == .notDetermined, notificationPermissionState == .notDetermined,
+               notificationRules.isEnabled,
                !UITestingEnvironment.isActive {
-                self?.requestNotificationPermission()
+                requestNotificationPermission()
             }
+        }
+    }
+
+    private func applyNotificationSettings(_ state: NotificationPermissionState, testSent: Bool = false) {
+        if state.isIndeterminate {
+            if testSent && !MacNotificationDispatcher.isAuthorized(notificationPermissionState) {
+                notificationPermissionState = .authorized
+            } else if notificationPermissionState.isIndeterminate {
+                notificationPermissionState = state
+            }
+            return
+        }
+        notificationPermissionState = state
+    }
+
+    private func finishNotificationRequest(_ state: NotificationPermissionState) {
+        // After the deadline, allow Settings to recheck the permission even
+        // if macOS never calls back. The dispatcher still owns the open sheet.
+        notificationPermissionState = state == .requesting ? .unknown : state
+        switch state {
+        case .authorized, .provisional: notificationRequestMessage = "Permission allowed"
+        case .denied: notificationRequestMessage = "Permission was not granted"
+        case .requesting: notificationRequestMessage = "Waiting for a response from macOS"
+        default: notificationRequestMessage = "Could not confirm permission. Check System Settings."
         }
     }
 
@@ -1242,9 +1267,12 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         notificationRequestMessage = nil
         Task { @MainActor [weak self, notificationDispatcher] in
             let state = await notificationDispatcher.requestAuthorizationState()
-            let granted = MacNotificationDispatcher.isAuthorized(state)
-            self?.notificationPermissionState = state
-            self?.notificationRequestMessage = granted ? "Permission allowed" : "Permission was not granted"
+            self?.finishNotificationRequest(state)
+            if state == .requesting {
+                await notificationDispatcher.observePendingAuthorization { [weak self] answer in
+                    Task { @MainActor in self?.finishNotificationRequest(answer) }
+                }
+            }
         }
     }
 
@@ -1252,8 +1280,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         notificationRequestMessage = "Scheduling test..."
         Task { @MainActor [weak self, notificationDispatcher] in
             let sent = await notificationDispatcher.sendTestNotification()
-            let state = await notificationDispatcher.permissionState()
-            self?.notificationPermissionState = state
+            let state = await notificationDispatcher.refreshedPermissionState()
+            self?.applyNotificationSettings(state, testSent: sent)
             self?.notificationRequestMessage = sent ? "Test notification scheduled" : "Could not schedule test notification"
         }
     }
