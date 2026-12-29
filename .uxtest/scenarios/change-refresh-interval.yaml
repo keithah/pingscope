@@ -21,8 +21,8 @@ notes: >
   Start in the menu-bar view. If the host picker says "All Hosts", choose an
   individual host such as Cloudflare DNS first; the per-host Ping interval
   segmented control should then appear in the menu-bar view. Use that control
-  before trying Settings. The "Graph range" 1m/5m/10m/1h control is only the
-  graph time window, NOT the ping interval.
+  before trying Settings. The "Graph range" control selects the last three attempts
+  (Live) or a time window (1m/5m/10m/1h). It does not change the ping interval.
 
 menubar_match:
   ax_identifier: pingscope.statusItem

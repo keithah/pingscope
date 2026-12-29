@@ -17,12 +17,7 @@ public struct PingScopeIOSGraphPresentation: Sendable, Equatable {
 
     public init(samples: [PingResult], range: TimeRange, endDate: Date = Date()) {
         let samples = range.graphSamples(samples, endingAt: endDate)
-        self.renderData = PingScopeIOSLatencyGraphData(
-            samples: samples,
-            startDate: range.startDate(endingAt: endDate, oldestSample: samples.first?.timestamp),
-            endDate: endDate,
-            isLive: range == .live
-        )
+        self.renderData = PingScopeIOSLatencyGraphData(visibleSamples: samples, range: range, endDate: endDate)
         self.stats = SampleStats(samples: samples)
     }
 }
@@ -95,7 +90,10 @@ public struct PingScopeIOSLatencyGraphData: Sendable, Equatable {
     public let liveSamples: [PingResult]
 
     public init(samples: [PingResult], range: TimeRange, endDate: Date = Date()) {
-        let samples = range == .live ? range.graphSamples(samples, endingAt: endDate) : samples
+        self.init(visibleSamples: range.graphSamples(samples, endingAt: endDate), range: range, endDate: endDate)
+    }
+
+    fileprivate init(visibleSamples samples: [PingResult], range: TimeRange, endDate: Date) {
         self.init(
             samples: samples,
             startDate: range.startDate(endingAt: endDate, oldestSample: samples.first?.timestamp),

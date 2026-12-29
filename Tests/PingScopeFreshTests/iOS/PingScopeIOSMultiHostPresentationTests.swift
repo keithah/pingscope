@@ -13,11 +13,31 @@ final class PingScopeIOSMultiHostPresentationTests: XCTestCase {
             .success(hostID: id, latency: .milliseconds(24), timestamp: now.addingTimeInterval(1))
         ]
         let data = PingScopeIOSLatencyGraphData(samples: samples, range: .live, endDate: samples[2].timestamp)
-        let failure = GraphScrubReading.nearest(to: now, live: data.liveSamples, points: data.points)
+        let failure = GraphScrubReading.live(at: 0.5, series: [data.liveSamples])
         XCTAssertNil(failure.milliseconds(fallback: 24))
         XCTAssertEqual(GraphScrubReading.inactive.milliseconds(fallback: 24), 24)
-        XCTAssertEqual(GraphScrubReading.nearest(to: now, live: [], points: data.points), .sample(12))
-        XCTAssertEqual(GraphScrubReading.nearest(to: samples[2].timestamp, live: samples, points: data.points), .sample(24))
+        XCTAssertEqual(GraphScrubReading.nearest(to: now, points: data.points), .sample(12))
+        XCTAssertEqual(GraphScrubReading.live(at: 1, series: [samples]), .sample(24))
+    }
+
+    func testLiveScrubAlignsLatestAttemptsAndAveragesOnlyReplies() {
+        let fast = makeSuccessfulResults(count: 3)
+        let peer = UUID()
+        let slow = [
+            PingResult.failure(hostID: peer, reason: .timeout, timestamp: Date(timeIntervalSince1970: 10)),
+            PingResult.success(hostID: peer, latency: .milliseconds(20), timestamp: Date(timeIntervalSince1970: 40))
+        ]
+        XCTAssertEqual(GraphScrubReading.live(at: 0, series: [fast, slow]), .sample(0))
+        XCTAssertEqual(GraphScrubReading.live(at: 0.5, series: [fast, slow]), .sample(1))
+        XCTAssertEqual(GraphScrubReading.live(at: 1, series: [fast, slow]), .sample(11))
+        XCTAssertEqual(GraphScrubReading.live(at: 0, series: [[], []]), .inactive)
+    }
+
+    func testLiveGraphExcludesFutureAttemptsBeforeTakingLastThree() {
+        let samples = makeSuccessfulResults(count: 5)
+        let graph = PingScopeIOSGraphPresentation(samples: samples, range: .live, endDate: samples[3].timestamp)
+        XCTAssertEqual(graph.renderData.liveSamples, Array(samples[1...3]))
+        XCTAssertEqual(graph.stats.averageMilliseconds, 2)
     }
 
     func testLiveRangeStartsImmediatelyAndRollsPastHistoryAndOldPings() {

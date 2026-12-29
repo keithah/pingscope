@@ -17,13 +17,11 @@ extension PingScopeModel {
         let primaryHost = snapshot.primaryHost
         let range = options.range
         let visibleHistorySamples: [PingResult]
-        if showsAllHosts || range == .live {
-            visibleHistorySamples = []
-        } else if let hostID = primaryHost?.id {
+        if !showsAllHosts, let hostID = primaryHost?.id, let limit = Self.visibleHistorySampleLimit(for: range) {
             visibleHistorySamples = await runtime.historySamples(
                 hostID: hostID,
                 since: range.startDate(endingAt: now),
-                limit: Self.visibleHistorySampleLimit(for: range)
+                limit: limit
             )
         } else {
             visibleHistorySamples = []
@@ -82,6 +80,11 @@ extension PingScopeModel {
         now: Date
     ) -> [PingScopeShareSampleRow] {
         if showsAllHosts {
+            if range == .live {
+                return displayPresentation.allHostGraphSeries.flatMap { series in
+                    series.samples.map { shareGraphSampleRow($0, hostName: series.host.displayName) }
+                }.sorted { $0.timestamp > $1.timestamp }
+            }
             var newestRows: [PingScopeShareSampleRow] = []
             newestRows.reserveCapacity(6)
             for series in displayPresentation.allHostGraphSeries {

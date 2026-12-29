@@ -155,7 +155,7 @@ struct LatencyGraph: View {
                 // Only claim the range is empty when it truly is. A window full
                 // of failures still has samples -- they render as red marks.
                 if graphData.isEmpty {
-                    Text("No samples in range")
+                    Text("No samples yet")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -247,6 +247,11 @@ struct LatencySparkline: View {
     var body: some View {
         Canvas { context, size in
             guard !graphData.points.isEmpty else { return }
+            for point in graphData.renderPoints(pixelWidth: size.width) where point.latencyMilliseconds == nil {
+                let x = point.xPosition(sampleCount: graphData.sampleCount, width: size.width)
+                let mark = CGRect(x: x - 1, y: size.height * 0.2, width: 2, height: size.height * 0.8)
+                context.fill(Path(mark), with: .color(.red))
+            }
             let lineSegments = graphData.smoothedPathSegments(size: size)
             for segment in lineSegments {
                 context.stroke(
@@ -300,7 +305,7 @@ struct MultiHostLatencyGraph: View {
                     graphCanvas(graphData: graphData)
 
                     if graphData.isEmpty {
-                        Text("No samples in range")
+                        Text("No samples yet")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -362,18 +367,14 @@ struct MultiHostLatencyGraph: View {
         let plotHeight = max(size.height - plotTop - plotBottom, 1)
 
         let renderPoints = hostSeries.renderPoints(pixelWidth: size.width)
-        for pointValue in renderPoints {
+        for pointValue in renderPoints where pointValue.latencyMilliseconds == nil {
             let x = pointValue.xPosition(sampleCount: hostSeries.sampleCount, width: size.width)
-            guard pointValue.latencyMilliseconds != nil else {
-                if hostSeries.source.isPrimary {
-                    let failureMark = Path { mark in
-                        mark.move(to: CGPoint(x: x, y: plotTop + plotHeight * 0.2))
-                        mark.addLine(to: CGPoint(x: x, y: plotTop + plotHeight))
-                    }
-                    context.stroke(failureMark, with: .color(.red.opacity(0.55)), lineWidth: 1.2)
-                }
-                continue
+            let failureMark = Path { mark in
+                mark.move(to: CGPoint(x: x, y: plotTop + plotHeight * 0.2))
+                mark.addLine(to: CGPoint(x: x, y: plotTop + plotHeight))
             }
+            let color: Color = hostSeries.source.isPrimary ? .red : hostSeries.source.color
+            context.stroke(failureMark, with: .color(color.opacity(0.72)), lineWidth: 1.5)
         }
 
         let lineSegments = hostSeries.smoothedPathSegments(

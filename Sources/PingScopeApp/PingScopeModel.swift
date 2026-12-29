@@ -536,7 +536,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         widgetsEnabled ? "Shared data enabled" : "Disabled"
     }
     var recentDiagnosticFailures: [PingResult] {
-        newestFailures(limit: 8, in: displayPresentation.visibleSamples)
+        let samples = selectedRange == .live ? (snapshot.primarySeries?.samples ?? []) : displayPresentation.visibleSamples
+        return newestFailures(limit: 8, in: samples)
     }
 
     private func newestFailures(limit: Int, in samples: [PingResult]) -> [PingResult] {
@@ -1002,12 +1003,12 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         lastHistoryKey = key
         recomputeDisplayPresentation(visibleHistorySamples: [])
         historyTask?.cancel()
-        guard range != .live else { return }
+        guard let limit = Self.visibleHistorySampleLimit(for: range) else { return }
         historyTask = Task { [runtime] in
             let samples = await runtime.historySamples(
                 hostID: hostID,
                 since: range.startDate(endingAt: Date()),
-                limit: Self.visibleHistorySampleLimit(for: range)
+                limit: limit
             )
             await MainActor.run {
                 guard self.lastHistoryKey == key else { return }
@@ -1021,8 +1022,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         return "\(hostID.uuidString)-\(range.rawValue)-\(refreshBucket)"
     }
 
-    static func visibleHistorySampleLimit(for range: TimeRange) -> Int {
-        guard let duration = range.duration else { return 0 }
+    static func visibleHistorySampleLimit(for range: TimeRange) -> Int? {
+        guard let duration = range.duration else { return nil }
         return max(300, min(4_000, Int(duration.rounded(.up)) + 300))
     }
 

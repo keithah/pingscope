@@ -29,43 +29,47 @@ enum GraphScrubReading: Equatable {
         }
     }
 
-    static func nearest(to date: Date, live: [PingResult], points: [PingScopeIOSLatencyGraphPoint]) -> Self {
-        if let sample = live.min(by: { lhs, rhs in
-            let left = abs(lhs.timestamp.timeIntervalSince(date))
-            let right = abs(rhs.timestamp.timeIntervalSince(date))
-            return left == right ? lhs.timestamp < rhs.timestamp : left < right
-        }) {
-            return .sample(sample.latency?.milliseconds)
-        }
+    static func nearest(to date: Date, points: [PingScopeIOSLatencyGraphPoint]) -> Self {
         guard let point = PingScopeIOSLatencyGraphPoint.nearest(to: date, in: points) else { return .inactive }
         return .sample(point.latencyMilliseconds)
+    }
+
+    // Compare attempts by recency across hosts, even when their probe intervals differ.
+    static func live(at ratio: Double, series: [[PingResult]]) -> Self {
+        let count = series.map(\.count).max() ?? 0
+        guard count > 0 else { return .inactive }
+        let offset = Int(((1 - min(max(ratio, 0), 1)) * Double(count - 1)).rounded())
+        let values = series.compactMap { samples -> Double? in
+            guard samples.count > offset else { return nil }
+            return samples[samples.count - 1 - offset].latency?.milliseconds
+        }
+        return .sample(values.isEmpty ? nil : values.reduce(0, +) / Double(values.count))
     }
 }
 
 #if os(iOS)
 private func drawLivePings(
     _ data: PingScopeIOSLatencyGraphData, scale: LatencyGraphScale,
-    color: Color, context: inout GraphicsContext, size: CGSize
+    color: Color, context: inout GraphicsContext, size: CGSize, slotCount: Int? = nil
 ) {
-    let duration = max(data.endDate.timeIntervalSince(data.startDate), 1)
-    var previous: CGPoint?
-    for sample in data.liveSamples {
-        let x = size.width * sample.timestamp.timeIntervalSince(data.startDate) / duration
+    let samples = data.liveSamples
+    let count = slotCount ?? samples.count
+    var segment: [CGPoint] = []
+    for (index, sample) in samples.enumerated() {
+        let slot = count - samples.count + index
+        let fraction = count > 1 ? CGFloat(slot) / CGFloat(count - 1) : 0.5
+        let x = 3 + max(size.width - 6, 0) * fraction
         guard let latency = sample.latency?.milliseconds else {
             context.fill(Path(CGRect(x: x - 1, y: size.height * 0.2, width: 2, height: size.height * 0.8)), with: .color(.red))
-            previous = nil
+            segment.removeAll()
             continue
         }
         let y = size.height * (1 - latency / max(scale.axisMaximumMilliseconds, 1))
-        let point = CGPoint(x: x, y: y)
-        if let previous {
-            var path = Path()
-            path.move(to: previous)
-            path.addLine(to: point)
-            context.stroke(path, with: .color(color), lineWidth: 2)
+        segment.append(CGPoint(x: x, y: y))
+        if segment.count > 1, index == samples.count - 1 || samples[index + 1].latency == nil {
+            context.stroke(Path(LatencyCurve.smoothedPath(points: segment, closed: false)), with: .color(color), lineWidth: 2)
         }
         context.fill(Path(ellipseIn: CGRect(x: x - 3, y: y - 3, width: 6, height: 6)), with: .color(color))
-        previous = point
     }
 }
 
@@ -99,6 +103,11 @@ struct SignalHeroGraphCard: View {
                         drawFill(linePath: linePath, context: &context, size: size)
                         drawLine(linePath: linePath, context: &context)
                     }
+                    .overlay {
+                        if range == .live && renderData.liveSamples.isEmpty {
+                            Text("No samples yet").font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                     .gesture(graphDrag(size: proxy.size))
                     .simultaneousGesture(magnifyGesture)
                 }
@@ -111,7 +120,7 @@ struct SignalHeroGraphCard: View {
                     Text(renderData.startDate, style: .time)
                 }
                 Spacer()
-                Text("now")
+                Text(range == .live ? "latest" : "now")
             }
             .font(.system(size: 11, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)
@@ -167,12 +176,11 @@ struct SignalHeroGraphCard: View {
 
     private func reading(atX x: CGFloat, width: CGFloat) -> GraphScrubReading {
         let ratio = min(max(Double(x / max(width, 1)), 0), 1)
+        if range == .live {
+            return .live(at: (x - 3) / max(width - 6, 1), series: [renderData.liveSamples])
+        }
         let targetDate = renderData.startDate.addingTimeInterval(graphDuration * ratio)
-        return .nearest(
-            to: targetDate,
-            live: renderData.liveSamples,
-            points: renderData.points
-        )
+        return .nearest(to: targetDate, points: renderData.points)
     }
 
     private func drawGrid(context: inout GraphicsContext, size: CGSize) {
@@ -247,6 +255,7 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
     var body: some View {
         let renderSeries = Self.makeRenderSeries(from: presentation.series)
         let scale = presentation.scale
+        let slots = renderSeries.map { $0.renderData.liveSamples.count }.max() ?? 0
         VStack(spacing: 6) {
             HStack(spacing: 8) {
                 yAxisLabels(scale: scale)
@@ -256,11 +265,11 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
                         Canvas { context, size in
                             drawGrid(context: &context, size: size)
                             for series in renderSeries {
-                                drawLine(series, scale: scale, context: &context, size: size)
+                                drawLine(series, slots: slots, scale: scale, context: &context, size: size)
                             }
                         }
                         if !Self.hasSamples(in: renderSeries) {
-                            Text("No samples in range")
+                            Text(range == .live ? "No samples yet" : "No samples in range")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
@@ -277,7 +286,7 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
                     Text(presentation.startDate, style: .time)
                 }
                 Spacer()
-                Text("now")
+                Text(range == .live ? "latest" : "now")
             }
             .font(.system(size: 11, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)
@@ -343,12 +352,11 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
 
     private func reading(atX x: CGFloat, width: CGFloat) -> GraphScrubReading {
         let ratio = min(max(Double(x / max(width, 1)), 0), 1)
+        if range == .live {
+            return .live(at: (x - 3) / max(width - 6, 1), series: presentation.series.map { $0.renderData.liveSamples })
+        }
         let targetDate = presentation.startDate.addingTimeInterval(graphDuration * ratio)
-        return .nearest(
-            to: targetDate,
-            live: presentation.series.flatMap { $0.renderData.liveSamples },
-            points: presentation.chronologicalPoints
-        )
+        return .nearest(to: targetDate, points: presentation.chronologicalPoints)
     }
 
     private func drawGrid(context: inout GraphicsContext, size: CGSize) {
@@ -363,12 +371,13 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
 
     private func drawLine(
         _ series: RenderSeries,
+        slots: Int,
         scale: LatencyGraphScale,
         context: inout GraphicsContext,
         size: CGSize
     ) {
         if range == .live {
-            drawLivePings(series.renderData, scale: scale, color: series.color, context: &context, size: size)
+            drawLivePings(series.renderData, scale: scale, color: series.color, context: &context, size: size, slotCount: slots)
             return
         }
         guard series.renderData.points.count > 1 else { return }

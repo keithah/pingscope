@@ -1073,7 +1073,7 @@ public struct PingScopeIOSRootView: View {
             set: { onSelectGraphRange($0) }
         )) {
             ForEach(Self.graphRanges) { range in
-                Text(range.rawValue).tag(range)
+                Text(range == .live ? "Live (3)" : range.rawValue).tag(range)
             }
         }
         .pickerStyle(.segmented)
@@ -1634,7 +1634,7 @@ public struct PingScopeIOSRootView: View {
             Spacer(minLength: 8)
             PingScopeIOSSparkline(renderData: graphData, color: color)
                 .frame(width: 64, height: 28)
-                .opacity(graphData.points.count > 1 ? 1 : 0.18)
+                .opacity(!graphData.liveSamples.isEmpty || graphData.points.count > 1 ? 1 : 0.18)
             VStack(alignment: .trailing, spacing: 2) {
                 if let cacheLabel = presentation.cacheLabel {
                     Text(cacheLabel)

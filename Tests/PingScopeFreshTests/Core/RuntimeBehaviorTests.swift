@@ -1143,6 +1143,8 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(state.text, "--ms")
         XCTAssertEqual(state.color, .gray)
         XCTAssertEqual(presenter.rangeStatusLabel(for: health, range: .oneMinute, now: now), "No Recent Data")
+        XCTAssertEqual(presenter.rangeStatusState(for: host, health: health, range: .live, now: now).text, "6ms")
+        XCTAssertEqual(presenter.rangeStatusLabel(for: health, range: .live, now: now), "Healthy")
     }
 
     func testRangeStatusUsesRecentLatestResult() {

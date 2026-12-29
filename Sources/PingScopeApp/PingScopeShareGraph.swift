@@ -78,6 +78,10 @@ struct PingScopeShareGraphPresentation {
     let includesTable: Bool
     let sampleRows: [PingScopeShareSampleRow]
     let displayPresentation: PingScopeDisplayPresentation
+
+    var stats: SampleStats {
+        displayPresentation.graphStats(range: range, showsAllHosts: showsAllHosts)
+    }
 }
 
 struct PingScopeShareGraphImage: View {
@@ -95,7 +99,8 @@ struct PingScopeShareGraphImage: View {
             footer
         }
         .padding(32)
-        .frame(width: 920, height: presentation.includesTable ? 720 : 560)
+        .frame(width: 920)
+        .frame(minHeight: presentation.includesTable ? 720 : 560)
         .background(
             RoundedRectangle(cornerRadius: 18)
                 .fill(Color(nsColor: .windowBackgroundColor))
@@ -160,7 +165,7 @@ struct PingScopeShareGraphImage: View {
     }
 
     private var stats: some View {
-        let stats = presentation.displayPresentation.primaryStats
+        let stats = presentation.stats
         return HStack(spacing: 26) {
             shareStat("TX", "\(stats.transmitted)")
             shareStat("RX", "\(stats.received)")
@@ -175,8 +180,14 @@ struct PingScopeShareGraphImage: View {
     private var sampleTable: some View {
         VStack(spacing: 0) {
             sampleTableHeader
-            ForEach(presentation.sampleRows) { row in
+            // Bound the rendered bitmap even for very large host lists.
+            ForEach(presentation.sampleRows.prefix(30)) { row in
                 sampleTableRow(row)
+            }
+            if presentation.sampleRows.count > 30 {
+                Text("Showing the newest 30 of \(presentation.sampleRows.count) attempts")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if presentation.sampleRows.isEmpty {
                 Text(presentation.range == .live ? "No samples yet." : "No samples in the last \(presentation.range.rawValue).")

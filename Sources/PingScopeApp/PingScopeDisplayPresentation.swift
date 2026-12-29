@@ -72,6 +72,12 @@ struct PingScopeDisplayPresentation {
     let primaryGraphData: LatencyGraphData
     let allHostsGraphData: MultiHostLatencyGraphData
     let primaryStats: SampleStats
+
+    func graphStats(range: TimeRange, showsAllHosts: Bool) -> SampleStats {
+        guard showsAllHosts && range == .live else { return primaryStats }
+        return SampleStats(samples: allHostGraphSeries.flatMap(\.samples))
+    }
+
     let latestStarlinkTelemetry: StarlinkTelemetry?
     let recentVisibleSamples: [PingResult]
     let focusedIdentityColor: ResolvedHostDisplayColor?

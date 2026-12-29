@@ -191,6 +191,9 @@ struct StatusPopoverView: View {
     @ViewBuilder
     private var signalDisplay: some View {
         let presentation = viewModel.presentation
+        let stats = presentation.displayPresentation.graphStats(
+            range: presentation.selectedRange, showsAllHosts: presentation.popoverShowsAllHosts
+        )
         VStack(alignment: .leading, spacing: 12) {
             if !presentation.popoverShowsAllHosts {
                 HStack(alignment: .top, spacing: 12) {
@@ -221,12 +224,12 @@ struct StatusPopoverView: View {
                 )
 
             HStack(spacing: 0) {
-                compactStat("TX", "\(presentation.displayPresentation.primaryStats.transmitted)")
-                compactStat("RX", "\(presentation.displayPresentation.primaryStats.received)")
-                compactStat("Loss", "\(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%")
-                compactStat("Min", latencyNumber(presentation.displayPresentation.primaryStats.minimumMilliseconds))
-                compactStat("Avg", latencyNumber(presentation.displayPresentation.primaryStats.averageMilliseconds))
-                compactStat("Max", latencyNumber(presentation.displayPresentation.primaryStats.maximumMilliseconds))
+                compactStat("TX", "\(stats.transmitted)")
+                compactStat("RX", "\(stats.received)")
+                compactStat("Loss", "\(Int(stats.lossPercent.rounded()))%")
+                compactStat("Min", latencyNumber(stats.minimumMilliseconds))
+                compactStat("Avg", latencyNumber(stats.averageMilliseconds))
+                compactStat("Max", latencyNumber(stats.maximumMilliseconds))
             }
 
             Divider()
@@ -277,7 +280,7 @@ struct StatusPopoverView: View {
             HStack {
                 Text(viewModel.presentation.selectedRange.graphLabel)
                 Spacer()
-                Text("now")
+                Text(viewModel.presentation.selectedRange == .live ? "latest" : "now")
             }
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)
@@ -382,7 +385,7 @@ struct StatusPopoverView: View {
             HStack {
                 Text(viewModel.presentation.selectedRange.graphLabel)
                 Spacer()
-                Text("now")
+                Text(viewModel.presentation.selectedRange == .live ? "latest" : "now")
             }
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)

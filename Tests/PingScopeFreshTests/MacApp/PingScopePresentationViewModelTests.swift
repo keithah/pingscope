@@ -280,6 +280,52 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         )
     }
 
+    func testLiveSharingAndDiagnosticsUseIndependentWindows() async throws {
+        let hosts = (1...3).map { HostConfig(displayName: "Host \($0)", address: "192.0.2.\($0)") }
+        let host = hosts[0]
+        let now = Date()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteHistoryStore(url: directory.appendingPathComponent("history.sqlite"))
+        let saved = PingResult.success(hostID: host.id, latency: .milliseconds(99), timestamp: now.addingTimeInterval(-10))
+        try await store.appendAndWait([saved])
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: hosts),
+            scheduler: MeasurementScheduler(probeFactory: PresentationNoopProbeFactory()),
+            historyStore: store
+        )
+        let model = PingScopeModel(runtimeForTesting: runtime)
+        var series: [UUID: SampleSeries] = [:]
+        for item in hosts {
+            var buffer = SampleSeries(hostID: item.id)
+            buffer.append(.failure(hostID: item.id, reason: .timeout, timestamp: now.addingTimeInterval(-4)))
+            for offset in 1...3 {
+                buffer.append(.success(hostID: item.id, latency: .milliseconds(12), timestamp: now.addingTimeInterval(Double(offset - 4))))
+            }
+            series[item.id] = buffer
+        }
+        model.liveDisplay.updateSnapshot(RuntimeSnapshot(
+            hosts: hosts, primaryHostID: host.id, healthByHost: [:], samplesByHost: series
+        ))
+        model.selectedRange = .oneMinute
+        model.selectedRange = .live
+        let single = await model.shareGraphPresentation(options: .init(scope: .singleHost, range: .live, appearance: .light, includesTable: true))
+        XCTAssertEqual(single.sampleRows.map(\.id), model.displayPresentation.recentVisibleSamples.map(\.id))
+        XCTAssertEqual(single.stats.transmitted, 3)
+        XCTAssertEqual(model.recentDiagnosticFailures.count, 1)
+        let all = await model.shareGraphPresentation(options: .init(scope: .allHosts, range: .live, appearance: .light, includesTable: true))
+        XCTAssertEqual(all.sampleRows.count, 9)
+        XCTAssertEqual(all.stats.transmitted, 9)
+        XCTAssertEqual(Set(all.sampleRows.compactMap(\.hostName)), Set(hosts.map(\.displayName)))
+        XCTAssertTrue(model.displayPresentation.visibleHistorySamples.isEmpty)
+        model.selectedRange = .oneMinute
+        for _ in 0..<100 where model.displayPresentation.visibleHistorySamples.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.displayPresentation.visibleHistorySamples.map(\.id), [saved.id])
+    }
+
     func testLiveDisplayLimitsEachHostAndSeparatesPingsAcrossLoss() {
         let host = HostConfig(displayName: "Primary", address: "1.1.1.1")
         let peer = HostConfig(displayName: "Peer", address: "8.8.8.8")
@@ -307,7 +353,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(display.allHostGraphSeries.map { $0.samples.count }, [3, 3])
         let segments = display.primaryGraphData.smoothedPathSegments(size: CGSize(width: 100, height: 40))
         XCTAssertEqual(segments.map { $0.points.count }, [1, 1])
-        XCTAssertEqual(PingScopeModel.visibleHistorySampleLimit(for: .live), 0)
+        XCTAssertNil(PingScopeModel.visibleHistorySampleLimit(for: .live))
     }
 
     func testDisplayPresentationConsumesPreparedSamplesWithoutMaterializingThemAgain() {
