@@ -16,17 +16,18 @@ xcrun notarytool store-credentials "NotarytoolProfile" \
   --team-id "YOUR_TEAM_ID" \
   --password "APP_SPECIFIC_PASSWORD"
 ```
-- Sparkle EdDSA key stored in Keychain. PingScope uses account `pingscope-ed25519`:
+- The original Sparkle EdDSA key in Keychain under `pingscope-ed25519`. Compare its public key with the one in the app before building.
 
 ```bash
-find "$HOME/Library/Developer/Xcode/DerivedData" \
-  -path '*/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_keys' \
-  -type f -perm -111 | sort | tail -n 1
-
-<generate_keys_path> --account pingscope-ed25519
+source scripts/lib/sparkle-tools.sh
+generate_keys_path=$(find_sparkle_tool generate_keys)
+"$generate_keys_path" --account pingscope-ed25519 -p
+plutil -extract SUPublicEDKey raw Configuration/Info.plist
 ```
 
-Only commit the printed `SUPublicEDKey`. Keep the private key in Keychain.
+The `-p` flag only looks up an existing key. Omitting it can create a new one. Restore the original key if it is missing. Keep private keys out of the repository. See [Sparkle's key rotation guidance](https://sparkle-project.org/documentation/#rotating-signing-keys) before changing a signing identity.
+
+Check that the release branch includes the last shipped tag, especially after rebasing or combining review branches. For 0.5.4, run `git merge-base --is-ancestor v0.5.3 HEAD` and check that the build number exceeds 98.
 
 ## Build a release app bundle
 

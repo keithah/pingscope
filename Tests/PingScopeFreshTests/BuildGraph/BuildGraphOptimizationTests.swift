@@ -880,6 +880,49 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertTrue(site.contains("href=\"privacy.html\""))
     }
 
+    func testReleaseChecksExistingSparkleKeyBeforeNotarization() throws {
+        let root = try repositoryRoot()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sparkle-check-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let tool = directory.appendingPathComponent("generate_keys")
+        let lookup = """
+        #!/bin/bash
+        [[ "$*" == "--account test-account -p" ]] || exit 64
+        [[ -n "$TEST_PUBLIC_KEY" ]] || exit 1
+        printf '%s\\n' "$TEST_PUBLIC_KEY"
+        """
+        try Data(lookup.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let plist = try Data(contentsOf: root.appendingPathComponent("Configuration/Info.plist"))
+        let info = try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any]
+        let expectedKey = try XCTUnwrap(info?["SUPublicEDKey"] as? String)
+        // An intentionally incomplete notary configuration stops the success
+        // case before any keychain access, builds or requests to Apple.
+        for (key, diagnostic) in [
+            ("", "Cannot read the Sparkle key"),
+            ("wrong-key", "does not match SUPublicEDKey"),
+            (expectedKey, "Notary API key auth requires"),
+        ] {
+            let result = try runShellCommand(
+                executable: root.appendingPathComponent("scripts/release-github.sh"),
+                arguments: [
+                    "--version", "0.5.4", "--dry-run", "--notary-key-id", "test",
+                    "--provisioning-profile", tool.path, "--widget-provisioning-profile", tool.path,
+                ],
+                environment: [
+                    "PATH": "/usr/bin:/bin",
+                    "SPARKLE_GENERATE_KEYS": tool.path,
+                    "SPARKLE_KEY_ACCOUNT": "test-account",
+                    "TEST_PUBLIC_KEY": key,
+                ]
+            )
+            XCTAssertNotEqual(result.status, 0, result.output)
+            XCTAssertTrue(result.output.contains(diagnostic), result.output)
+        }
+    }
+
     func testSparkleToolDiscoveryFindsResolvedXcodeArtifactsByDefault() throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-sparkle-discovery-\(UUID().uuidString)", isDirectory: true)

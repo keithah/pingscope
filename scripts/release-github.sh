@@ -199,6 +199,25 @@ if [[ -z "${WIDGET_PROVISIONING_PROFILE}" || ! -f "${WIDGET_PROVISIONING_PROFILE
   exit 66
 fi
 
+# Lookup only. Generating a new key on a fresh Mac would leave installed
+# versions unable to verify an ordinary update.
+# Prints the tool path, or nothing if it cannot be found. The `|| true` keeps
+# the friendly diagnostic below reachable under `set -e`.
+GENERATE_KEYS=$(find_sparkle_tool generate_keys || true)
+if [[ -z "${GENERATE_KEYS}" ]]; then
+  echo "Sparkle generate_keys was not found. Build the Xcode project once to resolve Sparkle." >&2
+  exit 69
+fi
+if ! public_key=$("${GENERATE_KEYS}" --account "${SPARKLE_KEY_ACCOUNT}" -p); then
+  echo "Cannot read the Sparkle key for ${SPARKLE_KEY_ACCOUNT}. Unlock the signing keychain or restore the original key." >&2
+  exit 65
+fi
+expected_key=$(plutil -extract SUPublicEDKey raw "${SCRIPT_DIR}/../Configuration/Info.plist")
+if [[ -z "${expected_key}" || "${public_key}" != "${expected_key}" ]]; then
+  echo "Sparkle key for ${SPARKLE_KEY_ACCOUNT} does not match SUPublicEDKey in Configuration/Info.plist." >&2
+  exit 65
+fi
+
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   gh auth status >/dev/null
 fi
@@ -218,15 +237,6 @@ else
   NOTARY_ARGS=(--notary-profile "${NOTARY_PROFILE}")
   xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >/dev/null
 fi
-
-# Prints the tool path, or nothing if it cannot be found. The `|| true` keeps
-# the friendly diagnostic below reachable under `set -e`.
-GENERATE_KEYS=$(find_sparkle_tool generate_keys || true)
-if [[ -z "${GENERATE_KEYS}" ]]; then
-  echo "Sparkle generate_keys was not found. Build the Xcode project once to resolve Sparkle." >&2
-  exit 69
-fi
-"${GENERATE_KEYS}" --account "${SPARKLE_KEY_ACCOUNT}" -p >/dev/null
 
 if ! security find-identity -v -p codesigning | grep -F "${SIGN_APP_IDENTITY}" >/dev/null; then
   echo "Developer ID Application identity not found: ${SIGN_APP_IDENTITY}" >&2
