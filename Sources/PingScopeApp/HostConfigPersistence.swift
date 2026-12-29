@@ -147,10 +147,9 @@ final class HostConfigPersistence {
             logger("host config encode failed; leaving previous persisted state error=\(error.localizedDescription)")
             return nil
         }
-        // Reload for callers/migration flags, but keep our accepted/saved
-        // `resolved` state as the merge baseline: a host another writer adds
-        // between the pre-save read and this reload has not been observed by
-        // the app yet, and must not look like a local deletion next time.
+        // Return the latest stored values to callers and the migration checks.
+        // The runtime can still be showing an older state until its queued
+        // CloudKit callback runs.
         let persisted = sharedStore.load().state.map(Self.sanitizedSharedState) ?? resolved
         lastPersistedHostState = hostState
         if hostState.primaryIsExplicit, let primaryHostID, persisted.primaryHostID == primaryHostID {
@@ -175,7 +174,13 @@ final class HostConfigPersistence {
             defaults.set(true, forKey: Self.movedPrimaryOffGatewayKey)
             pendingMigratedPrimaryID = nil
         }
-        lastObservedSharedState = resolved
+        // Diff the next runtime snapshot against what the runtime actually
+        // saw. A remote addition or rename merged into the store is not a
+        // local deletion or undo while its acceptance callback is queued.
+        // Selection is owned by the shared store, not the Mac runtime.
+        lastObservedSharedState = SharedHostStoreState(
+            hosts: desired.hosts, primaryHostID: desired.primaryHostID, selectedHostID: resolved.selectedHostID
+        )
         preservedSelectedHostID = resolved.selectedHostID
         return persisted
     }

@@ -39,11 +39,11 @@ final class BuildGraphOptimizationTests: XCTestCase {
         let createdStart = try XCTUnwrap(gateway.range(of: "case .created:"))
         let updated = gateway[updatedStart.lowerBound..<createdStart.lowerBound]
         let created = gateway[createdStart.lowerBound..<gateway.endIndex]
-        XCTAssertNotNil(updated.range(of: #"let persisted = persistHostSelection\(selectedHostID: update\.selectedHostID\)\s*enqueueCloudHostEdit\(id: updatedHost\.id, in: persisted\.hosts\)"#, options: .regularExpression), "reserve the persisted gateway before awaiting its lifecycle reconciliation")
+        XCTAssertNotNil(updated.range(of: #"let persisted = persistHostSelection\(selectedHostID: update\.selectedHostID\)\s*guard let savedGateway = enqueueCloudHostEdit\(id: updatedHost\.id, in: persisted\.hosts\)"#, options: .regularExpression), "reserve the persisted gateway before awaiting its lifecycle reconciliation")
         XCTAssertEqual(created.components(separatedBy: "enqueueCloudHostEdit(id: createdHost.id, in: persisted.hosts)").count - 1, 2,
                        "both all-host and focused creation paths must resolve the persisted host")
         XCTAssertTrue(created.contains("let persisted = persistHostSelection(selectedHostID: update.selectedHostID)"))
-        XCTAssertTrue(created.contains("let persisted = persistLocalHostState(hosts: hosts, selectedHostID: createdHost.id, hostScope: .focused)"))
+        XCTAssertTrue(created.contains("let persisted = persistLocalHostState(selectedHostID: createdHost.id, hostScope: .focused)"))
         let nonmutating = gateway[gateway.startIndex..<updatedStart.lowerBound]
         XCTAssertFalse(nonmutating.contains("enqueueCloudHostEdit("), "unchanged/unavailable detection is not a local edit")
     }

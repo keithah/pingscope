@@ -192,6 +192,19 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         return PingScopeIOSHostState(hosts: hosts, selectedHost: selectedHost, hostScope: loadHostScope())
     }
 
+    /// Adopt the merged list before another selection or gateway save can
+    /// interpret a newly received host's absence as a local deletion.
+    @discardableResult
+    public func save(
+        reconciling hosts: inout [HostConfig],
+        selectedHostID: UUID,
+        hostScope: PingScopeIOSHostScope
+    ) -> PingScopeIOSHostState {
+        let saved = save(hosts: hosts, selectedHostID: selectedHostID, hostScope: hostScope)
+        hosts = saved.hosts
+        return saved
+    }
+
     @discardableResult
     public func save(hosts: [HostConfig], selectedHostID: UUID) -> PingScopeIOSHostState {
         save(hosts: hosts, selectedHostID: selectedHostID, hostScope: loadHostScope())

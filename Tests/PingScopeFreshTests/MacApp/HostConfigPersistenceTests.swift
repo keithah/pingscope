@@ -14,15 +14,6 @@ final class HostConfigPersistenceTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let host = HostConfig(id: UUID(), displayName: "Persisted edge", address: "persisted.example")
-        // The production service uses the standard registry even when the
-        // model's preferences are isolated. Remove only this test's wire floor.
-        defer {
-            let key = "PingScope.CloudSync.HostQueuedModifiedAt"
-            var values = UserDefaults.standard.dictionary(forKey: key) ?? [:]
-            values.removeValue(forKey: host.id.uuidString)
-            if values.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
-            else { UserDefaults.standard.set(values, forKey: key) }
-        }
         let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
         try store.save(SharedHostStoreState(hosts: [host], primaryHostID: host.id))
         let runtime = PingRuntime(
@@ -104,6 +95,40 @@ final class HostConfigPersistenceTests: XCTestCase {
         XCTAssertEqual(model.snapshot.hosts, [])
         XCTAssertEqual(sharedStore.load().state?.hosts, [])
         XCTAssertEqual(uploads.values(), [[edited], []], "The deletion must reach the tombstone/upload queue")
+    }
+
+    func testConsecutiveMacEditsPreserveRemoteChangesUntilRuntimeAdoptsThem() throws {
+        let suite = "MacQueuedCloudMerge.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let shared = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        var local = HostConfig(displayName: "Local", address: "local.example")
+        let peer = HostConfig(displayName: "Peer", address: "peer.example")
+        let added = HostConfig(displayName: "New", address: "new.example")
+        try shared.save(SharedHostStoreState(hosts: [local, peer], primaryHostID: local.id))
+        let persistence = HostConfigPersistence(defaults: defaults)
+        _ = persistence.loadInitialConfiguration { _ in }
+        var changedPeer = peer
+        changedPeer.displayName = "From iCloud"
+        let accepted = SharedHostStoreState(
+            hosts: [local, changedPeer, added], primaryHostID: added.id, selectedHostID: added.id
+        )
+        try shared.save(accepted)
+
+        // Both local edits finish before the queued iCloud callback updates the runtime.
+        for name in ["First", "Second"] {
+            local.displayName = name
+            let snapshot = RuntimeSnapshot(hosts: [local, peer], primaryHostID: local.id, healthByHost: [:], samplesByHost: [:])
+            let saved = try XCTUnwrap(persistence.persist(snapshot, logger: { _ in }))
+            XCTAssertEqual(saved.hosts.map(\.displayName), [name, changedPeer.displayName, added.displayName])
+            XCTAssertEqual(saved.primaryHostID, added.id)
+            XCTAssertEqual(saved.selectedHostID, added.id)
+        }
+        let adopted = persistence.resolveAcceptedHostState(accepted)
+        persistence.commitAcceptedHostState(adopted, primaryIsExplicit: false)
+        let delete = RuntimeSnapshot(hosts: [local, changedPeer], primaryHostID: local.id, healthByHost: [:], samplesByHost: [:])
+        let saved = try XCTUnwrap(persistence.persist(delete, logger: { _ in }))
+        XCTAssertEqual(saved.hosts, [local, changedPeer], "A real deletion after adoption must still take effect")
     }
 
     func testMacPersistenceReturnsActualSanitizedStateWritten() throws {

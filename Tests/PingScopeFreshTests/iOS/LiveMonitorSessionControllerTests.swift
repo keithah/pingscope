@@ -4289,6 +4289,37 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertEqual(state.selectedHost.id, hosts[0].id)
     }
 
+    @MainActor
+    func testGatewayAndSelectionSavesRetainHostReceivedBeforeCloudCallback() throws {
+        let suite = "IOSQueuedCloudMerge.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = HostConfig(displayName: "Local", address: "local.example")
+        let remote = HostConfig(displayName: "Remote", address: "remote.example")
+        let store = PingScopeIOSHostStore(defaults: defaults, defaultHosts: [local])
+        let shared = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+        let initial = store.save(hosts: [local], selectedHostID: local.id, hostScope: .focused)
+        try shared.save(SharedHostStoreState(hosts: [local, remote], primaryHostID: remote.id, selectedHostID: local.id))
+
+        let session = PingScopeIOSAppSessionModel(coordinator: PingScopeIOSMultiHostSessionCoordinator())
+        let update = session.gatewayHostUpdate(
+            hosts: initial.hosts, selectedHostID: local.id,
+            detectedHost: .defaultGatewayHost(address: "192.168.1.1"),
+            shouldCreateIfMissing: true, shouldSelect: true
+        )
+        let gateway = try XCTUnwrap(update.affectedHost)
+        var hosts = update.hosts
+        let created = store.save(reconciling: &hosts, selectedHostID: gateway.id, hostScope: .focused)
+        XCTAssertTrue(created.hosts.contains(remote))
+        let selected = store.save(reconciling: &hosts, selectedHostID: gateway.id, hostScope: .focused)
+        XCTAssertTrue(selected.hosts.contains(remote), "Saving the gateway selection must not delete the remote host")
+        XCTAssertEqual(selected.selectedHost.id, gateway.id)
+        XCTAssertEqual(try XCTUnwrap(shared.load().state).primaryHostID, remote.id)
+        hosts.removeAll { $0.id == remote.id }
+        let afterDelete = store.save(reconciling: &hosts, selectedHostID: gateway.id, hostScope: .focused)
+        XCTAssertFalse(afterDelete.hosts.contains(remote))
+    }
+
     func testIOSHostStoreSaveFallsBackWhenRemoteDeletionLeavesNoResolvedHosts() throws {
         let suiteName = "PingScopeIOSHostStoreTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
