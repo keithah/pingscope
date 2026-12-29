@@ -11,6 +11,9 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
     public var networkStatus: String
     public var generatedAt: Date
     public var isMonitoringActive: Bool? { monitoring?.isActive }
+    /// Mac and legacy snapshots omit monitoring context. Only an explicit
+    /// stopped session can be labelled idle before the first result.
+    public var pendingMeasurementLabel: String { isMonitoringActive == false ? "Idle" : "Waiting" }
     private var monitoring: Monitoring?
     private var cachedHealthByHostID: [UUID: HostHealth]
 

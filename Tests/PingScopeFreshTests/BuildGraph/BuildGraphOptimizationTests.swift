@@ -911,6 +911,42 @@ final class BuildGraphOptimizationTests: XCTestCase {
         }
     }
 
+    func testLocalSparkleGateChecksEnclosureAndLengthBeforeSigningTools() throws {
+        let root = try repositoryRoot()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("local feed \(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let info = try Data(contentsOf: root.appendingPathComponent("Configuration/Info.plist"))
+        let plist = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any]
+        let minimum = try XCTUnwrap(plist?["LSMinimumSystemVersion"] as? String)
+        try Data("fixture".utf8).write(to: directory.appendingPathComponent("PingScope-v0.5.5.dmg"))
+        for (filename, diagnostic) in [
+            ("wrong.dmg", "unexpected enclosure URL"),
+            ("PingScope-v0.5.5.dmg", "DMG length mismatch"),
+        ] {
+            let xml = """
+            <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
+            <title>0.5.5</title><sparkle:shortVersionString>0.5.5</sparkle:shortVersionString>
+            <sparkle:version>100</sparkle:version><sparkle:minimumSystemVersion>\(minimum)</sparkle:minimumSystemVersion>
+            <link>https://keithah.github.io/pingscope/#download</link>
+            <sparkle:informationalUpdate><sparkle:belowVersion>99</sparkle:belowVersion></sparkle:informationalUpdate>
+            <enclosure url="https://example.org/\(filename)" length="10" sparkle:edSignature="fixture"/>
+            </item></channel></rss>
+            """
+            try Data(xml.utf8).write(to: directory.appendingPathComponent("appcast.xml"))
+            let result = try runShellCommand(
+                executable: root.appendingPathComponent("scripts/validate-sparkle-feed.sh"),
+                arguments: ["0.5.5", "--local-dir", directory.path],
+                environment: [
+                    "PING_SCOPE_PAGES_BASE_URL": "https://example.org/",
+                    "PING_SCOPE_BUILD_VERSION": "100", "PING_SCOPE_DOWNLOAD_DMG": "0",
+                ]
+            )
+            XCTAssertNotEqual(result.status, 0)
+            XCTAssertTrue(result.output.contains(diagnostic), result.output)
+        }
+    }
+
     func testPublishedPrivacyPolicyIsGeneratedFromPrivacyMarkdown() throws {
         let root = try repositoryRoot()
         let result = try runShellCommand(

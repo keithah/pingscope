@@ -63,7 +63,7 @@ struct SmallWidgetView: View {
                 hostName: host.displayName,
                 latency: isFailure ? nil : latency,
                 failureText: isFailure ? (health?.failureReason ?? "--")
-                    : (snapshot.isMonitoringActive == true ? "Waiting" : "Idle"),
+                    : snapshot.pendingMeasurementLabel,
                 color: isFailure ? .red : WidgetStatusStyle.color(for: health),
                 progress: isFailure ? 1 : WidgetStatusStyle.ringProgress(forLatency: latency),
                 isFailure: isFailure

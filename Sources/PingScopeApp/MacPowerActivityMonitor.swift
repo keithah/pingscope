@@ -43,8 +43,8 @@ final class MacPowerActivityMonitor {
         NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged), name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
 
-        // Register observers before sampling initial state so a transition
-        // between the sample and registration cannot be missed.
+        // Register screen observers before sampling initial screen state.
+        // The power source is read live in report() after its observer is installed.
         seedInitialScreenState()
         installPowerSourceObserver()
         report()

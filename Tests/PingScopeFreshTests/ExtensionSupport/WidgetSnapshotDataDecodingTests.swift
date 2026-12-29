@@ -10,6 +10,7 @@ final class WidgetSnapshotDataDecodingTests: XCTestCase {
         """.utf8)
         let snapshot = try JSONDecoder().decode(WidgetSnapshotData.self, from: payload)
         let restored = try JSONDecoder().decode(WidgetSnapshotData.self, from: JSONEncoder().encode(snapshot))
+        XCTAssertEqual(restored.pendingMeasurementLabel, "Idle")
         XCTAssertEqual(restored.statusLabel(at: restored.generatedAt), "Idle")
         XCTAssertEqual(restored.statusLabel(at: restored.generatedAt.addingTimeInterval(3600)), "Stale")
     }
@@ -21,6 +22,7 @@ final class WidgetSnapshotDataDecodingTests: XCTestCase {
          "health":[{"hostID":"\(id)","status":"healthy"}], "networkStatus":"connected", "generatedAt":0}
         """.utf8)
         var snapshot = try JSONDecoder().decode(WidgetSnapshotData.self, from: payload)
+        XCTAssertEqual(snapshot.pendingMeasurementLabel, "Waiting")
         XCTAssertEqual(snapshot.hosts.map(\.displayName), ["First"])
         XCTAssertEqual(snapshot.statusLabel(at: snapshot.generatedAt), "Live")
         snapshot.health[0].status = "down"

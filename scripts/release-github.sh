@@ -204,7 +204,7 @@ fi
 # the friendly diagnostic below reachable under `set -e`.
 GENERATE_KEYS=$(find_sparkle_tool generate_keys || true)
 if [[ -z "${GENERATE_KEYS}" ]]; then
-  echo "Sparkle generate_keys was not found. Build the Xcode project once to resolve Sparkle." >&2
+  echo "Cannot select Sparkle generate_keys. Set SPARKLE_GENERATE_KEYS to a single executable path." >&2
   exit 69
 fi
 if ! public_key=$("${GENERATE_KEYS}" --account "${SPARKLE_KEY_ACCOUNT}" -p); then

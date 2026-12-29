@@ -124,7 +124,7 @@ public actor PingScopeIOSNotificationEngine {
     private var hostByID: [UUID: HostConfig]
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
-    // A grant alone is not evidence of an ongoing outage. Consume this
+    // A prompt or settings timeout can outlast an outage. Consume this
     // transition only on the next measurement if the host is still down.
     private var downWhileAwaitingConsent = Set<UUID>()
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
@@ -233,7 +233,7 @@ public actor PingScopeIOSNotificationEngine {
             downWhileAwaitingConsent.remove(result.hostID)
         }
         guard authorized else {
-            if cachedAuthorization == .notDetermined, currentStatus == .down, previousStatus != .down,
+            if cachedAuthorization?.needsConsentCheck == true, currentStatus == .down, previousStatus != .down,
                decisionEngine.rules.alertTypes.contains(.hostDown) {
                 downWhileAwaitingConsent.insert(result.hostID)
             }
