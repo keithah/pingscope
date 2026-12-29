@@ -42,12 +42,17 @@ final class MacPowerActivityMonitorTests: XCTestCase {
     @MainActor
     func testInitialScreenLockProviderSeedsBackgroundVisibility() {
         var reported: [CadenceInputs] = []
+        var lockReads = 0
+        var sleepReads = 0
         let monitor = MacPowerActivityMonitor(
-            screenLockedProvider: { true },
-            screenAsleepProvider: { false }
+            screenLockedProvider: { lockReads += 1; return true },
+            screenAsleepProvider: { sleepReads += 1; return false }
         ) { reported.append($0) }
         monitor.start()
+        monitor.start()
 
+        XCTAssertEqual(lockReads, 1)
+        XCTAssertEqual(sleepReads, 1)
         XCTAssertEqual(reported.first?.visibility, .background)
         monitor.stop()
     }

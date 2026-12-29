@@ -112,14 +112,10 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
     }
 
     func show(relativeTo anchorView: NSView) {
-        // Never orphan a previously shown popover (e.g. status-item popover
-        // open, then overlay graph click calls show() directly).
-        // An explicit show request replaces the prior presentation, including
-        // a detached window, so the controller owns only one presentation.
+        // An explicit show replaces the custom window supplied by detachableWindow(for:).
         replacementDetachedWindow?.close()
         replacementDetachedWindow = nil
-        // A detached popover belongs to the user: bring its window forward
-        // rather than closing it and replacing it with a fresh attached one.
+        // AppKit's own detached popover still owns its window. Bring it forward.
         if let popover, popover.isDetached, popover.isShown,
            let detachedWindow = popover.contentViewController?.view.window {
             system.activate()
