@@ -25,6 +25,7 @@ TEMPLATE = """<!DOCTYPE html>
     main {{ max-width: 820px; margin: 0 auto; padding: 56px 24px 72px; }}
     h1 {{ font-size: 2rem; margin: 0 0 28px; }}
     p {{ margin: 0 0 18px; }}
+    code {{ overflow-wrap: anywhere; }}
     a {{ color: #2563eb; }}
     footer {{ margin-top: 40px; font-size: 0.9rem; color: #5b6470; }}
     @media (prefers-color-scheme: dark) {{
@@ -48,11 +49,16 @@ TEMPLATE = """<!DOCTYPE html>
 def render_inline(text: str) -> str:
     parts: list[str] = []
     last = 0
-    for match in re.finditer(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", text):
+    tokens = r"`(?P<code>[^`]+)`|\[(?P<label>[^\]]+)\]\((?P<url>https?://[^)\s]+)\)"
+    for match in re.finditer(tokens, text):
         parts.append(html.escape(text[last:match.start()], quote=False))
-        label = html.escape(match.group(1), quote=False)
-        url = html.escape(match.group(2), quote=True)
-        parts.append(f'<a href="{url}">{label}</a>')
+        if match["code"] is not None:
+            code = html.escape(match["code"], quote=False)
+            parts.append(f"<code>{code}</code>")
+        else:
+            label = html.escape(match["label"], quote=False)
+            url = html.escape(match["url"], quote=True)
+            parts.append(f'<a href="{url}">{label}</a>')
         last = match.end()
     parts.append(html.escape(text[last:], quote=False))
     return "".join(parts)

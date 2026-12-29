@@ -881,6 +881,11 @@ final class BuildGraphOptimizationTests: XCTestCase {
             encoding: .utf8
         )
         XCTAssertTrue(site.contains("href=\"privacy.html\""))
+        let privacy = try String(
+            contentsOf: root.appendingPathComponent("deploy/site/privacy.html"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(privacy.contains("<code>~/Library/Caches/PingScope/pingscope-debug.log</code>"))
     }
 
     func testReleaseChecksExistingSparkleKeyBeforeNotarization() throws {
