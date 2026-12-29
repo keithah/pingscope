@@ -223,7 +223,7 @@ private struct CopyableAddressModifier: ViewModifier {
         }
         .help("Click to copy \"\(address)\". Right-click to copy or open it.")
         .accessibilityLabel("Address \(address)")
-        .accessibilityHint("Double tap to copy. Use the context menu to open it.")
+        .accessibilityHint("Copies the address. Use the context menu to open it.")
     }
 }
 
@@ -231,7 +231,12 @@ extension View {
     /// Makes this view copy `address` to the clipboard on click, with a
     /// right-click fallback to also open it as a URL. A no-op when `address`
     /// is empty.
+    @ViewBuilder
     func copyableAddress(_ address: String) -> some View {
-        modifier(CopyableAddressModifier(address: address))
+        if address.isEmpty {
+            self
+        } else {
+            modifier(CopyableAddressModifier(address: address))
+        }
     }
 }

@@ -6,10 +6,30 @@ final class SoftwareUpdateControllerTests: XCTestCase {
     private let validFeed = "https://updates.example.org/appcast.xml"
 
     @MainActor
-    func testUnconfiguredControllerCannotCheckForUpdatesAndIgnoresOnlyWhenUnavailable() {
+    func testUnconfiguredControllerRecordsTheRequestWithoutStartingAnUpdate() {
         let controller = SoftwareUpdateController(bundle: Bundle(for: SoftwareUpdateControllerTests.self))
         XCTAssertFalse(controller.isAvailable)
         XCTAssertFalse(controller.canCheckForUpdates)
+        XCTAssertNil(controller.lastCheckRequestedAt)
+        controller.checkForUpdates()
+        XCTAssertNotNil(controller.lastCheckRequestedAt)
+        XCTAssertFalse(controller.canCheckForUpdates)
+        #if canImport(Sparkle) && !APPSTORE
+        XCTAssertEqual(controller.statusMessage, "Software update feed is not configured for this build.")
+        #elseif !APPSTORE
+        XCTAssertEqual(controller.statusMessage, "Update checks are unavailable in this build.")
+        #endif
+    }
+
+    func testDeveloperIDPlistHasAUsableSparkleFeedAndPublicKey() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("Configuration/Info.plist"))
+        let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertTrue(SoftwareUpdateController.isConfigured(
+            feedURL: info["SUFeedURL"] as? String, publicKey: info["SUPublicEDKey"] as? String
+        ))
     }
 
     func testValidHTTPSFeedAndThirtyTwoByteKeyAreConfigured() {

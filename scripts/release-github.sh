@@ -208,7 +208,7 @@ if [[ -z "${GENERATE_KEYS}" ]]; then
   exit 69
 fi
 if ! public_key=$("${GENERATE_KEYS}" --account "${SPARKLE_KEY_ACCOUNT}" -p); then
-  echo "Cannot read the Sparkle key for ${SPARKLE_KEY_ACCOUNT}. Unlock the signing keychain or restore the original key." >&2
+  echo "Cannot read the Sparkle key for ${SPARKLE_KEY_ACCOUNT}. Unlock the signing keychain or restore the backup for this account." >&2
   exit 65
 fi
 if ! expected_key=$(plutil -extract SUPublicEDKey raw "${SCRIPT_DIR}/../Configuration/Info.plist") ||

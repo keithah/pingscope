@@ -1071,6 +1071,15 @@ final class BuildGraphOptimizationTests: XCTestCase {
         let release = try currentReleaseVersion()
         XCTAssertFalse(release.marketing.isEmpty)
         XCTAssertFalse(release.build.isEmpty)
+        let tools = try repositoryRoot().appendingPathComponent("scripts/lib/sparkle-tools.sh")
+        let cutoff = try runShellCommand(
+            executable: URL(fileURLWithPath: "/bin/bash"),
+            arguments: ["-c", #". "$1" && printf '%s' "$SPARKLE_FIRST_BUILD_WITH_CURRENT_KEY""#, "sparkle-cutoff", tools.path],
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+        XCTAssertEqual(cutoff.status, 0, cutoff.output)
+        let firstBuild = try XCTUnwrap(Int(cutoff.output.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(Int(release.build)), firstBuild)
     }
 
     func testBatteryAwareLifecycleWiringSeedsInitialStateAndSerializesUpdates() throws {
