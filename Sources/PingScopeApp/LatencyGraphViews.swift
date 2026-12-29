@@ -338,7 +338,11 @@ struct MultiHostLatencyGraph: View {
                 }
                 .font(.system(size: 9, weight: hostSeries.isPrimary ? .semibold : .regular))
                 .foregroundStyle(.secondary)
-                .copyableAddress(hostSeries.host.address)
+                .copyableAddress(
+                    hostSeries.host.address,
+                    label: "\(hostSeries.host.displayName), address \(hostSeries.host.address)"
+                )
+                .background(OverlayLegendAddress(address: hostSeries.host.address))
             }
         }
     }

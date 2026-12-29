@@ -200,7 +200,7 @@ struct StatusPopoverView: View {
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .copyableAddress(presentation.primaryHost?.address ?? "")
+                            .copyableAddress(presentation.primaryHost?.address ?? "", label: endpointCaption)
                     }
                     Spacer(minLength: 8)
                     latencyStatusBadge
@@ -257,7 +257,7 @@ struct StatusPopoverView: View {
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .copyableAddress(presentation.primaryHost?.address ?? "")
+                    .copyableAddress(presentation.primaryHost?.address ?? "", label: endpointCaption)
                 statRow(["Min", "Avg", "Max"], [
                     latency(presentation.displayPresentation.primaryStats.minimumMilliseconds),
                     latency(presentation.displayPresentation.primaryStats.averageMilliseconds),

@@ -30,7 +30,7 @@ struct AllHostStatusRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .copyableAddress(hostAddress)
+                    .copyableAddress(hostAddress, label: summary.endpoint)
             }
             Spacer(minLength: 8)
             LatencySparkline(graphData: graphData, color: sparklineColor)
@@ -51,13 +51,9 @@ struct AllHostStatusRow: View {
         .help(summary.accessibilityLabel)
     }
 
-    /// The summary only carries a formatted "METHOD address" endpoint string;
-    /// prefer the series' raw host address and fall back to the last token.
-    private var hostAddress: String {
-        graphSeries?.host.address
-            ?? summary.endpoint.split(separator: " ").last.map(String.init)
-            ?? ""
-    }
+    // Formatted endpoints can include a port or an IPv6 literal. Disabled
+    // hosts have no graph series but still carry the original address.
+    var hostAddress: String { graphSeries?.host.address ?? summary.address }
 
     private var sparklineColor: Color {
         identityColor

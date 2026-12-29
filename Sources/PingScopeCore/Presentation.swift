@@ -48,6 +48,7 @@ public struct HostStatusSummary: Equatable, Sendable {
     public var id: UUID
     public var name: String
     public var endpoint: String
+    public var address: String
     public var statusText: String
     public var latencyText: String
     public var color: StatusColor
@@ -58,6 +59,7 @@ public struct HostStatusSummary: Equatable, Sendable {
         id: UUID,
         name: String,
         endpoint: String,
+        address: String = "",
         statusText: String,
         latencyText: String,
         color: StatusColor,
@@ -67,6 +69,7 @@ public struct HostStatusSummary: Equatable, Sendable {
         self.id = id
         self.name = name
         self.endpoint = endpoint
+        self.address = address
         self.statusText = statusText
         self.latencyText = latencyText
         self.color = color
@@ -301,6 +304,7 @@ public struct DisplayStatePresenter: Sendable {
                 id: host.id,
                 name: host.displayName,
                 endpoint: endpoint,
+                address: host.address,
                 statusText: statusText,
                 latencyText: latencyText,
                 color: color(for: status),

@@ -2,7 +2,39 @@ import AppKit
 import PingScopeCore
 import SwiftUI
 
+/// Expose the SwiftUI legend button's actual bounds to the AppKit overlay.
+/// The marker does not handle clicks or affect the legend's layout.
+struct OverlayLegendAddress: NSViewRepresentable {
+    let address: String
+
+    final class Marker: NSView {
+        var address = ""
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            (window as? OverlayWindow)?.legendMarkers.add(self)
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+
+    func updateNSView(_ view: Marker, context: Context) {
+        view.address = address
+    }
+}
+
 final class OverlayWindow: NSPanel {
+    fileprivate let legendMarkers = NSHashTable<OverlayLegendAddress.Marker>.weakObjects()
+
+    func legendAddress(at point: NSPoint) -> String? {
+        legendMarkers.allObjects.first { marker in
+            marker.window === self && !marker.isHiddenOrHasHiddenAncestor && !marker.address.isEmpty
+                && marker.bounds.intersection(marker.visibleRect).contains(marker.convert(point, from: nil))
+        }?.address
+    }
+
     /// Pointer travel before a press becomes a drag rather than a click.
     static let dragThreshold: CGFloat = 4
 
@@ -244,19 +276,23 @@ final class OverlayContainerView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        contextMenu()
+        contextMenu(for: event)
     }
 
     private func showContextMenu(with event: NSEvent) {
-        NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
+        NSMenu.popUpContextMenu(contextMenu(for: event), with: event, for: self)
     }
 
-    private func contextMenu() -> NSMenu {
+    private func contextMenu(for event: NSEvent) -> NSMenu {
         let menu = NSMenu()
-        let address = primaryAddress()
-        if !address.isEmpty, !showsAllHosts() {
-            menu.addItem(NSMenuItem(title: "Copy \(address)", action: #selector(copyAddress), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "Open \(address)", action: #selector(openAddress), keyEquivalent: ""))
+        let legendAddress = (window as? OverlayWindow)?.legendAddress(at: event.locationInWindow)
+        let address = showsAllHosts() ? legendAddress ?? "" : primaryAddress()
+        if !address.isEmpty {
+            // Keep the exact address displayed when the menu was opened.
+            menu.addItem(withTitle: "Copy \(address)", action: #selector(copyAddress(_:)), keyEquivalent: "")
+                .representedObject = address
+            menu.addItem(withTitle: "Open \(address)", action: #selector(openAddress(_:)), keyEquivalent: "")
+                .representedObject = address
             menu.addItem(.separator())
         }
         let compactTitle = isCompact() ? "Expanded Overlay" : "Compact Overlay"
@@ -317,14 +353,14 @@ final class OverlayContainerView: NSView {
         return button
     }
 
-    @objc private func copyAddress() {
-        DebugLog.write("overlay context copy address fired")
-        PingScopeAddressActions.copyToClipboard(primaryAddress())
+    @objc private func copyAddress(_ item: NSMenuItem) {
+        guard let address = item.representedObject as? String else { return }
+        PingScopeAddressActions.copyToClipboard(address)
     }
 
-    @objc private func openAddress() {
-        DebugLog.write("overlay context open address fired")
-        PingScopeAddressActions.open(primaryAddress())
+    @objc private func openAddress(_ item: NSMenuItem) {
+        guard let address = item.representedObject as? String else { return }
+        PingScopeAddressActions.open(address)
     }
 
     @objc private func toggleCompact() {
@@ -367,7 +403,7 @@ final class OverlayContainerView: NSView {
 extension OverlayContainerView: OverlayContextMenuPresenting {
     func presentOverlayContextMenu(with event: NSEvent) {
         DebugLog.write("overlay context menu requested")
-        NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
+        NSMenu.popUpContextMenu(contextMenu(for: event), with: event, for: self)
     }
 }
 
@@ -390,8 +426,12 @@ final class OverlayGraphClickView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard capturesClicks() else { return nil }
-        return super.hitTest(point)
+        guard capturesClicks(), let hit = super.hitTest(point) else { return nil }
+        if let overlay = window as? OverlayWindow, let superview,
+           overlay.legendAddress(at: superview.convert(point, to: nil)) != nil {
+            return nil
+        }
+        return hit
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {

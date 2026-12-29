@@ -2274,6 +2274,26 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         )
     }
 
+    func testHistoryLocationRefreshRetainsLastFixUntilANewStationaryFixArrives() {
+        let store = PingScopeIOSHistoryLocationSnapshotStore()
+        let refresh = Date()
+        let start = refresh.addingTimeInterval(-240)
+        let first = PingScopeIOSHistoryLocationFixCandidate(latitude: 10, longitude: 20, timestamp: start)
+        store.markLocationUpdatesSessionStarted(start)
+        XCTAssertTrue(store.acceptLocationCandidates([first], sessionStartedAt: start))
+
+        store.markLocationUpdatesSessionStarted(refresh)
+        let cached = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 10, longitude: 20, timestamp: refresh.addingTimeInterval(-60)
+        )
+        XCTAssertFalse(store.acceptLocationCandidates([cached], sessionStartedAt: refresh))
+        XCTAssertEqual(store.snapshot().fixTimestamp, start)
+        let fresh = PingScopeIOSHistoryLocationFixCandidate(latitude: 10, longitude: 20, timestamp: refresh)
+        XCTAssertFalse(store.acceptLocationCandidates([fresh], sessionStartedAt: start))
+        XCTAssertTrue(store.acceptLocationCandidates([fresh], sessionStartedAt: refresh))
+        XCTAssertEqual(store.snapshot().fixTimestamp, refresh)
+    }
+
     func testHistoryLocationStateMachineRefreshesStationaryFixBeforeItExpires() {
         var machine = PingScopeIOSHistoryLocationStateMachine(authorization: .whenInUse)
         _ = machine.handle(.setState(keepAliveEnabled: false, taggingEnabled: true, monitoringActive: true))

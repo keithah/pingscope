@@ -230,8 +230,9 @@ public actor PingScopeIOSNotificationEngine {
             currentStatus: currentStatus
         )
 
-        if let internetLoss = internetLossDecision(at: result.timestamp) {
-            if isSchedulingInternetLoss { return }
+        // Coalesce the outage request only. Another host can cross its own
+        // threshold while the first request is suspended and may still fail.
+        if !isSchedulingInternetLoss, let internetLoss = internetLossDecision(at: result.timestamp) {
             isSchedulingInternetLoss = true
             let delivered = await schedule(internetLoss)
             isSchedulingInternetLoss = false

@@ -85,6 +85,25 @@ final class LatencyGraphPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testDisabledHostWithPortKeepsTheBareIPv6AddressForCopying() {
+        let host = HostConfig(
+            displayName: "Disabled TCP host", address: "2001:db8::1", method: .tcp, port: 443, isEnabled: false
+        )
+        let snapshot = RuntimeSnapshot(hosts: [host], primaryHostID: host.id, healthByHost: [:], samplesByHost: [:])
+        let presentation = PingScopeDisplayPresentation(
+            snapshot: snapshot,
+            selectedRange: .oneMinute,
+            visibleHistorySamples: [],
+            includesAllHosts: true,
+            presenter: DisplayStatePresenter(),
+            now: Date()
+        )
+        let summary = presentation.hostStatusSummaries[0]
+        XCTAssertTrue(summary.endpoint.hasSuffix(":443"))
+        XCTAssertEqual(AllHostStatusRow(summary: summary, graphSeries: nil).hostAddress, host.address)
+    }
+
+    @MainActor
     func testDisabledCustomColorReachesAllHostStatusRowWithoutGraphSeries() {
         let custom = HostDisplayColor(red: 0.75, green: 0.15, blue: 0.65)
         let host = HostConfig(

@@ -222,18 +222,17 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
                 manager.allowsBackgroundLocationUpdates = isEnabled
                 manager.showsBackgroundLocationIndicator = isEnabled
             case .startUpdatingLocation:
-                let startsNewSession = snapshotStore.currentLocationUpdatesSessionStarted() == nil || endedUpdatesSession
-                if startsNewSession {
-                    snapshotStore.markLocationUpdatesSessionStarted(Date())
-                    prepareFreshFixForNewSession()
-                }
+                // Refreshes retain the last fix, but only a new callback may
+                // restore distance filtering after the restart.
+                snapshotStore.markLocationUpdatesSessionStarted(Date())
+                prepareFreshFix()
                 isRunning = true
                 manager.startUpdatingLocation()
             case .startMonitoringSignificantLocationChanges:
                 let startsNewSession = snapshotStore.currentLocationUpdatesSessionStarted() == nil || endedUpdatesSession
                 if startsNewSession {
                     snapshotStore.markLocationUpdatesSessionStarted(Date())
-                    prepareFreshFixForNewSession()
+                    prepareFreshFix()
                 }
                 isRunning = true
                 manager.startMonitoringSignificantLocationChanges()
@@ -265,17 +264,11 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
         }
     }
 
-    private func prepareFreshFixForNewSession() {
-        // A new session clears the stored fix; with the normal distance filter
-        // Core Location may deliver nothing while stationary. Start the new
-        // session with no distance filter so the first current fix arrives,
-        // then restore the configured filter after accepting that fix.
-        if manager.distanceFilter != kCLDistanceFilterNone {
-            manager.distanceFilter = kCLDistanceFilterNone
-            restoreDistanceFilterAfterFreshFix = true
-        } else {
-            restoreDistanceFilterAfterFreshFix = false
-        }
+    private func prepareFreshFix() {
+        // A stationary device may not cross the distance threshold. Keep
+        // waiting for a valid fix even if another refresh restarts the stream.
+        manager.distanceFilter = kCLDistanceFilterNone
+        restoreDistanceFilterAfterFreshFix = configuredDistanceFilter != kCLDistanceFilterNone
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {

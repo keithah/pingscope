@@ -595,22 +595,13 @@ public enum CloudSyncConflictResolver {
         local: CloudSyncHostVersion,
         remote: CloudSyncHostVersion
     ) -> CloudSyncHostVersion {
-        let ceiling = Date().addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew)
-        let localFitsCeiling = local.originalModifiedAt <= ceiling
-        let remoteFitsCeiling = remote.originalModifiedAt <= ceiling
-        if localFitsCeiling, remoteFitsCeiling {
-            // Both originals are orderable under the same current clock
-            // ceiling; compare them directly so delivery time cannot invert
-            // an older edit that fits under the ceiling.
-            return remote.originalModifiedAt > local.originalModifiedAt ? remote : local
-        }
         let localWasClamped = local.originalModifiedAt != local.modifiedAt
         let remoteWasClamped = remote.originalModifiedAt != remote.modifiedAt
         if localWasClamped, remoteWasClamped {
             return remote.originalModifiedAt > local.originalModifiedAt ? remote : local
         }
-        // If only one side is still over-limit, compare bounded effective
-        // stamps so a far-future value cannot block normal edits indefinitely.
+        // A repaired wire time stays bounded even after the skew window
+        // advances. Only two repaired versions need their original ordering.
         return remote.modifiedAt > local.modifiedAt ? remote : local
     }
 }

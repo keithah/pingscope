@@ -153,18 +153,17 @@ struct PingScopeStatusPill: View {
 /// opening it as an http:// URL for hosts like a router's admin page.
 enum PingScopeAddressActions {
     @discardableResult
-    static func copyToClipboard(_ address: String) -> Bool {
+    static func copyToClipboard(_ address: String, to pasteboard: NSPasteboard = .general) -> Bool {
         guard !address.isEmpty else { return false }
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         let didCopy = pasteboard.setString(address, forType: .string)
         DebugLog.write("address copy succeeded=\(didCopy)")
         return didCopy
     }
 
-    static func open(_ address: String) {
+    static func open(_ address: String, using openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }) {
         guard let url = HostAddress(address).httpURL else { return }
-        NSWorkspace.shared.open(url)
+        openURL(url)
     }
 }
 
@@ -172,13 +171,17 @@ extension Text {
     /// Renders an endpoint caption like "ICMP · 1.1.1.1" underlining only the
     /// address portion — the copyable part — never the protocol prefix.
     static func endpointCaption(_ caption: String, underliningAddress address: String) -> Text {
-        guard !address.isEmpty, caption.hasSuffix(address) else { return Text(caption) }
-        return Text(caption.dropLast(address.count)) + Text(address).underline()
+        guard !address.isEmpty, let range = caption.range(of: " " + address, options: .backwards) else {
+            return Text(caption)
+        }
+        let start = caption.index(after: range.lowerBound)
+        return Text(caption[..<start]) + Text(address).underline() + Text(caption[range.upperBound...])
     }
 }
 
 private struct CopyableAddressModifier: ViewModifier {
     let address: String
+    let label: String
     @State private var copiedFeedbackGeneration = 0
     @State private var showsCopiedFeedback = false
 
@@ -222,7 +225,7 @@ private struct CopyableAddressModifier: ViewModifier {
             }
         }
         .help("Click to copy \"\(address)\". Right-click to copy or open it.")
-        .accessibilityLabel("Address \(address)")
+        .accessibilityLabel(label)
         .accessibilityHint("Copies the address. Use the context menu to open it.")
     }
 }
@@ -232,11 +235,11 @@ extension View {
     /// right-click fallback to also open it as a URL. A no-op when `address`
     /// is empty.
     @ViewBuilder
-    func copyableAddress(_ address: String) -> some View {
+    func copyableAddress(_ address: String, label: String? = nil) -> some View {
         if address.isEmpty {
             self
         } else {
-            modifier(CopyableAddressModifier(address: address))
+            modifier(CopyableAddressModifier(address: address, label: label ?? "Address \(address)"))
         }
     }
 }

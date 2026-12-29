@@ -16,11 +16,19 @@ final class OverlayWindowDragTests: XCTestCase {
     private let graphPoint = NSPoint(x: 150, y: 40)
     private let contentPoint = NSPoint(x: 100, y: 115)
 
-    private func makeOverlay(_ spy: Spy) -> OverlayWindow {
+    private func makeOverlay(_ spy: Spy, legendAddress: String? = nil) -> OverlayWindow {
         let window = OverlayWindow(contentRect: NSRect(origin: NSPoint(x: 200, y: 300), size: contentSize))
         window.isReleasedWhenClosed = false
         window.contentView = OverlayContainerView(
-            rootView: Color.clear.contentShape(Rectangle()).onTapGesture { spy.contentTaps += 1 },
+            rootView: Color.clear.contentShape(Rectangle()).onTapGesture { spy.contentTaps += 1 }
+                .overlay(alignment: .bottom) {
+                    if let legendAddress {
+                        Button("Legend") { spy.contentTaps += 1 }
+                            .buttonStyle(.plain)
+                            .background(OverlayLegendAddress(address: legendAddress))
+                            .padding(.bottom, 32)
+                    }
+                },
             isCompact: { false },
             hostOptions: { [] },
             onToggleCompact: {},
@@ -29,8 +37,8 @@ final class OverlayWindowDragTests: XCTestCase {
             onClose: {},
             onSelectHost: { _ in },
             onSelectAllHosts: {},
-            showsAllHosts: { false },
-            showsLegend: { false },
+            showsAllHosts: { legendAddress != nil },
+            showsLegend: { legendAddress != nil },
             onToggleLegend: {}
         )
         window.setFrameOrigin(NSPoint(x: 200, y: 300))
@@ -71,6 +79,42 @@ final class OverlayWindowDragTests: XCTestCase {
             send(.leftMouseDragged)
         }
         send(.leftMouseUp)
+    }
+
+    func testLegendReceivesClicksAndItsMenuTargetsTheSelectedAddress() throws {
+        let spy = Spy()
+        let address = "2001:db8::1"
+        let window = makeOverlay(spy, legendAddress: address)
+        defer { window.close() }
+
+        XCTAssertEqual(window.legendAddress(at: graphPoint), address)
+        XCTAssertNil(window.legendAddress(at: contentPoint))
+        press(at: graphPoint, in: window, movingBy: [])
+        XCTAssertEqual(spy.contentTaps, 1)
+        XCTAssertEqual(spy.graphClicks, 0)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: graphPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        let menu = try XCTUnwrap(window.contentView?.menu(for: event))
+        XCTAssertEqual(menu.items.prefix(2).compactMap { $0.representedObject as? String }, [address, address])
+        press(at: NSPoint(x: 55, y: graphPoint.y), in: window, movingBy: [])
+        XCTAssertEqual(spy.graphClicks, 1)
+    }
+
+    func testAddressActionsCopyOnlyTheHostAndOpenAnIPv6URL() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let address = "2001:db8::1"
+        XCTAssertTrue(PingScopeAddressActions.copyToClipboard(address, to: pasteboard))
+        XCTAssertFalse(PingScopeAddressActions.copyToClipboard("", to: pasteboard))
+        XCTAssertEqual(pasteboard.string(forType: .string), address)
+
+        var opened: [URL] = []
+        PingScopeAddressActions.open("") { opened.append($0) }
+        PingScopeAddressActions.open(address) { opened.append($0) }
+        XCTAssertEqual(opened.map(\.absoluteString), ["http://[2001:db8::1]"])
     }
 
     func testDraggingTheGraphAreaMovesTheOverlayWithThePointer() {

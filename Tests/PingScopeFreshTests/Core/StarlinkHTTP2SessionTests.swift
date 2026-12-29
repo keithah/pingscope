@@ -300,6 +300,13 @@ private final class ScriptedHTTP2Server: @unchecked Sendable {
     private func serve() {
         let client = accept(listenFD, nil, nil)
         guard client >= 0 else { return }
+        // The client can reject an oversized frame before the server finishes
+        // writing. Return EPIPE to writeAll instead of terminating XCTest.
+        var enabled: Int32 = 1
+        guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            close(client)
+            return
+        }
         var buffer = [UInt8](repeating: 0, count: 65_536)
         // Consume the client's request bytes before acting so behaviors are
         // ordered after the request, not racing it.

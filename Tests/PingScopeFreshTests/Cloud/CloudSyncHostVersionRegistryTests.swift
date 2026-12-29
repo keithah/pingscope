@@ -902,6 +902,23 @@ final class CloudSyncHostVersionRegistryTests: XCTestCase {
         }
     }
 
+    func testMixedClampedAndValidVersionsKeepTheEffectiveOrdering() {
+        let host = localHost()
+        // Once enough time passes, the rejected wire time fits the current
+        // skew window. It must not regain priority over a later valid edit.
+        let received = Date().addingTimeInterval(-25 * 3_600)
+        let repaired = CloudSyncHostVersion(
+            config: host,
+            modifiedAt: received,
+            originalModifiedAt: received.addingTimeInterval(48 * 3_600)
+        )
+        let valid = CloudSyncHostVersion(config: host, modifiedAt: received.addingTimeInterval(25 * 3_600))
+        XCTAssertEqual(CloudSyncConflictResolver.resolve(local: repaired, remote: valid), valid)
+        XCTAssertEqual(CloudSyncConflictResolver.resolve(local: valid, remote: repaired), valid)
+        let older = CloudSyncHostVersion(config: host, modifiedAt: received.addingTimeInterval(-1))
+        XCTAssertEqual(CloudSyncConflictResolver.resolve(local: repaired, remote: older), repaired)
+    }
+
     func testConflictResolverOrdersTwoClampedVersionsByOriginalTimestamps() {
         let host = localHost()
         let base = Date(timeIntervalSince1970: 5_000)

@@ -870,6 +870,44 @@ final class IOSNotificationEngineTests: XCTestCase {
         )
     }
 
+    func testConcurrentOutageDoesNotDiscardAnotherHostTransition() async {
+        let center = ControlledIOSNotificationCenter(authorization: .authorized)
+        let a = makeHost(name: "First")
+        let b = makeHost(name: "Second")
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .seconds(60), alertTypes: [.internetLoss, .hostDown]),
+            hosts: [a, b],
+            includesAllHosts: true
+        )
+        let start = Date(timeIntervalSince1970: 3_000)
+        // B has a failed probe but has not crossed its host-down threshold yet.
+        await engine.ingest(failure(host: b, at: start), previousStatus: .healthy, currentStatus: .degraded)
+        await center.armBlockingFailure()
+        let result = failure(host: a, at: start.addingTimeInterval(1))
+        let first = Task {
+            await engine.ingest(result, previousStatus: .healthy, currentStatus: .down)
+        }
+        guard await center.waitForScheduleAttemptCount(1) else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("The internet-loss request never started")
+        }
+        await center.setFailSchedules(false)
+        await engine.ingest(
+            failure(host: b, at: start.addingTimeInterval(2)),
+            previousStatus: .degraded,
+            currentStatus: .down
+        )
+        await center.releaseSchedule()
+        await first.value
+
+        let requests = await center.recordedRequests()
+        XCTAssertEqual(requests.map(\.title).sorted(), ["First is down", "Second is down"])
+        let attempts = await center.attemptedRequestTitlesSnapshot()
+        XCTAssertEqual(attempts.filter { $0 == "Internet connection lost" }.count, 1)
+    }
+
     func testFailedInternetLossScheduleFallsThroughToHostDownCandidate() async throws {
         let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)
         let measurable = makeHost(id: UUID(), name: "Measurable")
