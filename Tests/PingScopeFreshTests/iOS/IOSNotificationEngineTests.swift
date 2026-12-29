@@ -105,6 +105,26 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(requests.map(\.title), ["Test Host is down", "Test Host recovered"])
     }
 
+    func testUnansweredSettingsLookupReturnsUnknownAndNextLookupCanRecover() async {
+        let unavailable = await PingScopeIOSNotificationAuthorization.lookup(timeout: .milliseconds(20)) { _ in }
+        XCTAssertEqual(unavailable, .unknown)
+        let granted = await PingScopeIOSNotificationAuthorization.lookup { reply in reply(.authorized) }
+        XCTAssertEqual(granted, .authorized)
+    }
+
+    func testCancelledSettingsLookupDoesNotWaitForSystemReply() async {
+        let started = AsyncFirstResult<Bool>()
+        let lookup = Task {
+            await PingScopeIOSNotificationAuthorization.lookup(timeout: .seconds(30)) { _ in
+                Task { await started.finish(true) }
+            }
+        }
+        _ = try? await started.value()
+        lookup.cancel()
+        let status = await lookup.value
+        XCTAssertEqual(status, .unknown)
+    }
+
     func testAuthorizationRequestIsForwardedOnlyWhileNotDetermined() async {
         let undecidedCenter = RecordingIOSNotificationCenter(
             authorization: .notDetermined,

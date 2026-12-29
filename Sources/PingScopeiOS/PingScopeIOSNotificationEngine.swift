@@ -12,6 +12,23 @@ public enum PingScopeIOSNotificationAuthorization: Equatable, Sendable {
     var permitsScheduling: Bool {
         self == .authorized || self == .provisional
     }
+
+    /// Reading notification settings runs before monitoring can start. If the
+    /// system never calls back, leave alerts disabled until the next refresh.
+    public static func lookup(
+        timeout: Duration = .seconds(1),
+        register: @escaping @Sendable (@escaping @Sendable (Self) -> Void) -> Void
+    ) async -> Self {
+        let outcome = await TimeoutRace.run(timeout, joinTimeout: .zero) {
+            let result = AsyncFirstResult<Self>()
+            register { status in
+                Task { await result.finish(status) }
+            }
+            return try await result.value()
+        }
+        guard case let .success(status) = outcome else { return .unknown }
+        return status
+    }
 }
 
 private let notificationLogger = Logger(

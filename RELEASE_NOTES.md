@@ -17,6 +17,7 @@
 ## iPhone
 
 - Keep stopped sessions stopped after relaunch and show inactive hosts as idle.
+- Monitoring can start even if iOS takes too long to return notification settings or you're still deciding whether to allow alerts.
 - Improved widget refreshes, notification delivery and Live Activity updates when monitoring changes.
 
 ## Release

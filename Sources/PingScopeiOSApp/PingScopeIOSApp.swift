@@ -30,17 +30,16 @@ private final class PingScopeIOSUserNotificationCenter: NSObject, PingScopeIOSNo
     }
 
     func authorizationStatus() async -> PingScopeIOSNotificationAuthorization {
-        switch await center.notificationSettings().authorizationStatus {
-        case .authorized:
-            .authorized
-        case .provisional, .ephemeral:
-            .provisional
-        case .notDetermined:
-            .notDetermined
-        case .denied:
-            .denied
-        @unknown default:
-            .unknown
+        await PingScopeIOSNotificationAuthorization.lookup { [center] reply in
+            center.getNotificationSettings { settings in
+                switch settings.authorizationStatus {
+                case .authorized: reply(.authorized)
+                case .provisional, .ephemeral: reply(.provisional)
+                case .notDetermined: reply(.notDetermined)
+                case .denied: reply(.denied)
+                @unknown default: reply(.unknown)
+                }
+            }
         }
     }
 
@@ -343,6 +342,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
     @Published private(set) var liveActivityPreferences: PingScopeIOSLiveActivityPreferences
     @Published private(set) var notificationAuthorization: PingScopeIOSNotificationAuthorization = .unknown
+    private var notificationPromptInFlight = false
     @Published private(set) var hasConfiguredWidget = false
     @Published private(set) var diagnosticsLogText = ""
     @Published private var diagnosticsSharePayload: HistorySharePayload?
@@ -2070,11 +2070,18 @@ private final class PingScopeIOSAppModel: ObservableObject {
             hosts: monitoredHosts,
             includesAllHosts: hostScope == .allHosts
         )
-        if requestAuthorization {
+        notificationAuthorization = await notificationEngine.refreshAuthorization()
+        guard requestAuthorization, notificationAuthorization == .notDetermined,
+              !notificationPromptInFlight else { return }
+
+        // The permission sheet can stay open indefinitely. Keep it off the
+        // serialized queue shared by Start, Stop and switching hosts.
+        notificationPromptInFlight = true
+        Task { @MainActor [weak self, notificationEngine] in
             _ = await notificationEngine.requestAuthorizationIfNeeded()
-            notificationAuthorization = await notificationEngine.refreshAuthorization()
-        } else {
-            notificationAuthorization = await notificationEngine.refreshAuthorization()
+            let status = await notificationEngine.refreshAuthorization()
+            self?.notificationAuthorization = status
+            self?.notificationPromptInFlight = false
         }
     }
 
