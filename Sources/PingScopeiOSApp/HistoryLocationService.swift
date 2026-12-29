@@ -37,7 +37,9 @@ final class HistoryLocationService {
             // Core Location may synchronously wait on locationd here. Keep that
             // XPC wait off the main actor so scene creation cannot hit the watchdog.
             let status = await Task.detached {
-                CLLocationManager.authorizationStatus()
+                // This manager only reads the initial status. The controller
+                // owns the main-thread manager that receives delegate events.
+                CLLocationManager().authorizationStatus
             }.value
             guard let self else { return }
             activationTask = nil
