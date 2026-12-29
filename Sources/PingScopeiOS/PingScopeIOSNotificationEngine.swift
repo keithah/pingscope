@@ -320,26 +320,9 @@ public actor PingScopeIOSNotificationEngine {
             appliedAuthorizationLookup = authorizationLookup
             retryAuthorizationAt = nil
             notificationLogger.error(
-                "Notification delivery failed category=\(Self.category(for: decision), privacy: .public) error=\(error.localizedDescription, privacy: .private)"
+                "Notification delivery failed category=\(decision.logCategory, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
             )
             return false
-        }
-    }
-
-    private static func category(for decision: AlertDecision) -> String {
-        switch decision {
-        case .hostDown: "hostDown"
-        case .recovered: "recovered"
-        case .internetLoss: "internetLoss"
-        case .localNetworkDown: "localNetworkDown"
-        case .ispPathDown: "ispPathDown"
-        case .upstreamDown: "upstreamDown"
-        case .remoteServiceDown: "remoteServiceDown"
-        case .pathDegraded: "pathDegraded"
-        case .pathRecovered: "pathRecovered"
-        case .highLatency: "highLatency"
-        case .networkChange: "networkChange"
-        case .networkStatus: "networkStatus"
         }
     }
 }

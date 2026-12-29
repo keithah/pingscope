@@ -239,6 +239,24 @@ public enum AlertDecision: Equatable, Sendable {
     case remoteServiceDown(hostIDs: [UUID])
     case pathDegraded(tier: NetworkTier)
     case pathRecovered
+
+    /// Safe for diagnostics, including decisions that carry gateway addresses.
+    public var logCategory: String {
+        switch self {
+        case .hostDown: "hostDown"
+        case .recovered: "recovered"
+        case .internetLoss: "internetLoss"
+        case .localNetworkDown: "localNetworkDown"
+        case .ispPathDown: "ispPathDown"
+        case .upstreamDown: "upstreamDown"
+        case .remoteServiceDown: "remoteServiceDown"
+        case .pathDegraded: "pathDegraded"
+        case .pathRecovered: "pathRecovered"
+        case .highLatency: "highLatency"
+        case .networkChange: "networkChange"
+        case .networkStatus: "networkStatus"
+        }
+    }
 }
 
 /// Cooldowns are enforced with monotonic elapsed time using the injected

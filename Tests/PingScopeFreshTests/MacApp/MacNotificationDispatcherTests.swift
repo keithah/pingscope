@@ -5,6 +5,110 @@ import PingScopeCore
 
 @MainActor
 final class MacNotificationDispatcherTests: XCTestCase {
+    func testStalledSettingsReadTimesOutWithoutPromptingAndCanRecover() async {
+        let center = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(
+            logger: nil, operations: center.operations, settingsTimeout: .milliseconds(100)
+        )
+        let gate = await center.holdNextPermissionRead()
+        let finished = XCTestExpectation(description: "stalled settings released")
+        let read = Task {
+            let result = await dispatcher.permissionState()
+            XCTAssertEqual(result, .unknown)
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 2)
+        await gate.finish(())
+        await read.value
+        let recovered = await dispatcher.permissionState()
+        let prompts = await center.requestCount
+        XCTAssertEqual(recovered, .authorized)
+        XCTAssertEqual(prompts, 0)
+    }
+
+    func testStalledSharedPromptReleasesDeliveryAndAllowsAnotherRequest() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(
+            logger: nil, operations: center.operations, requestTimeout: .milliseconds(300)
+        )
+        let finished = XCTestExpectation(description: "prompt and delivery released")
+        finished.expectedFulfillmentCount = 2
+        let request = Task {
+            let granted = await dispatcher.requestAuthorization()
+            XCTAssertFalse(granted)
+            finished.fulfill()
+        }
+        await waitUntil("first prompt started") { await center.requestCount == 1 }
+        let delivery = Task {
+            await dispatcher.deliver(.internetLoss, hosts: [])
+            finished.fulfill()
+        }
+        await waitUntil("waiting delivery checked permission") { await center.permissionReadCount >= 2 }
+        await fulfillment(of: [finished], timeout: 2)
+        await center.finishRequest(state: .notDetermined, returned: false)
+        await request.value
+        await delivery.value
+        let titles = await center.deliveredTitles
+        XCTAssertTrue(titles.isEmpty)
+
+        await center.resetPermission(to: .notDetermined)
+        let retry = Task { await dispatcher.requestAuthorization() }
+        await waitUntil("a new prompt can start") { await center.requestCount == 2 }
+        await center.finishRequest(state: .authorized, returned: true)
+        let granted = await retry.value
+        XCTAssertTrue(granted)
+    }
+
+    func testConfirmedGrantSurvivesUndecidedSettingsForWaitingDeliveryOnly() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+        let request = Task { await dispatcher.requestAuthorization() }
+        await waitUntil("explicit permission prompt") { await center.requestCount == 1 }
+        let delivery = Task { await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host]) }
+        await waitUntil("delivery checked the pending permission") { await center.permissionReadCount >= 2 }
+        await center.finishRequest(state: .notDetermined, returned: true)
+        let granted = await request.value
+        await delivery.value
+        XCTAssertTrue(granted)
+        await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+        let titles = await center.deliveredTitles
+        XCTAssertEqual(titles, ["Edge is down"])
+    }
+
+    func testDeliveryFailureLogsExcludeGatewaysAndErrorDetails() async {
+        let logged = XCTestExpectation(description: "both delivery failures were logged")
+        logged.expectedFulfillmentCount = 2
+        let operations = MacNotificationOperations(
+            permissionState: { .authorized },
+            requestAuthorization: { true },
+            add: { _ in throw NSError(domain: "fixture", code: 42, userInfo: [NSLocalizedDescriptionKey: "private-host"]) }
+        )
+        let dispatcher = MacNotificationDispatcher(
+            logger: { message in
+                XCTAssertFalse(message.contains("192.168."))
+                XCTAssertFalse(message.contains("private-host"))
+                logged.fulfill()
+            },
+            operations: operations
+        )
+        await dispatcher.deliver(.networkChange(previousGateway: "192.168.1.1", currentGateway: "192.168.2.1"), hosts: [])
+        let sent = await dispatcher.sendTestNotification()
+        XCTAssertFalse(sent)
+        await fulfillment(of: [logged], timeout: 1)
+    }
+
+    func testDuplicateHostIDsInNotificationInputKeepFirstName() async {
+        let center = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let host = HostConfig(displayName: "Edge", address: "1.1.1.1")
+        var duplicate = host
+        duplicate.displayName = "Duplicate"
+        await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host, duplicate])
+        let titles = await center.deliveredTitles
+        XCTAssertEqual(titles, ["Edge is down"])
+    }
+
     func testHostDownWaitsForAnAlreadyRequestedPermissionAndDeliversAfterGrant() async {
         let center = NotificationOperationProbe(state: .notDetermined)
         let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)

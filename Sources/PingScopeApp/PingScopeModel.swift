@@ -1241,8 +1241,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         notificationPermissionState = .requesting
         notificationRequestMessage = nil
         Task { @MainActor [weak self, notificationDispatcher] in
-            let granted = await notificationDispatcher.requestAuthorization()
-            let state = await notificationDispatcher.permissionState()
+            let state = await notificationDispatcher.requestAuthorizationState()
+            let granted = MacNotificationDispatcher.isAuthorized(state)
             self?.notificationPermissionState = state
             self?.notificationRequestMessage = granted ? "Permission allowed" : "Permission was not granted"
         }
