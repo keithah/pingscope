@@ -157,7 +157,7 @@ xcrun notarytool store-credentials "NotarytoolProfile" \
   --password "APP_SPECIFIC_PASSWORD"
 ```
 
-Sparkle uses the Keychain account `pingscope-ed25519`. The public key is already in the app plist; keep the private key in Keychain.
+Starting with 0.5.4 (build 99), Sparkle uses the Keychain account `pingscope-ed25519-v2`. The public key is in the app plist. Keep the private key in Keychain and maintain an encrypted backup. [Release instructions](deploy/README.md) cover the one-time manual update for older DMG installs.
 
 Prepare a signed, notarized DMG and Sparkle feed locally. Replace the example profile paths with the Developer ID profiles for the app and widget. The dry run submits the build to Apple for notarization and skips publishing to GitHub Releases and Pages.
 

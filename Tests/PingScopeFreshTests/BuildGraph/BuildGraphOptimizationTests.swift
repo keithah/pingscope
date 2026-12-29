@@ -844,11 +844,15 @@ final class BuildGraphOptimizationTests: XCTestCase {
             environment: environment
         )
         XCTAssertEqual(direct.status, 0, direct.output)
-        XCTAssertTrue((try String(contentsOf: log, encoding: .utf8)).contains("--account"))
+        let arguments = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertTrue(arguments.contains("--account pingscope-ed25519-v2 "), arguments)
+        XCTAssertTrue(arguments.contains("--informational-update-versions <99 "), arguments)
+        XCTAssertTrue(arguments.contains("--link https://keithah.github.io/pingscope/#download "), arguments)
 
         try? FileManager.default.removeItem(at: log)
         var env = environment
         env["SPARKLE_GENERATE_APPCAST"] = "generate_appcast"
+        env["SPARKLE_KEY_ACCOUNT"] = "test-account"
         let viaEnvironment = try runShellCommand(
             executable: root.appendingPathComponent("scripts/appcast.sh"),
             arguments: [
@@ -859,7 +863,48 @@ final class BuildGraphOptimizationTests: XCTestCase {
             environment: env
         )
         XCTAssertEqual(viaEnvironment.status, 0, viaEnvironment.output)
-        XCTAssertTrue((try String(contentsOf: log, encoding: .utf8)).contains("--account"))
+        XCTAssertTrue((try String(contentsOf: log, encoding: .utf8)).contains("--account test-account "))
+    }
+
+    func testLaterSparkleFeedKeepsManualUpdateOnlyForBuildsBefore99() throws {
+        let root = try repositoryRoot()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sparkle-feed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let curl = directory.appendingPathComponent("curl")
+        try Data("#!/bin/bash\ncp \"$FEED\" \"${!#}\"\n".utf8).write(to: curl)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: curl.path)
+        let feed = directory.appendingPathComponent("appcast.xml")
+        let plist = try Data(contentsOf: root.appendingPathComponent("Configuration/Info.plist"))
+        let info = try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any]
+        let minimum = try XCTUnwrap(info?["LSMinimumSystemVersion"] as? String)
+        let link = "<link>https://keithah.github.io/pingscope/#download</link>"
+        let cutoff = "<sparkle:informationalUpdate><sparkle:belowVersion>99</sparkle:belowVersion></sparkle:informationalUpdate>"
+        for policy in [link + cutoff, link, cutoff, link + cutoff.replacingOccurrences(of: "99", with: "100")] {
+            let xml = """
+            <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
+            <title>0.5.5</title><sparkle:shortVersionString>0.5.5</sparkle:shortVersionString>
+            <sparkle:version>100</sparkle:version><sparkle:minimumSystemVersion>\(minimum)</sparkle:minimumSystemVersion>
+            \(policy)
+            <enclosure url="https://example.org/update.dmg" length="10" sparkle:edSignature="fixture"/>
+            </item></channel></rss>
+            """
+            try Data(xml.utf8).write(to: feed)
+            let result = try runShellCommand(
+                executable: root.appendingPathComponent("scripts/validate-sparkle-feed.sh"),
+                arguments: ["0.5.5"],
+                environment: [
+                    "PATH": "\(directory.path):/usr/bin:/bin", "FEED": feed.path,
+                    "PING_SCOPE_BUILD_VERSION": "100", "PING_SCOPE_DOWNLOAD_DMG": "0",
+                ]
+            )
+            if policy == link + cutoff {
+                XCTAssertEqual(result.status, 0, result.output)
+            } else {
+                XCTAssertNotEqual(result.status, 0, policy)
+                XCTAssertTrue(result.output.contains("manual update"), result.output)
+            }
+        }
     }
 
     func testPublishedPrivacyPolicyIsGeneratedFromPrivacyMarkdown() throws {
@@ -949,6 +994,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.environment = ["PATH": "/usr/bin:/bin"]
         process.arguments = [
             "-c",
             "cd \"$2\"; source \"$1\"; find_sparkle_tool generate_keys",

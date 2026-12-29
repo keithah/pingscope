@@ -9,7 +9,6 @@ RELEASE_DIR=""
 DMG_PATH=""
 DOWNLOAD_URL_PREFIX=""
 RELEASE_NOTES=""
-KEY_ACCOUNT="pingscope-ed25519"
 GENERATE_APPCAST="${SPARKLE_GENERATE_APPCAST:-}"
 
 usage() {
@@ -49,7 +48,7 @@ while [[ $# -gt 0 ]]; do
     --release-notes)
       require_value "$1" "${2-}"; RELEASE_NOTES="$2"; shift 2 ;;
     --key-account)
-      require_value "$1" "${2-}"; KEY_ACCOUNT="$2"; shift 2 ;;
+      require_value "$1" "${2-}"; SPARKLE_KEY_ACCOUNT="$2"; shift 2 ;;
     --generate-appcast)
       require_value "$1" "${2-}"; GENERATE_APPCAST="$2"; shift 2 ;;
     --help|-h)
@@ -112,7 +111,9 @@ if [[ -n "${RELEASE_NOTES}" ]]; then
 fi
 
 "${TOOL}" \
-  --account "${KEY_ACCOUNT}" \
+  --account "${SPARKLE_KEY_ACCOUNT}" \
+  --link "${SPARKLE_DOWNLOAD_PAGE}" \
+  --informational-update-versions "<${SPARKLE_FIRST_BUILD_WITH_CURRENT_KEY}" \
   --download-url-prefix "${DOWNLOAD_URL_PREFIX}" \
   "${RELEASE_DIR}"
 

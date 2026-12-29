@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 
+# Keep this cutoff on future releases too. Users may skip 0.5.4 entirely.
+# Sparkle compares CFBundleVersion, not the marketing version.
+SPARKLE_KEY_ACCOUNT="${SPARKLE_KEY_ACCOUNT:-pingscope-ed25519-v2}"
+# shellcheck disable=SC2034 # Shared by appcast.sh and validate-sparkle-feed.sh.
+SPARKLE_FIRST_BUILD_WITH_CURRENT_KEY=99
+# shellcheck disable=SC2034 # Shared by appcast.sh and validate-sparkle-feed.sh.
+SPARKLE_DOWNLOAD_PAGE="https://keithah.github.io/pingscope/#download"
+
 find_sparkle_tool() {
   local tool_name="$1"
   local env_name="${2:-SPARKLE_$(printf '%s' "${tool_name}" | tr '[:lower:]' '[:upper:]')}"

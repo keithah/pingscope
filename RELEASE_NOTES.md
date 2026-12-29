@@ -1,5 +1,9 @@
 # PingScope 0.5.4
 
+**One-time update for Mac DMG users.** If you installed 0.5.3 or earlier from a DMG, quit PingScope, [download the latest DMG](https://keithah.github.io/pingscope/#download), and drag PingScope into Applications. Choose Replace, then reopen the app. This installs the new update signing key. Future updates work in the app again.
+
+App Store and TestFlight users can update as usual.
+
 ## Mac
 
 - Resize the status window to see more samples. The graph and sample list share one scroll area, and the All Hosts legend sits below the graph.

@@ -15,7 +15,6 @@ NOTARY_ISSUER="${NOTARY_ISSUER:-}"
 SIGN_APP_IDENTITY="${CODESIGN_IDENTITY:-Developer ID Application: Keith Herrington (6R7S5GA944)}"
 PROVISIONING_PROFILE="${PING_SCOPE_DEVELOPER_ID_PROFILE:-}"
 WIDGET_PROVISIONING_PROFILE="${PING_SCOPE_WIDGET_DEVELOPER_ID_PROFILE:-}"
-SPARKLE_KEY_ACCOUNT="${SPARKLE_KEY_ACCOUNT:-pingscope-ed25519}"
 RELEASE_NOTES=""
 DRY_RUN=0
 PAGES_BRANCH="${PING_SCOPE_PAGES_BRANCH:-gh-pages}"
@@ -89,7 +88,7 @@ Required local credentials:
   - Developer ID provisioning profiles for the app and widget, passed with
     --provisioning-profile and --widget-provisioning-profile.
   - notarytool keychain profile, default: NotarytoolProfile, or App Store Connect API key auth.
-  - Sparkle EdDSA private key in Keychain, default account: pingscope-ed25519.
+  - Sparkle EdDSA private key in Keychain, default account: pingscope-ed25519-v2.
 
 The generated appcast is also published to GitHub Pages at:
   https://keithah.github.io/pingscope/appcast.xml
@@ -283,6 +282,8 @@ if [[ -n "${RELEASE_NOTES}" ]]; then
   APPCAST_ARGS+=(--release-notes "${RELEASE_NOTES}")
 fi
 scripts/appcast.sh "${APPCAST_ARGS[@]}"
+PING_SCOPE_DMG_SHA256="$(awk 'NR == 1 { print $1 }' "${CHECKSUMS}")" \
+  scripts/validate-sparkle-feed.sh "${VERSION}" --local-dir "${UPDATE_DIR}"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "Dry run complete. Artifacts:"
