@@ -10,7 +10,7 @@ struct PersistedHostState: Equatable {
 struct LoadedHostConfiguration {
     var hosts: [HostConfig]
     var primaryHostID: UUID?
-    var primaryIsExplicit = false
+    var primaryIsExplicit: Bool?
 
     func makeHostStore() -> HostStore {
         HostStore(defaultHosts: hosts, primaryHostID: primaryHostID, primaryIsExplicit: primaryIsExplicit)
@@ -85,7 +85,7 @@ final class HostConfigPersistence {
         return LoadedHostConfiguration(
             hosts: hosts,
             primaryHostID: resolvedPrimaryID,
-            primaryIsExplicit: resolvedPrimaryID != nil && defaults.string(forKey: explicitPrimaryKey) == resolvedPrimaryID?.uuidString
+            primaryIsExplicit: defaults.string(forKey: explicitPrimaryKey).map { $0 == resolvedPrimaryID?.uuidString }
         )
     }
 
@@ -156,7 +156,8 @@ final class HostConfigPersistence {
         if hostState.primaryIsExplicit, let primaryHostID, persisted.primaryHostID == primaryHostID {
             defaults.set(primaryHostID.uuidString, forKey: explicitPrimaryKey)
         } else {
-            defaults.removeObject(forKey: explicitPrimaryKey)
+            // Absence means pre-migration data. Store automatic intent too.
+            defaults.set("", forKey: explicitPrimaryKey)
         }
         // One-time migration gate: the first successful save with no
         // legacy-shape host latches it (a host synced from another device

@@ -71,6 +71,10 @@ final class MacPowerActivityMonitor {
         }
     }
 
+    static func isUIVisible(overlay: Bool, popover: Bool, primaryWindow: Bool) -> Bool {
+        overlay || popover || primaryWindow
+    }
+
     func setUIVisible(_ visible: Bool) {
         guard uiVisible != visible else { return }
         uiVisible = visible

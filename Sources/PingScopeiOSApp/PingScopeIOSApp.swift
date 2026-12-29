@@ -366,7 +366,6 @@ private final class PingScopeIOSAppModel: ObservableObject {
         sessionModel.coordinator
     }
     private let notificationEngine: PingScopeIOSNotificationEngine
-    private let failureLogSuppressor: PingScopeIOSFailureLogSuppressor
     private let historyLocationService: HistoryLocationService
     private var historyExportCoordinator: HistoryExportCoordinator?
     private var historyExportObservation: AnyCancellable?
@@ -425,7 +424,17 @@ private final class PingScopeIOSAppModel: ObservableObject {
         )
         self.notificationEngine = notificationEngine
         let failureLogSuppressor = PingScopeIOSFailureLogSuppressor()
-        self.failureLogSuppressor = failureLogSuppressor
+        let measurementObserver: PingScopeIOSMeasurementObserver = { result, previousStatus, currentStatus in
+            if let reason = result.failureReason,
+               await failureLogSuppressor.shouldLog(hostID: result.hostID, reason: reason) {
+                DebugLog.write("iOS probe failed host=\(result.hostID.uuidString) reason=\(String(describing: result.failureReason))")
+            }
+            await notificationEngine.ingest(
+                result,
+                previousStatus: previousStatus,
+                currentStatus: currentStatus
+            )
+        }
         let locationService = HistoryLocationService()
         let historySampleEnricher = locationService.snapshotStore.makeHistorySampleEnricher()
         self.historyLocationService = locationService
@@ -467,17 +476,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
         let multiHostCoordinator = PingScopeIOSMultiHostSessionCoordinator(
             historyStore: loadedHistoryStore,
             historySampleEnricher: historySampleEnricher,
-            measurementObserver: { result, previousStatus, currentStatus in
-                if let reason = result.failureReason,
-                   await failureLogSuppressor.shouldLog(hostID: result.hostID, reason: reason) {
-                    DebugLog.write("iOS probe failed host=\(result.hostID.uuidString) reason=\(String(describing: result.failureReason))")
-                }
-                await notificationEngine.ingest(
-                    result,
-                    previousStatus: previousStatus,
-                    currentStatus: currentStatus
-                )
-            }
+            measurementObserver: measurementObserver
         )
         self.sessionModel = PingScopeIOSAppSessionModel(coordinator: multiHostCoordinator)
         self.backgroundRuntime = LiveMonitorBackgroundRuntime(client: UIApplicationBackgroundTaskClient())
@@ -509,17 +508,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
             policy: MonitorSessionPolicy(probeInterval: host.interval),
             historyStore: loadedHistoryStore,
             historySampleEnricher: historySampleEnricher,
-            measurementObserver: { result, previousStatus, currentStatus in
-                if let reason = result.failureReason,
-                   await failureLogSuppressor.shouldLog(hostID: result.hostID, reason: reason) {
-                    DebugLog.write("iOS probe failed host=\(result.hostID.uuidString) reason=\(String(describing: result.failureReason))")
-                }
-                await notificationEngine.ingest(
-                    result,
-                    previousStatus: previousStatus,
-                    currentStatus: currentStatus
-                )
-            }
+            measurementObserver: measurementObserver
         )
         let initialSnapshot = LiveMonitorSessionSnapshot(
             host: host,
@@ -1004,11 +993,17 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 await cloudSyncService.deleteHost(id: hostID, snapshotOrder: deletionSnapshotOrder)
             }
         }
-        let replacement = hosts.first ?? HostConfig.defaultInternet
         guard hostScope == .allHosts else {
-            let persisted = persistLocalHostState(hosts: hosts, selectedHostID: replacement.id, hostScope: .focused)
+            guard let selection = PingScopeIOSAppSessionModel.selectionAfterDeletion(
+                in: hosts, currentHostID: snapshot.host.id
+            ) else { return }
+            let persisted = persistLocalHostState(hosts: hosts, selectedHostID: selection, hostScope: .focused)
             hosts = persisted.hosts
-            selectHost(persisted.hosts.first(where: { $0.id == replacement.id })?.id ?? persisted.hosts.first?.id ?? replacement.id)
+            if persisted.selectedHost.id != snapshot.host.id {
+                selectHost(persisted.selectedHost.id)
+            } else {
+                runLifecycleTask { model, _ in await model.publishWidgetSnapshot() }
+            }
             return
         }
 
@@ -2079,22 +2074,6 @@ private final class PingScopeIOSAppModel: ObservableObject {
         notificationAuthorization = await notificationEngine.refreshAuthorization()
     }
 
-    private func notificationMeasurementObserver() -> PingScopeIOSMeasurementObserver {
-        let notificationEngine = notificationEngine
-        let failureLogSuppressor = failureLogSuppressor
-        return { result, previousStatus, currentStatus in
-            if let reason = result.failureReason,
-               await failureLogSuppressor.shouldLog(hostID: result.hostID, reason: reason) {
-                DebugLog.write("iOS probe failed host=\(result.hostID.uuidString) reason=\(String(describing: result.failureReason))")
-            }
-            await notificationEngine.ingest(
-                result,
-                previousStatus: previousStatus,
-                currentStatus: currentStatus
-            )
-        }
-    }
-
     private func refreshSnapshot() async {
         if hostScope == .allHosts {
             await refreshAllHostsSnapshot()
@@ -2148,7 +2127,16 @@ private final class PingScopeIOSAppModel: ObservableObject {
     }
 
     private func refreshAllHostsSnapshot() async {
-        guard let widgetInput = await multiHostCoordinator.widgetSnapshotInput() else { return }
+        guard let widgetInput = await multiHostCoordinator.widgetSnapshotInput() else {
+            // A newer widget read can supersede the fan-out during Start.
+            // Live Activity and background policy still need the current run.
+            let session = await multiHostCoordinator.session()
+            guard hostScope == .allHosts, !Task.isCancelled else { return }
+            if session?.startedAt != allHostsSession?.startedAt || session?.endedAt != allHostsSession?.endedAt {
+                installAllHostsSession(session, hostID: hosts.first?.id ?? snapshot.host.id, latestResult: nil)
+            }
+            return
+        }
         let snapshots = widgetInput.snapshots
         // A scope switch may have landed while we were suspended; stale
         // all-hosts data must not overwrite the focused presentation.
@@ -2173,13 +2161,17 @@ private final class PingScopeIOSAppModel: ObservableObject {
         // app-group snapshot freezes at the moment of the scope switch.
         // Install the session captured with these rows before publishing. The
         // queued writer revalidates their run and controller identities.
-        if let session = widgetInput.session {
-            let latestResult = snapshots.compactMap(\.health.latestResult).max { lhs, rhs in
-                lhs.timestamp < rhs.timestamp
-            }
-            let placeholderHostID = snapshots.first?.host.id ?? snapshot.host.id
+        let latestResult = snapshots.compactMap(\.health.latestResult).max { $0.timestamp < $1.timestamp }
+        installAllHostsSession(widgetInput.session, hostID: snapshots.first?.host.id ?? snapshot.host.id, latestResult: latestResult)
+        await publishWidgetSnapshot(allHostsInput: widgetInput)
+    }
+
+    private func installAllHostsSession(
+        _ session: PingScopeIOSMultiHostSessionState?, hostID: UUID, latestResult: PingResult?
+    ) {
+        if let session {
             allHostsSession = MonitorSessionState(
-                hostID: placeholderHostID,
+                hostID: hostID,
                 duration: session.duration,
                 startedAt: session.startedAt,
                 endedAt: session.endedAt,
@@ -2189,7 +2181,6 @@ private final class PingScopeIOSAppModel: ObservableObject {
         } else {
             allHostsSession = nil
         }
-        await publishWidgetSnapshot(allHostsInput: widgetInput)
     }
 
     private func refreshHistory(force: Bool = false) async {

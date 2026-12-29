@@ -706,6 +706,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         // The receiver can suspend after comparing versions. Recheck the
         // current reservation in the same turn as the store and metadata
         // writes so a winning local edit keeps its queued upload.
+        var resolvedLocalEdits: [UUID: HostConfig] = [:]
         for remote in versions {
             let id = remote.config.id
             guard let reservation = hostEditReservationsByID[id], !reservation.isSuperseded,
@@ -713,6 +714,8 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             let local = reservation.version
             if CloudSyncConflictResolver.resolve(local: local, remote: remote) == local {
                 protectedIDs.insert(id)
+            } else {
+                resolvedLocalEdits[id] = local.config
             }
         }
         var state = proposedState
@@ -730,15 +733,35 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             state.hosts = desiredOrder.compactMap { desiredByID[$0] }
             if let id = originalState.primaryHostID, protectedIDs.contains(id) { state.primaryHostID = id }
             if let id = originalState.selectedHostID, protectedIDs.contains(id) { state.selectedHostID = id }
-            let latest = hostStore.load().state ?? SharedHostStoreState(hosts: [])
+        }
+        // Another task can load this same store while the receipt is suspended.
+        // Rebase from the receipt's own baseline, independent of the last reader.
+        let revision = hostStore.revision()
+        let current = hostStore.load()
+        guard current.source != .unreadable else { throw CloudSyncHostSnapshotUnstableError() }
+        let latest = current.state ?? SharedHostStoreState(hosts: [])
+        if latest != originalState {
+            let affected = Set(versions.map { $0.config.id }).union(deletionIDs).subtracting(protectedIDs)
+            let before = Dictionary(uniqueKeysWithValues: originalState.sanitized().hosts.map { ($0.id, $0) })
+            let after = Dictionary(uniqueKeysWithValues: latest.sanitized().hosts.map { ($0.id, $0) })
+            // Only overwrite the exact local version that lost conflict resolution.
+            for id in affected where before[id] != after[id] {
+                guard let resolved = resolvedLocalEdits[id], after[id] == resolved else {
+                    throw CloudSyncHostSnapshotUnstableError()
+                }
+            }
             state = SharedHostStoreReconciliation.mergingLocalChanges(from: originalState, desired: state, into: latest)
         }
         let hostIDs = Set(state.hosts.map(\.id))
         let acceptedVersions = versions.filter { hostIDs.contains($0.config.id) && !protectedIDs.contains($0.config.id) }
         let acceptedDeletionIDs = deletionIDs.subtracting(protectedIDs)
-        let didChange = state != originalState
+        let didChange = state != latest
         // A failed write leaves all registry metadata and tombstones intact.
-        if didChange { try hostStore.save(state) }
+        if didChange {
+            guard try hostStore.save(state, ifHostListMatches: latest.hosts, matchingRevision: revision) else {
+                throw CloudSyncHostSnapshotUnstableError()
+            }
+        }
         applyBatchMetadata(
             acceptedVersions, confirmingDeletions: acceptedDeletionIDs,
             capturedOrder: capturedOrder, hostStore: hostStore
@@ -1724,8 +1747,9 @@ public actor PingScopeCloudSyncService {
         let delay = Self.hostReplayDelay(previousFailures: hostReplayFailures, serverDelay: remaining)
         hostReplayFailures = min(hostReplayFailures + 1, 6)
         hostReplayRetryTask?.cancel()
+        let sleep = sleep
         hostReplayRetryTask = Task { [weak self] in
-            do { try await Task.sleep(for: delay) } catch { return }
+            do { try await sleep(delay) } catch { return }
             await self?.fireHostReplayRetry()
         }
     }

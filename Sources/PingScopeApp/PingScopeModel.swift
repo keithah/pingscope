@@ -125,7 +125,7 @@ struct CloudHostSyncCache {
     private(set) var latestHostsByID: [UUID: HostConfig]
     private(set) var latestUploadToken: CloudSyncHostSnapshotOrder?
     private var consecutiveFailures = 0
-    private var retryAfter: Date?
+    private var retryAfter: ContinuousClock.Instant?
     private var pendingUploadModifiedAt: Date?
     private var pendingUploadOrderToken: CloudSyncHostSnapshotOrder?
 
@@ -147,7 +147,7 @@ struct CloudHostSyncCache {
         self.latestHostsByID = hostsByID
     }
 
-    func needsUpload(hostsByID: [UUID: HostConfig], now: Date = Date()) -> Bool {
+    func needsUpload(hostsByID: [UUID: HostConfig], now: ContinuousClock.Instant = .now) -> Bool {
         // Compare IDs as well as configurations: deleting the last host can
         // leave an empty configuration dictionary equal to the initial empty
         // one while latestIDs still tracks the loaded host whose deletion
@@ -234,7 +234,7 @@ struct CloudHostSyncCache {
     mutating func recordUploadFinished(
         _ snapshot: CloudHostUploadSnapshot,
         uploaded: Bool,
-        now: Date = Date()
+        now: ContinuousClock.Instant = .now
     ) {
         guard latestUploadToken == snapshot.token else { return }
         latestUploadToken = nil
@@ -246,8 +246,7 @@ struct CloudHostSyncCache {
         } else {
             consecutiveFailures += 1
             let exponent = min(consecutiveFailures - 1, 5)
-            let delay = min(60.0, Double(2 << exponent))
-            retryAfter = now.addingTimeInterval(delay)
+            retryAfter = now.advanced(by: .seconds(min(60, 2 << exponent)))
         }
     }
 }
@@ -1618,7 +1617,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         let persistedHosts = persistedState.hosts
         let hostsByID = Dictionary(uniqueKeysWithValues: persistedHosts.map { ($0.id, $0) })
         let now = Date()
-        guard cloudHostSyncCache.needsUpload(hostsByID: hostsByID, now: now) else { return }
+        guard cloudHostSyncCache.needsUpload(hostsByID: hostsByID) else { return }
         // Capture edit time/token at queue time; a retry of unchanged failed
         // state reuses the original metadata so a stale retry cannot beat a
         // newer remote edit. A new edit gets fresh metadata.
@@ -1662,7 +1661,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 modifiedAt: uploadModifiedAt,
                 snapshotOrder: uploadSnapshotOrder
             )
-            cloudHostSyncCache.recordUploadFinished(uploadSnapshot, uploaded: uploaded, now: Date())
+            cloudHostSyncCache.recordUploadFinished(uploadSnapshot, uploaded: uploaded)
             for id in deletedIDs { await cloudSyncService.deleteHost(id: id, snapshotOrder: uploadSnapshotOrder) }
         }
     }

@@ -31,6 +31,16 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testDeletionKeepsTheFocusedHostUnlessItWasRemoved() {
+        let first = HostConfig(displayName: "First", address: "first.example")
+        let focused = HostConfig(displayName: "Focused", address: "focused.example")
+        let selection = PingScopeIOSAppSessionModel.selectionAfterDeletion
+        XCTAssertEqual(selection([first, focused], focused.id), focused.id)
+        XCTAssertEqual(selection([first], focused.id), first.id)
+        XCTAssertNil(selection([], focused.id))
+    }
+
+    @MainActor
     func testSavingDisabledPeerPreservesTheMonitoredSelection() {
         let focused = UUID()
         var peer = HostConfig(displayName: "Peer", address: "peer.example")

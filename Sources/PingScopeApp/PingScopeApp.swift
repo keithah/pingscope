@@ -646,9 +646,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Windows that can hold keyboard focus. The overlay blocks focus
-    /// restoration only while it is the key window: a passive visible overlay
-    /// did not take focus, so closing the popover should still hand it back.
     /// Other windows that can hold keyboard focus, independent of the overlay.
     private var hasVisiblePrimaryWindow: Bool {
         detachedPopoverWindow?.isVisible == true
@@ -665,9 +662,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func updatePowerMonitorUIVisibility() {
-        let isVisible = overlayController?.window?.isVisible == true
-            || statusPopover.isShown
-            || hasVisiblePrimaryWindow
+        let isVisible = MacPowerActivityMonitor.isUIVisible(
+            overlay: overlayController?.window?.isVisible == true,
+            popover: statusPopover.isShown,
+            primaryWindow: hasVisiblePrimaryWindow
+        )
         powerMonitor?.setUIVisible(isVisible)
     }
 

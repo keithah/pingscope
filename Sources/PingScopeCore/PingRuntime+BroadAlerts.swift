@@ -13,7 +13,10 @@ struct BroadOutageAlertCoordinator {
     private var recoverySuppressionHostIDs: Set<UUID> = []
 
     var isPathAlertActive: Bool {
-        pathAlertActive
+        // A partial recovery still belongs to the delivered outage. Do not
+        // replace it with a tier diagnosis that blocks the next threshold
+        // crossing. Host transitions use the narrower suppression flags.
+        pathAlertActive || pendingAggregateRecovery
     }
 
     mutating func aggregateCandidate(

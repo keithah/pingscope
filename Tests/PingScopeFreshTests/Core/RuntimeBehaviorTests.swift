@@ -1212,6 +1212,30 @@ final class RuntimeBehaviorTests: XCTestCase {
         }
     }
 
+    func testRuntimePartialRecoveryDoesNotTurnAnOutageIntoASuppressingTierDiagnosis() async {
+        let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        let service = HostConfig(displayName: "Service", address: "service.example", tier: .remoteService, thresholds: thresholds)
+        let upstream = HostConfig(displayName: "DNS", address: "1.1.1.1", tier: .upstream, thresholds: thresholds)
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [service, upstream]),
+            scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
+            notificationRules: NotificationRuleSet(cooldown: .zero, diagnosisSensitivity: .sensitive)
+        )
+        let stream = await runtime.alerts()
+        let now = Date(timeIntervalSince1970: 11_000)
+        await runtime.ingest(.failure(hostID: service.id, reason: .timeout, timestamp: now))
+        await runtime.ingest(.failure(hostID: upstream.id, reason: .timeout, timestamp: now.addingTimeInterval(1)))
+        await runtime.ingest(.success(hostID: service.id, latency: .milliseconds(5), timestamp: now.addingTimeInterval(2)))
+        await runtime.ingest(.failure(hostID: service.id, reason: .timeout, timestamp: now.addingTimeInterval(3)))
+        await runtime.ingest(.success(hostID: upstream.id, latency: .milliseconds(5), timestamp: now.addingTimeInterval(4)))
+        await runtime.ingest(.success(hostID: service.id, latency: .milliseconds(5), timestamp: now.addingTimeInterval(5)))
+        await runtime.stop()
+        let decisions = await collectDecisions(from: stream)
+        XCTAssertEqual(decisions.filter { $0 == .internetLoss }.count, 2, "\(decisions)")
+        XCTAssertEqual(decisions.filter { $0 == .pathRecovered }.count, 1, "\(decisions)")
+        XCTAssertFalse(decisions.contains(.upstreamDown), "\(decisions)")
+    }
+
     func testPersistentHostFailureDoesNotMaskTheNextBroadOutage() {
         let a = HostConfig(displayName: "A", address: "a.example")
         let b = HostConfig(displayName: "B", address: "b.example")

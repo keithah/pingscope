@@ -57,6 +57,16 @@ final class MacPowerActivityMonitorTests: XCTestCase {
         monitor.stop()
     }
 
+    @MainActor
+    func testAnyVisibleSurfaceKeepsTheMonitorInTheForeground() {
+        for mask in 0..<8 {
+            let visible = MacPowerActivityMonitor.isUIVisible(
+                overlay: mask & 1 != 0, popover: mask & 2 != 0, primaryWindow: mask & 4 != 0
+            )
+            XCTAssertEqual(visible, mask != 0)
+        }
+    }
+
     func testCadenceVisibilityTracksSettingsAndHistoryWindows() throws {
         let source = try String(
             contentsOf: repositoryRoot().appendingPathComponent("Sources/PingScopeApp/PingScopeApp.swift"),
@@ -82,7 +92,7 @@ final class MacPowerActivityMonitorTests: XCTestCase {
         XCTAssertTrue(history.contains("window.delegate = self"))
         XCTAssertTrue(settings.contains("updatePowerMonitorUIVisibility()"))
         XCTAssertTrue(history.contains("updatePowerMonitorUIVisibility()"))
-        XCTAssertTrue(update.contains("|| hasVisiblePrimaryWindow"))
+        XCTAssertTrue(update.contains("primaryWindow: hasVisiblePrimaryWindow"))
         XCTAssertTrue(update.contains("overlayController?.window?.isKeyWindow == true"))
         XCTAssertFalse(update.contains("overlayController?.window?.isVisible == true\n            || detachedPopoverWindow"))
         XCTAssertTrue(update.contains("settingsWindowController?.window?.isVisible == true"))

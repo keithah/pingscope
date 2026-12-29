@@ -57,6 +57,38 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         )
     }
 
+    func testInterveningSharedStoreReadCannotEraseUnrelatedLocalHostDuringRemoteReceipt() async throws {
+        let suite = "ConcurrentHostReceipt.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let receiver = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        let app = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        let original = HostConfig(displayName: "Original", address: "1.1.1.1")
+        let local = HostConfig(displayName: "Local", address: "local.example")
+        var remote = original
+        remote.displayName = "Remote"
+        try app.save(.init(hosts: [original]))
+        let gate = ManualCloudSleeper()
+        defer { gate.cancelAll() }
+        let service = makeService(
+            history: HostDeletionCleanupHistoryStore(receiptGate: gate),
+            boundary: DrainHardeningBoundary(), hostStore: receiver
+        )
+        await service.setEnabled(true, hosts: [original])
+        let record = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: Date().addingTimeInterval(10))
+        let apply = Task { await service.applyRemoteChanges(records: [record]) }
+        registerCleanup(for: apply, service: service, gate: gate)
+        try await gate.waitForSleepStart()
+        try app.save(.init(hosts: [original, local], selectedHostID: local.id))
+        _ = receiver.load()
+        XCTAssertTrue(gate.releaseNext())
+        let applied = await apply.value
+        XCTAssertTrue(applied)
+        let saved = try XCTUnwrap(receiver.load().state)
+        XCTAssertEqual(saved.hosts, [remote, local])
+        XCTAssertEqual(saved.selectedHostID, local.id)
+    }
+
     func testRemoteReceiptCannotRestoreHostDeletedAndConfirmedDuringApply() async throws {
         let receiptGate = ManualCloudSleeper()
         defer { receiptGate.cancelAll() }

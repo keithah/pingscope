@@ -181,22 +181,22 @@ final class HostConfigPersistenceTests: XCTestCase {
     func testMacCloudHostCacheRetriesFailedUploadWithBackoff() {
         let id = UUID()
         let host = HostConfig(id: id, displayName: "A", address: "a.example")
-        let base = Date(timeIntervalSince1970: 10_000)
+        let base = ContinuousClock.now
         var cache = CloudHostSyncCache(loadedIDs: [])
 
         let first = cache.recordQueued(hosts: [host])
         cache.recordUploadFinished(first, uploaded: false, now: base)
-        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(1)))
-        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(3)))
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.advanced(by: .seconds(1))))
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: base.advanced(by: .seconds(3))))
 
         let retry = cache.recordQueued(hosts: [host])
-        cache.recordUploadFinished(retry, uploaded: false, now: base.addingTimeInterval(3))
-        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(6)))
-        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(8)))
+        cache.recordUploadFinished(retry, uploaded: false, now: base.advanced(by: .seconds(3)))
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.advanced(by: .seconds(6))))
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: base.advanced(by: .seconds(8))))
 
         let success = cache.recordQueued(hosts: [host])
-        cache.recordUploadFinished(success, uploaded: true, now: base.addingTimeInterval(8))
-        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.addingTimeInterval(1_000)))
+        cache.recordUploadFinished(success, uploaded: true, now: base.advanced(by: .seconds(8)))
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.advanced(by: .seconds(1_000))))
     }
 
     func testMacCloudHostCacheRetryReusesOriginalModifiedAtAndOrderToken() {
@@ -209,14 +209,15 @@ final class HostConfigPersistenceTests: XCTestCase {
         let first = cache.prepareUpload(hosts: [host], now: base, nextOrderToken: { originalOrder })
         XCTAssertEqual(first.modifiedAt, base)
         XCTAssertEqual(first.orderToken, originalOrder)
-        cache.recordUploadFinished(first.snapshot, uploaded: false, now: base)
+        let start = ContinuousClock.now
+        cache.recordUploadFinished(first.snapshot, uploaded: false, now: start)
 
         let retryNow = base.addingTimeInterval(3)
-        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: retryNow))
+        XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: start.advanced(by: .seconds(3))))
         let retry = cache.prepareUpload(hosts: [host], now: retryNow)
         XCTAssertEqual(retry.modifiedAt, base, "retrying the same failed state must keep its edit time")
         XCTAssertEqual(retry.orderToken, originalOrder, "retrying must keep its original monotonic order token")
-        cache.recordUploadFinished(retry.snapshot, uploaded: false, now: retryNow)
+        cache.recordUploadFinished(retry.snapshot, uploaded: false, now: start.advanced(by: .seconds(3)))
 
         let edited = HostConfig(id: id, displayName: "B", address: "a.example")
         let fresh = cache.prepareUpload(
@@ -396,6 +397,16 @@ final class HostConfigPersistenceTests: XCTestCase {
         let secondPersistence = HostConfigPersistence(defaults: defaults)
         let reloaded = secondPersistence.loadInitialConfiguration { _ in }
         XCTAssertEqual(reloaded.hosts.first?.method, .tcp)
+    }
+
+    func testKnownAutomaticSelectionDoesNotBecomeExplicitAfterPreferenceChanges() async throws {
+        let gateway = HostConfig.defaultGatewayHost(address: "192.168.42.1")
+        let internet = HostConfig(displayName: "Internet", address: "example.org")
+        let store = HostStore(defaultHosts: [internet, gateway], primaryHostID: gateway.id, primaryIsExplicit: false)
+        await store.delete(internet.id)
+        await store.upsert(internet)
+        let primary = await store.primaryHostID()
+        XCTAssertEqual(primary, internet.id)
     }
 
     func testExplicitGatewayMatchingAutomaticChoiceSurvivesRelaunch() async throws {

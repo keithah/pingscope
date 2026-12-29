@@ -279,7 +279,7 @@ public actor HostStore {
     public init(
         defaultHosts: [HostConfig] = HostConfig.defaultHosts(),
         primaryHostID: UUID? = nil,
-        primaryIsExplicit: Bool = false
+        primaryIsExplicit: Bool? = nil
     ) {
         let normalized = Self.coalescingManagedDefaultGatewayHosts(
             defaultHosts,
@@ -291,8 +291,9 @@ public actor HostStore {
             normalized.hosts.contains { $0.id == candidate } ? candidate : nil
         } ?? preferredID
         self.primaryID = resolvedID
-        self.primaryIsExplicit = primaryHostID != nil && resolvedID != nil
-            && (resolvedID != preferredID || (primaryIsExplicit && resolvedID == primaryHostID))
+        // Only legacy snapshots lack an explicit selection marker.
+        self.primaryIsExplicit = resolvedID != nil && resolvedID == primaryHostID
+            && (primaryIsExplicit ?? (resolvedID != preferredID))
     }
 
     fileprivate func configuration() -> (hosts: [HostConfig], primaryID: UUID?, primaryIsExplicit: Bool) {
