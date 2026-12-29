@@ -365,21 +365,7 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var requiresLocalNetworkPermission: Bool {
-        let normalizedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowercasedAddress = normalizedAddress.lowercased()
-        if Self.isLocalIPv6Literal(lowercasedAddress) {
-            return true
-        }
-
-        let parts = normalizedAddress.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return false }
-
-        if parts[0] == 10 { return true }
-        if parts[0] == 172, (16...31).contains(parts[1]) { return true }
-        if parts[0] == 192, parts[1] == 168 { return true }
-        if parts[0] == 169, parts[1] == 254 { return true }
-        if parts[0] == 127 { return true }
-        return false
+        HostAddress(address).requiresLocalNetworkPermission
     }
 
     public var effectiveNetworkTier: NetworkTier {
@@ -444,16 +430,6 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
             return sanitized
         }
         return Array(uniqueHosts.prefix(max(1, limit)))
-    }
-
-    private static func isLocalIPv6Literal(_ address: String) -> Bool {
-        let literal = address.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if literal == "::1" { return true }
-        if literal.hasPrefix("fe80:") { return true }
-        // Unique-local prefixes only apply to IPv6 literals; a DNS name such
-        // as fd.api.example.com never contains a colon.
-        if literal.contains(":"), literal.hasPrefix("fc") || literal.hasPrefix("fd") { return true }
-        return false
     }
 }
 

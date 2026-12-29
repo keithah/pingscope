@@ -158,12 +158,12 @@ enum PingScopeAddressActions {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         let didCopy = pasteboard.setString(address, forType: .string)
-        DebugLog.write("overlay address copy address=\(address) succeeded=\(didCopy)")
+        DebugLog.write("overlay address copy succeeded=\(didCopy)")
         return didCopy
     }
 
     static func open(_ address: String) {
-        guard !address.isEmpty, let url = URL(string: "http://\(address)") else { return }
+        guard let url = HostAddress(address).httpURL else { return }
         NSWorkspace.shared.open(url)
     }
 }

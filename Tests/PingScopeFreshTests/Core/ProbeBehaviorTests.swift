@@ -34,6 +34,47 @@ final class ProbeBehaviorTests: XCTestCase {
         XCTAssertEqual(request?.query, "pingscope=1")
     }
 
+    func testHTTPSProbeAcceptsBareAndBracketedIPv6WithoutChangingSampleAddress() async {
+        for address in ["2001:db8::1", "[2001:db8::1]"] {
+            let host = HostConfig(displayName: "Service", address: address, method: .https, port: 8443)
+            let fetcher = DelayedHTTPSFetcher(delay: .zero)
+            let result = await HTTPSRoundTripProbe(fetcher: fetcher).measure(host)
+            let url = await fetcher.request
+            XCTAssertEqual(url?.string, "https://[2001:db8::1]:8443/?pingscope=1")
+            XCTAssertTrue(result.isSuccess)
+            XCTAssertEqual(result.address, address)
+        }
+    }
+
+    func testSocketNamesAndBrowserURLsHaveDistinctIPv6Formatting() {
+        for address in ["2001:db8::1", "[2001:db8::1]"] {
+            let parsed = HostAddress(address)
+            XCTAssertEqual(parsed.networkHost, "2001:db8::1")
+            XCTAssertEqual(parsed.httpURL?.absoluteString, "http://[2001:db8::1]")
+        }
+        XCTAssertEqual(HostAddress("fe80::1%en0").httpURL?.absoluteString, "http://[fe80::1%25en0]")
+        XCTAssertEqual(HostAddress("router.local").httpURL?.absoluteString, "http://router.local")
+        for invalid in ["", "host.example@other.example", "host.example/path", "http://host.example"] {
+            XCTAssertNil(HostAddress(invalid).httpURL, invalid)
+        }
+    }
+
+    func testLocalProbeSettingUsesIPAddressesAndLocalNamesInsteadOfPartialMatches() {
+        for address in [
+            "::1", "[0:0:0:0:0:0:0:1]", "[fe80::1%en0]", "febf::1", "fd00::123",
+            "::ffff:192.168.0.1", "127.0.0.2", "10.1.2.3", "172.31.0.2",
+            "router.LOCAL.", "localhost"
+        ] {
+            XCTAssertTrue(HostConfig(displayName: "Local", address: address).requiresLocalNetworkPermission, address)
+        }
+        for address in [
+            "10.1.2.3.example", "10.1.2.999", "172.32.0.1", "fd.example", "router.local.example",
+            "2001:db8::1", "::ffff:8.8.8.8"
+        ] {
+            XCTAssertFalse(HostConfig(displayName: "Remote", address: address).requiresLocalNetworkPermission, address)
+        }
+    }
+
     func testStarlinkProbeMapsConnectedStatusToLatencyResult() async throws {
         let host = HostConfig.defaultStarlinkDish
         let probe = StarlinkProbe(statusClient: StubStarlinkStatusClient(status: StarlinkStatus(

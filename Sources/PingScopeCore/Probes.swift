@@ -148,7 +148,7 @@ public struct NetworkProbe: PingProbe {
         }
 
         let nwParameters: NWParameters = parameters == .tcp ? .tcp : .udp
-        let connection = NWConnection(host: NWEndpoint.Host(host.address), port: nwPort, using: nwParameters)
+        let connection = NWConnection(host: NWEndpoint.Host(HostAddress(host.address).networkHost), port: nwPort, using: nwParameters)
         // Cancellation can be delivered before `connection.start()` runs (the
         // onCancel handler fires immediately, ahead of the operation block, when
         // the task is already cancelled). A never-started connection never emits
@@ -393,7 +393,7 @@ public struct HTTPSRoundTripProbe: PingProbe {
         guard let port = host.port ?? host.method.defaultPort else { return nil }
         var components = URLComponents()
         components.scheme = "https"
-        components.host = host.address
+        components.host = HostAddress(host.address).urlHost
         components.port = Int(port)
         components.path = "/"
         components.queryItems = [URLQueryItem(name: "pingscope", value: "1")]

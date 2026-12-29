@@ -4960,6 +4960,9 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertNil(PingScopeIOSGatewayDetector.likelyGatewayAddress(fromIPv4Address: "8.8.8.8"))
         XCTAssertNil(PingScopeIOSGatewayDetector.likelyGatewayAddress(fromIPv4Address: "192.168.1.1"))
         XCTAssertNil(PingScopeIOSGatewayDetector.likelyGatewayAddress(fromIPv4Address: "not-an-ip"))
+        for malformed in ["10.0..0.2", "10.vpn.0.0.2", "192.168.1.5.example", "172.16.+2.5"] {
+            XCTAssertNil(PingScopeIOSGatewayDetector.likelyGatewayAddress(fromIPv4Address: malformed), malformed)
+        }
     }
 
     @MainActor

@@ -10,7 +10,7 @@ public struct StarlinkHTTP2Transport: StarlinkGRPCTransport {
             throw StarlinkStatusFetchError.unavailable
         }
 
-        let connection = NWConnection(host: NWEndpoint.Host(host.address), port: nwPort, using: .tcp)
+        let connection = NWConnection(host: NWEndpoint.Host(HostAddress(host.address).networkHost), port: nwPort, using: .tcp)
         let sessionBox = StarlinkHTTP2SessionBox()
         return try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: Data.self) { group in
@@ -129,7 +129,7 @@ private final class StarlinkHTTP2Session: @unchecked Sendable {
 
     private func sendRequest() {
         let request = StarlinkHTTP2RequestBuilder.requestBytes(
-            authority: "\(host.address):\(host.port ?? host.method.defaultPort ?? 9200)",
+            authority: "\(HostAddress(host.address).urlHost):\(host.port ?? host.method.defaultPort ?? 9200)",
             path: path,
             body: requestFrame
         )
@@ -147,8 +147,14 @@ private final class StarlinkHTTP2Session: @unchecked Sendable {
                 self.finish(.failure(StarlinkStatusFetchError.unavailable))
                 return
             }
-            if let data, !data.isEmpty {
-                self.handle(data)
+            do {
+                if let data, !data.isEmpty, let response = try self.consume(data) {
+                    self.finish(.success(response))
+                    return
+                }
+            } catch {
+                self.finish(.failure(error))
+                return
             }
             if isComplete {
                 self.finish(.failure(StarlinkStatusFetchError.invalidStatus))
@@ -158,44 +164,40 @@ private final class StarlinkHTTP2Session: @unchecked Sendable {
         }
     }
 
-    private func handle(_ data: Data) {
+    private func consume(_ data: Data) throws -> Data? {
         lock.lock()
         defer { lock.unlock() }
 
-        do {
-            try parser.append(data)
-            let frames = try parser.drainFrames()
-            for frame in frames {
-                switch frame.type {
-                case .settings where frame.flags & HTTP2FrameFlags.ack == 0:
-                    connection.send(content: StarlinkHTTP2RequestBuilder.settingsAckFrame(), completion: .contentProcessed { [weak self] error in
-                        if error != nil {
-                            self?.finish(.failure(StarlinkStatusFetchError.unavailable))
-                        }
-                    })
-                case .data where frame.streamID == 1:
-                    guard responseData.count + frame.payload.count <= Self.maxResponseBytes else {
-                        finish(.failure(StarlinkStatusFetchError.responseTooLarge))
-                        return
+        try parser.append(data)
+        for frame in try parser.drainFrames() {
+            switch frame.type {
+            case .settings where frame.flags & HTTP2FrameFlags.ack == 0:
+                connection.send(content: StarlinkHTTP2RequestBuilder.settingsAckFrame(), completion: .contentProcessed { [weak self] error in
+                    if error != nil {
+                        self?.finish(.failure(StarlinkStatusFetchError.unavailable))
                     }
-                    responseData.append(frame.payload)
-                    if let completeResponse = completeGRPCFrame(from: responseData) {
-                        finish(.success(completeResponse))
-                        return
-                    }
-                case .goaway, .rstStream:
-                    finish(.failure(StarlinkStatusFetchError.unavailable))
-                    return
-                default:
-                    break
+                })
+            case .data where frame.streamID == 1:
+                let bytes = try frame.unpaddedData()
+                guard responseData.count + bytes.count <= Self.maxResponseBytes else {
+                    throw StarlinkStatusFetchError.responseTooLarge
                 }
+                responseData.append(bytes)
+                if let response = try completeGRPCFrame(from: responseData) { return response }
+                if frame.flags & HTTP2FrameFlags.endStream != 0 { throw StarlinkStatusFetchError.invalidStatus }
+            case .headers where frame.streamID == 1 && frame.flags & HTTP2FrameFlags.endStream != 0:
+                throw StarlinkStatusFetchError.invalidStatus
+            case .goaway,
+                 .rstStream where frame.streamID == 1:
+                throw StarlinkStatusFetchError.unavailable
+            default:
+                break
             }
-        } catch {
-            finish(.failure(error))
         }
+        return nil
     }
 
-    private func completeGRPCFrame(from data: Data) -> Data? {
+    private func completeGRPCFrame(from data: Data) throws -> Data? {
         guard data.count >= 5 else {
             return nil
         }
@@ -204,9 +206,8 @@ private final class StarlinkHTTP2Session: @unchecked Sendable {
             | (Int(data[data.index(start, offsetBy: 2)]) << 16)
             | (Int(data[data.index(start, offsetBy: 3)]) << 8)
             | Int(data[data.index(start, offsetBy: 4)])
-        guard length <= Self.maxResponseBytes - 5, data.count >= 5 + length else {
-            return nil
-        }
+        guard length <= Self.maxResponseBytes - 5 else { throw StarlinkStatusFetchError.responseTooLarge }
+        guard data.count >= 5 + length else { return nil }
         return Data(data[start..<data.index(start, offsetBy: 5 + length)])
     }
 
@@ -296,6 +297,14 @@ struct HTTP2Frame: Equatable, Sendable {
     var streamID: UInt32
     var payload: Data
 
+    func unpaddedData() throws -> Data {
+        guard flags & HTTP2FrameFlags.padded != 0 else { return payload }
+        guard let padding = payload.first, Int(padding) < payload.count else {
+            throw StarlinkStatusFetchError.invalidStatus
+        }
+        return payload.dropFirst().dropLast(Int(padding))
+    }
+
     func encoded() -> Data {
         var data = Data()
         let length = payload.count
@@ -343,6 +352,7 @@ enum HTTP2FrameFlags {
     static let endStream: UInt8 = 0x1
     static let ack: UInt8 = 0x1
     static let endHeaders: UInt8 = 0x4
+    static let padded: UInt8 = 0x8
 }
 
 struct HTTP2FrameParser {
