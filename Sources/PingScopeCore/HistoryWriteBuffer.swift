@@ -7,6 +7,8 @@ actor HistoryWriteBuffer {
     private let logger: (@Sendable (String) -> Void)?
     private var pending: BoundedBuffer<PingResult>
     private var flushTask: Task<Void, Never>?
+    private var flushNowTail: Task<Void, Never>?
+    private var flushNowTailID: UUID?
     private var isDiscarding = false
     private var generation = 0
     private var consecutiveFailureCount = 0
@@ -37,9 +39,32 @@ actor HistoryWriteBuffer {
         scheduleFlushIfNeeded()
     }
 
-    func flushNow() async {
+    func flushNow(onWaitingForPendingFlush: (@Sendable () -> Void)? = nil) async {
+        // Serialize flush callers and wait for an in-flight automatic flush
+        // write to settle before returning, even if another flushNow already
+        // cleared flushTask while awaiting it.
+        let previous = flushNowTail
+        if previous != nil || flushTask != nil {
+            onWaitingForPendingFlush?()
+        }
+        let id = UUID()
+        let task = Task {
+            await previous?.value
+            await self.performFlushNow()
+        }
+        flushNowTail = task
+        flushNowTailID = id
+        await task.value
+        if flushNowTailID == id {
+            flushNowTail = nil
+            flushNowTailID = nil
+        }
+    }
+
+    private func performFlushNow() async {
         generation += 1
         await cancelFlushTasks()
+        guard !isDiscarding else { return }
         await drainAllPending(allowsBackoff: false)
         guard !pending.isEmpty, !isDiscarding else { return }
         scheduleFlushIfNeeded()
@@ -48,6 +73,9 @@ actor HistoryWriteBuffer {
     func discardPending() async {
         generation += 1
         isDiscarding = true
+        // A manual flush can own an in-flight append after clearing
+        // flushTask. Join it before reset deletes the persisted history.
+        await flushNowTail?.value
         while true {
             pending.removeAll()
             guard flushTask != nil else {

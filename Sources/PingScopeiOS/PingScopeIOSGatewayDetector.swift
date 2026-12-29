@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import PingScopeCore
 
 #if os(iOS)
@@ -14,11 +15,12 @@ public struct PingScopeIOSGatewayDetector: Sendable {
     }
 
     public static func likelyGatewayAddress(fromIPv4Address address: String) -> String? {
-        let octets = address.split(separator: ".").compactMap { Int($0) }
-        guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else {
-            return nil
-        }
+        guard let address = IPv4Address(address) else { return nil }
+        return likelyGatewayAddress(from: address)
+    }
 
+    private static func likelyGatewayAddress(from address: IPv4Address) -> String? {
+        let octets = address.rawValue
         let isPrivate =
             octets[0] == 10 ||
             (octets[0] == 172 && (16...31).contains(octets[1])) ||
@@ -54,13 +56,9 @@ public struct PingScopeIOSGatewayDetector: Sendable {
 
             let name = String(cString: interface.ifa_name)
             var socketAddress = addressPointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &socketAddress.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
-                continue
-            }
-
-            let interfaceAddress = String(cString: buffer)
-            guard let gatewayAddress = likelyGatewayAddress(fromIPv4Address: interfaceAddress) else {
+            let bytes = withUnsafeBytes(of: &socketAddress.sin_addr) { Data($0) }
+            guard let interfaceAddress = IPv4Address(bytes),
+                  let gatewayAddress = likelyGatewayAddress(from: interfaceAddress) else {
                 continue
             }
 

@@ -116,7 +116,8 @@ struct StatusPopoverView: View {
         if presentation.popoverShowsAllHosts {
             return ""
         }
-        return "\(presentation.primaryHost?.method.displayName ?? "TCP") \(presentation.primaryHost?.address ?? "")"
+        guard let host = presentation.primaryHost else { return "" }
+        return "\(host.methodDisplayName) \(host.address)"
     }
 
     private var hostChip: some View {
@@ -196,10 +197,11 @@ struct StatusPopoverView: View {
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 5) {
                         latencyReading(size: 44)
-                        Text(endpointCaption)
+                        Text.endpointCaption(endpointCaption, underliningAddress: presentation.primaryHost?.address ?? "")
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .copyableAddress(presentation.primaryHost?.address ?? "", label: endpointCaption)
                     }
                     Spacer(minLength: 8)
                     latencyStatusBadge
@@ -252,10 +254,13 @@ struct StatusPopoverView: View {
                 }
 
             VStack(alignment: .leading, spacing: 13) {
-                Text(endpointCaption)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !presentation.popoverShowsAllHosts {
+                    Text.endpointCaption(endpointCaption, underliningAddress: presentation.primaryHost?.address ?? "")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .copyableAddress(presentation.primaryHost?.address ?? "", label: endpointCaption)
+                }
                 statRow(["Min", "Avg", "Max"], [
                     latency(presentation.displayPresentation.primaryStats.minimumMilliseconds),
                     latency(presentation.displayPresentation.primaryStats.averageMilliseconds),

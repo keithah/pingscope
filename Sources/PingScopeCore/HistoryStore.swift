@@ -58,6 +58,40 @@ public struct HistoryWeeklyDigestSample: Equatable, Sendable, Identifiable {
     }
 }
 
+/// Durable storage for sample-deletion tombstones that still need to reach
+/// CloudKit. SQLite-backed history stores implement this so the queue can grow
+/// without rewriting every ID into UserDefaults.
+public protocol PendingSampleDeletionStoring: Sendable {
+    func pendingSampleDeletions() async throws -> Set<UUID>
+    func markPendingSampleDeletions(_ ids: [UUID]) async throws
+    func confirmSampleDeletions(_ ids: [UUID]) async throws
+}
+
+/// Cloud sync metadata colocated with history so deletes and their outbox
+/// entries commit together, and rejected host versions use indexed lookups.
+public protocol CloudSyncHistoryMetadataStoring: PendingSampleDeletionStoring {
+    func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID]
+    func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID]
+    func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID>
+    func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws
+    func rejectedHostVersionReceipt(
+        hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
+    ) async throws -> Date?
+    func removeRejectedHostVersions(hostID: UUID) async throws
+}
+
+/// Position in the newest-first durable sample outbox. The ID breaks ties
+/// without depending on the cursor row still existing on a later read.
+public struct PingHistoryOutboxCursor: Equatable, Sendable {
+    public let timestamp: Date
+    public let id: UUID
+
+    public init(sample: PingResult) {
+        timestamp = sample.timestamp
+        id = sample.id
+    }
+}
+
 public protocol PingHistoryStore: Sendable {
     func append(_ result: PingResult) async
     func append(_ results: [PingResult]) async
@@ -65,6 +99,8 @@ public protocol PingHistoryStore: Sendable {
     func upsertRemoteSamples(_ results: [PingResult]) async throws
     func deleteSamples(ids: [UUID]) async throws
     func unsyncedSamples(limit: Int) async throws -> [PingResult]
+    func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult]
+    func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID>
     func markSamplesSynced(ids: [UUID]) async throws
     func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult]
     func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult]
@@ -91,6 +127,13 @@ public protocol PingHistoryStore: Sendable {
     /// reuse an already-loaded prefix and query only the new tail.
     func historyMutationRevision() async -> UInt64
     func exportSamples(host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL) async throws -> Int
+    /// IDs of stored samples older than `cutoff` (oldest first, capped).
+    /// Sync layers use this to propagate prune to CloudKit (deleteAll is
+    /// intentionally local-only — see CloudSyncingHistoryStore); the
+    /// default implementation returns [] for stores that cannot enumerate.
+    /// Supported enumeration throws on failure so a mirrored prune can retain
+    /// rows instead of treating a failed read as the end of its deletion set.
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID]
     func prune(olderThan cutoff: Date) async
     func deleteAll() async
 }
@@ -122,7 +165,31 @@ public extension PingHistoryStore {
 
     func deleteSamples(ids: [UUID]) async throws {}
 
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] { [] }
+
     func unsyncedSamples(limit: Int) async throws -> [PingResult] { [] }
+
+    /// Compatibility for lightweight stores with their own queue ordering.
+    /// Persistent stores should implement indexed pagination and ID lookup.
+    func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        guard limit > 0 else { return [] }
+        guard let cursor else { return try await unsyncedSamples(limit: limit) }
+        let samples = try await unsyncedSamples(limit: Int.max)
+        if let index = samples.firstIndex(where: { $0.id == cursor.id }) {
+            return Array(samples.dropFirst(index + 1).prefix(limit))
+        }
+        return Array(samples.lazy.filter {
+            $0.timestamp < cursor.timestamp ||
+                ($0.timestamp == cursor.timestamp && $0.id.uuidString < cursor.id.uuidString)
+        }.prefix(limit))
+    }
+
+    func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        let candidates = Set(ids)
+        return Set(try await unsyncedSamples(limit: Int.max).lazy.map(\.id)).intersection(candidates)
+    }
+
     func markSamplesSynced(ids: [UUID]) async throws {}
 
     func weeklyDigestSamples(
@@ -195,7 +262,7 @@ public extension PingHistoryStore {
     }
 }
 
-public final class SQLiteHistoryStore: PingHistoryStore, @unchecked Sendable {
+public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadataStoring, @unchecked Sendable {
     private let worker: SQLiteHistoryWorker
 
     public init(url: URL, retention: Duration = .days(7), logger: (@Sendable (String) -> Void)? = nil) {
@@ -227,6 +294,20 @@ public final class SQLiteHistoryStore: PingHistoryStore, @unchecked Sendable {
             retention: retention,
             logger: logger,
             transactionObserver: transactionObserverForTesting
+        )
+    }
+
+    init(
+        url: URL,
+        retention: Duration = .days(7),
+        logger: (@Sendable (String) -> Void)? = nil,
+        columnMigrationHookForTesting: @escaping @Sendable (String, String) -> Void
+    ) {
+        self.worker = SQLiteHistoryWorker(
+            url: url,
+            retention: retention,
+            logger: logger,
+            columnMigrationHookForTesting: columnMigrationHookForTesting
         )
     }
 
@@ -282,6 +363,14 @@ public final class SQLiteHistoryStore: PingHistoryStore, @unchecked Sendable {
 
     public func unsyncedSamples(limit: Int) async throws -> [PingResult] {
         try await worker.unsyncedSamples(limit: limit)
+    }
+
+    public func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        try await worker.unsyncedSamples(limit: limit, after: cursor)
+    }
+
+    public func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await worker.unsyncedSampleIDs(matching: ids)
     }
 
     public func markSamplesSynced(ids: [UUID]) async throws {
@@ -341,12 +430,74 @@ public final class SQLiteHistoryStore: PingHistoryStore, @unchecked Sendable {
         try await worker.exportSamples(host: host, since: since, format: format, to: url)
     }
 
+    public func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] {
+        try await worker.sampleIDs(olderThan: cutoff, limit: limit)
+    }
+
+    /// Uses the same streaming writer as an unrestricted export, with a
+    /// bound on the number of source rows read for export validation.
+    public func exportSamples(
+        host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL, limit: Int
+    ) async throws -> Int {
+        try await worker.exportSamples(host: host, since: since, format: format, to: url, limit: max(0, limit))
+    }
+
+    /// Installs the handler fired after append-driven retention pruning
+    /// commits (see worker documentation). Sync compositions use this to
+    /// mirror retention deletions to CloudKit.
+    public func setRetentionPruneHandler(
+        shouldMirrorDeletions: @escaping @Sendable () -> Bool = { true },
+        _ handler: (@Sendable ([UUID]) async -> Void)?
+    ) {
+        worker.setRetentionPruneHandler(shouldMirrorDeletions: shouldMirrorDeletions, handler)
+    }
+
     public func prune(olderThan cutoff: Date) async {
         await worker.prune(olderThan: cutoff)
     }
 
     public func deleteAll() async {
         await worker.deleteAll()
+    }
+
+    public func pendingSampleDeletions() async throws -> Set<UUID> {
+        Set(try await worker.pendingSampleDeletionBatch(limit: Int.max, after: nil))
+    }
+
+    public func pendingSampleDeletionBatch(limit: Int) async throws -> [UUID] {
+        try await worker.pendingSampleDeletionBatch(limit: limit, after: nil)
+    }
+
+    public func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID] {
+        try await worker.pendingSampleDeletionBatch(limit: limit, after: id)
+    }
+
+    public func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await worker.pendingSampleDeletions(matching: ids)
+    }
+
+    public func markPendingSampleDeletions(_ ids: [UUID]) async throws {
+        try await worker.markPendingSampleDeletions(ids)
+    }
+
+    public func confirmSampleDeletions(_ ids: [UUID]) async throws {
+        try await worker.confirmSampleDeletions(ids)
+    }
+
+    public func deleteSamplesAndMarkPendingDeletions(ids: [UUID]) async throws {
+        try await worker.deleteSamples(ids: ids, markPendingDeletions: true)
+    }
+
+    public func rejectedHostVersionReceipt(
+        hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
+    ) async throws -> Date? {
+        try await worker.rejectedHostVersionReceipt(
+            hostID: hostID, wireModifiedAt: wireModifiedAt, receivedAtIfNew: receivedAtIfNew
+        )
+    }
+
+    public func removeRejectedHostVersions(hostID: UUID) async throws {
+        try await worker.removeRejectedHostVersions(hostID: hostID)
     }
 }
 
@@ -358,8 +509,26 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     private let retention: Duration
     private let logger: (@Sendable (String) -> Void)?
     private let connection = SQLiteConnection()
-    private let metadataEncoder = JSONEncoder()
-    private let metadataDecoder = JSONDecoder()
+    // Mirror the CloudKit coding context so non-finite Starlink floats
+    // round-trip instead of silently nulling metadata_json on write.
+    private let metadataEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "+Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        return encoder
+    }()
+    private let metadataDecoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "+Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        return decoder
+    }()
     private let pruneInterval: TimeInterval = 60
     private var lastPruneAttempt: Date?
     private var statementCache: [String: OpaquePointer] = [:]
@@ -367,6 +536,13 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     private var mutationRevision: UInt64 = 0
     private let sqliteVariableNumberLimitOverride: Int?
     private let transactionObserver: (@Sendable (SQLiteHistoryTransactionEvent) -> Void)?
+    private let columnMigrationHookForTesting: (@Sendable (String, String) -> Void)?
+    /// Fired (detached) after append-driven retention pruning commits, with
+    /// the IDs that were pruned. Lets sync layers mirror retention deletions
+    /// to CloudKit. Explicit prune() does not fire it (the syncing wrapper
+    /// propagates those itself). Set via setRetentionPruneHandler.
+    private var retentionPruneHandler: (@Sendable ([UUID]) async -> Void)?
+    private var shouldMirrorRetentionDeletions: @Sendable () -> Bool = { false }
     private let remoteUpsertChunkSize: Int
     private let failingRemoteUpsertChunk: Int?
 
@@ -376,21 +552,41 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         logger: (@Sendable (String) -> Void)? = nil,
         sqliteVariableNumberLimitOverride: Int? = nil,
         transactionObserver: (@Sendable (SQLiteHistoryTransactionEvent) -> Void)? = nil,
+        columnMigrationHookForTesting: (@Sendable (String, String) -> Void)? = nil,
         remoteUpsertChunkSize: Int = 500,
         failingRemoteUpsertChunk: Int? = nil
     ) {
         self.queue = DispatchQueue(label: "PingScope.SQLiteHistoryStore.\(UUID().uuidString)", qos: .utility)
         self.url = url
-        self.retention = retention
         self.logger = logger
+        // A zero/negative retention would wipe history on first prune. Fall
+        // back to the default 7-day window and log the invalid value rather
+        // than clamping to a tiny floor that still deletes nearly everything.
+        if retention <= .zero {
+            logger?("invalid history retention \(retention); using default 7 days")
+            self.retention = .days(7)
+        } else {
+            self.retention = retention
+        }
         self.sqliteVariableNumberLimitOverride = sqliteVariableNumberLimitOverride
         self.transactionObserver = transactionObserver
+        self.columnMigrationHookForTesting = columnMigrationHookForTesting
         self.remoteUpsertChunkSize = max(1, remoteUpsertChunkSize)
         self.failingRemoteUpsertChunk = failingRemoteUpsertChunk
     }
 
     deinit {
         finalizeCachedStatements()
+    }
+
+    func setRetentionPruneHandler(
+        shouldMirrorDeletions: @escaping @Sendable () -> Bool,
+        _ handler: (@Sendable ([UUID]) async -> Void)?
+    ) {
+        queue.sync {
+            retentionPruneHandler = handler
+            shouldMirrorRetentionDeletions = shouldMirrorDeletions
+        }
     }
 
     func append(_ result: PingResult) async {
@@ -415,6 +611,8 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         guard !results.isEmpty else { return }
         try openIfNeeded()
         var pruneAttemptTimestamp: Date?
+        var prunedIDs: [UUID] = []
+        var prunedRowCount = 0
         try withImmediateTransaction {
             let newestTimestamp = try insertRows(results, synced: false, replacingExisting: false)
             if let newestTimestamp,
@@ -426,17 +624,34 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 // delivered in this batch. CloudKit can legitimately backfill
                 // older samples, so those rows must survive their insert transaction.
                 let pruneAnchor = min(newestTimestamp, Date())
-                try pruneSync(
+                let prune = try pruneSync(
                     olderThan: pruneAnchor.addingTimeInterval(-retention.seconds),
                     excludingIDs: results.map(\.id)
                 )
-                pruneAttemptTimestamp = newestTimestamp
+                prunedIDs = prune.ids
+                prunedRowCount = prune.deletedCount
+                // Clamped anchor, not the raw sample timestamp: storing a
+                // future newestTimestamp here would stall `shouldPrune`
+                // until the wall clock caught up (process lifetime).
+                pruneAttemptTimestamp = pruneAnchor
             }
+        }
+        // PASSIVE does not wait on readers in other processes or force an
+        // fsync like TRUNCATE; only run it when expired rows were reclaimed.
+        // It must run after the transaction commits (checkpointing inside a
+        // write transaction is not valid).
+        if prunedRowCount > 0 {
+            _ = try? execute("PRAGMA wal_checkpoint(PASSIVE);")
         }
         revision &+= 1
         if let pruneAttemptTimestamp {
             mutationRevision &+= 1
             lastPruneAttempt = pruneAttemptTimestamp
+        }
+        if !prunedIDs.isEmpty, let retentionPruneHandler {
+            let handler = retentionPruneHandler
+            let ids = prunedIDs
+            Task.detached { await handler(ids) }
         }
     }
 
@@ -460,10 +675,24 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func unsyncedSamples(limit: Int) async throws -> [PingResult] {
+    func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor? = nil) async throws -> [PingResult] {
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
-            return try self.queryUnsynced(limit: max(1, limit))
+            return try self.queryUnsynced(limit: max(1, limit), after: cursor)
+        }
+    }
+
+    func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        return try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            let json = String(decoding: try self.metadataEncoder.encode(ids.map(\.uuidString)), as: UTF8.self)
+            return try self.withStatement(
+                "SELECT id FROM ping_samples WHERE synced = 0 AND id IN (SELECT value FROM json_each(?));"
+            ) { statement in
+                self.bindText(json, to: 1, in: statement)
+                return Set(try self.sampleDeletionIDs(from: statement))
+            }
         }
     }
 
@@ -472,9 +701,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
             try self.withImmediateTransaction {
-                try self.executeIDBatches(ids: ids) { placeholders in
-                    "UPDATE ping_samples SET synced = 1 WHERE id IN (\(placeholders));"
-                }
+                try self.executeIDBatches(
+                    ids: ids, sql: "UPDATE ping_samples SET synced = 1 WHERE id IN (SELECT value FROM json_each(?));"
+                )
             }
         }
     }
@@ -631,7 +860,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         (try? await perform { self.mutationRevision }) ?? 0
     }
 
-    func exportSamples(host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL) async throws -> Int {
+    func exportSamples(
+        host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL, limit: Int? = nil
+    ) async throws -> Int {
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
             return try HistoryExporter.writeStreaming(
@@ -640,8 +871,38 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 sampleCount: nil,
                 to: url
             ) { writer in
-                try self.streamSamples(hostID: host.id, since: since, to: writer)
+                try self.streamSamples(hostID: host.id, since: since, limit: limit, to: writer)
             }
+        }
+    }
+
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] {
+        guard limit > 0 else { return [] }
+        do {
+            return try await performWithSQLiteRetry {
+                try self.openIfNeeded()
+                var ids: [UUID] = []
+                try self.withStatement(
+                    "SELECT id FROM ping_samples WHERE timestamp < ? ORDER BY timestamp ASC, id ASC LIMIT ?;"
+                ) { statement in
+                    sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
+                    sqlite3_bind_int(statement, 2, Int32(min(limit, 100_000)))
+                    while true {
+                        let result = sqlite3_step(statement)
+                        if result == SQLITE_DONE { break }
+                        guard result == SQLITE_ROW else {
+                            throw self.sqliteError(.stepFailed, code: result)
+                        }
+                        if let text = self.text(at: 0, in: statement), let id = UUID(uuidString: text) {
+                            ids.append(id)
+                        }
+                    }
+                }
+                return ids
+            }
+        } catch {
+            logger?("history sampleID query failed: \(error)")
+            throw error
         }
     }
 
@@ -649,7 +910,17 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         do {
             try await performWithSQLiteRetry {
                 try self.openIfNeeded()
-                try self.pruneSync(olderThan: cutoff)
+                // Keep pending cloud deletions and the rows they replace atomic.
+                var deletedCount = 0
+                try self.withImmediateTransaction {
+                    deletedCount = try self.pruneSync(olderThan: cutoff, collectIDsForHandler: false).deletedCount
+                }
+                // PASSIVE does not wait on readers in other processes or
+                // force an fsync like TRUNCATE; only run it when the DELETE
+                // actually reclaimed rows.
+                if deletedCount > 0 {
+                    _ = try? self.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                }
                 self.lastPruneAttempt = Date()
                 self.revision &+= 1
                 self.mutationRevision &+= 1
@@ -674,14 +945,137 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    func deleteSamples(ids: [UUID]) async throws {
+    func pendingSampleDeletionBatch(limit: Int, after id: UUID?) async throws -> [UUID] {
+        guard limit > 0 else { return [] }
+        return try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            // The primary-key order survives acknowledgement of the cursor
+            // row and lets a drain advance past unconfirmed tombstones.
+            let sql = id == nil
+                ? "SELECT id FROM pending_sample_deletions ORDER BY id ASC LIMIT ?;"
+                : "SELECT id FROM pending_sample_deletions WHERE id > ? ORDER BY id ASC LIMIT ?;"
+            return try self.withStatement(sql) { statement in
+                if let id {
+                    self.bindText(id.uuidString, to: 1, in: statement)
+                    sqlite3_bind_int64(statement, 2, Int64(limit))
+                } else {
+                    sqlite3_bind_int64(statement, 1, Int64(limit))
+                }
+                return try self.sampleDeletionIDs(from: statement)
+            }
+        }
+    }
+
+    func pendingSampleDeletions(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            return try self.pendingSampleDeletionsSync(matching: ids)
+        }
+    }
+
+    private func pendingSampleDeletionsSync(matching ids: [UUID]) throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        let json = String(decoding: try metadataEncoder.encode(ids.map(\.uuidString)), as: UTF8.self)
+        return try withStatement("SELECT id FROM pending_sample_deletions WHERE id IN (SELECT value FROM json_each(?));") { statement in
+            bindText(json, to: 1, in: statement)
+            return Set(try sampleDeletionIDs(from: statement))
+        }
+    }
+
+    private func sampleDeletionIDs(from statement: OpaquePointer) throws -> [UUID] {
+        var ids: [UUID] = []
+        while true {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { return ids }
+            guard result == SQLITE_ROW else { throw sqliteError(.stepFailed, code: result) }
+            if let text = text(at: 0, in: statement), let id = UUID(uuidString: text) { ids.append(id) }
+        }
+    }
+
+    func markPendingSampleDeletions(_ ids: [UUID]) async throws {
         guard !ids.isEmpty else { return }
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
             try self.withImmediateTransaction {
-                try self.executeIDBatches(ids: ids) { placeholders in
-                    "DELETE FROM ping_samples WHERE id IN (\(placeholders));"
+                try self.markPendingSampleDeletionsSync(ids)
+            }
+        }
+    }
+
+    func confirmSampleDeletions(_ ids: [UUID]) async throws {
+        guard !ids.isEmpty else { return }
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            try self.withImmediateTransaction {
+                try self.executeIDBatches(
+                    ids: ids, sql: "DELETE FROM pending_sample_deletions WHERE id IN (SELECT value FROM json_each(?));"
+                )
+            }
+        }
+    }
+
+    private func markPendingSampleDeletionsSync(_ ids: [UUID]) throws {
+        try withStatement("INSERT OR IGNORE INTO pending_sample_deletions (id) VALUES (?);") { statement in
+            for id in ids {
+                bindText(id.uuidString, to: 1, in: statement)
+                let result = sqlite3_step(statement)
+                guard result == SQLITE_DONE else { throw sqliteError(.stepFailed, code: result) }
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+            }
+        }
+    }
+
+    func rejectedHostVersionReceipt(
+        hostID: UUID, wireModifiedAt: Date, receivedAtIfNew: Date?
+    ) async throws -> Date? {
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            if let receivedAtIfNew {
+                try self.withStatement("""
+                    INSERT OR IGNORE INTO rejected_host_versions (host_id, wire_modified_at, received_at)
+                    VALUES (?, ?, ?);
+                    """) { statement in
+                    self.bindText(hostID.uuidString, to: 1, in: statement)
+                    sqlite3_bind_double(statement, 2, wireModifiedAt.timeIntervalSince1970)
+                    sqlite3_bind_double(statement, 3, receivedAtIfNew.timeIntervalSince1970)
+                    let result = sqlite3_step(statement)
+                    guard result == SQLITE_DONE else { throw self.sqliteError(.stepFailed, code: result) }
                 }
+            }
+            return try self.withStatement("""
+                SELECT received_at FROM rejected_host_versions WHERE host_id = ? AND wire_modified_at = ?;
+                """) { statement in
+                self.bindText(hostID.uuidString, to: 1, in: statement)
+                sqlite3_bind_double(statement, 2, wireModifiedAt.timeIntervalSince1970)
+                let result = sqlite3_step(statement)
+                if result == SQLITE_DONE { return nil }
+                guard result == SQLITE_ROW else { throw self.sqliteError(.stepFailed, code: result) }
+                return Date(timeIntervalSince1970: sqlite3_column_double(statement, 0))
+            }
+        }
+    }
+
+    func removeRejectedHostVersions(hostID: UUID) async throws {
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            try self.withStatement("DELETE FROM rejected_host_versions WHERE host_id = ?;") { statement in
+                self.bindText(hostID.uuidString, to: 1, in: statement)
+                let result = sqlite3_step(statement)
+                guard result == SQLITE_DONE else { throw self.sqliteError(.stepFailed, code: result) }
+            }
+        }
+    }
+
+    func deleteSamples(ids: [UUID], markPendingDeletions: Bool = false) async throws {
+        guard !ids.isEmpty else { return }
+        try await performWithSQLiteRetry {
+            try self.openIfNeeded()
+            try self.withImmediateTransaction {
+                if markPendingDeletions { try self.markPendingSampleDeletionsSync(ids) }
+                try self.executeIDBatches(
+                    ids: ids, sql: "DELETE FROM ping_samples WHERE id IN (SELECT value FROM json_each(?));"
+                )
             }
             self.revision &+= 1
             self.mutationRevision &+= 1
@@ -737,7 +1131,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         do {
             sqlite3_busy_timeout(handle, 2_000)
             try execute("PRAGMA journal_mode=WAL;")
+            // synchronous=NORMAL trades a power-loss durability window for
+            // speed (documented SQLite tradeoff; app crash/kill is safe).
             try execute("PRAGMA synchronous=NORMAL;")
+            try execute("PRAGMA journal_size_limit=8388608;")
             try execute("""
             CREATE TABLE IF NOT EXISTS ping_samples (
                 id TEXT PRIMARY KEY,
@@ -762,10 +1159,26 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try addColumnIfNeeded(table: "ping_samples", column: "network_name_top", definition: "TEXT")
             try addColumnIfNeeded(table: "ping_samples", column: "is_vpn", definition: "INTEGER")
             try addColumnIfNeeded(table: "ping_samples", column: "synced", definition: "INTEGER NOT NULL DEFAULT 0")
-            try execute("CREATE INDEX IF NOT EXISTS ping_samples_host_time ON ping_samples(host_id, timestamp);")
+            // ping_samples_host_time was a redundant prefix of host_time_id;
+            // drop it from existing databases (new ones never create it).
+            try execute("DROP INDEX IF EXISTS ping_samples_host_time;")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_host_time_id ON ping_samples(host_id, timestamp, id);")
             try execute("CREATE INDEX IF NOT EXISTS ping_samples_timestamp ON ping_samples(timestamp);")
-            try execute("CREATE INDEX IF NOT EXISTS ping_samples_unsynced_time ON ping_samples(synced, timestamp DESC);")
+            try execute("CREATE INDEX IF NOT EXISTS ping_samples_unsynced_time_id ON ping_samples(synced, timestamp DESC, id DESC);")
+            try execute("DROP INDEX IF EXISTS ping_samples_unsynced_time;")
+            try execute("""
+            CREATE TABLE IF NOT EXISTS pending_sample_deletions (
+                id TEXT PRIMARY KEY
+            );
+            """)
+            try execute("""
+            CREATE TABLE IF NOT EXISTS rejected_host_versions (
+                host_id TEXT NOT NULL,
+                wire_modified_at REAL NOT NULL,
+                received_at REAL NOT NULL,
+                PRIMARY KEY (host_id, wire_modified_at)
+            );
+            """)
         } catch {
             // Never cache a half-initialized connection: openIfNeeded no-ops once
             // connection.db is set, which would make withSQLiteRetry retry against
@@ -793,7 +1206,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         replacingExisting: Bool
     ) throws {
         try withImmediateTransaction {
-            _ = try insertRows(results, synced: synced, replacingExisting: replacingExisting)
+            // A local deletion may race the receiver's earlier lookup. Check
+            // pending tombstones in the same transaction as the remote insert.
+            let pending = synced ? try pendingSampleDeletionsSync(matching: results.map(\.id)) : []
+            _ = try insertRows(results.filter { !pending.contains($0.id) }, synced: synced, replacingExisting: replacingExisting)
         }
     }
 
@@ -833,7 +1249,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         bindText(result.id.uuidString, to: 1, in: statement)
         bindText(result.hostID.uuidString, to: 2, in: statement)
         bindText(result.address, to: 3, in: statement)
-        bindText(result.method.rawValue, to: 4, in: statement)
+        bindText(result.methodRawValue, to: 4, in: statement)
         if let port = result.port {
             sqlite3_bind_int64(statement, 5, Int64(port))
         } else {
@@ -845,8 +1261,11 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         } else {
             sqlite3_bind_null(statement, 7)
         }
-        if let failureReason = result.failureReason {
-            bindText(failureReason.rawValue, to: 8, in: statement)
+        if let failureReason = result.failureReasonRawValue {
+            // Local SQLite is not a wire format: keep the concrete case (or a
+            // newer peer's raw unknown string) so reloads/exports/re-upload
+            // retain it; older builds degrade unknown strings without crashing.
+            bindText(failureReason, to: 8, in: statement)
         } else {
             sqlite3_bind_null(statement, 8)
         }
@@ -1050,22 +1469,14 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    private func executeIDBatches(
-        ids: [UUID],
-        statement: (String) -> String
-    ) throws {
-        guard let db = connection.db else {
-            throw SQLiteHistoryError.openFailed(message: "database is not open")
-        }
-        let variableLimit = max(1, Int(sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, -1)))
-        for startIndex in stride(from: 0, to: ids.count, by: variableLimit) {
-            let endIndex = min(ids.count, startIndex + variableLimit)
-            let chunk = ids[startIndex..<endIndex]
-            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
-            try withStatement(statement(placeholders)) { prepared in
-                for (offset, id) in chunk.enumerated() {
-                    bindText(id.uuidString, to: Int32(offset + 1), in: prepared)
-                }
+    private func executeIDBatches(ids: [UUID], sql: String) throws {
+        // Bound the temporary JSON and reuse one statement across partial acknowledgements.
+        let batchSize = 1_000
+        for startIndex in stride(from: 0, to: ids.count, by: batchSize) {
+            let endIndex = min(ids.count, startIndex + batchSize)
+            let data = try metadataEncoder.encode(ids[startIndex..<endIndex].map(\.uuidString))
+            try withStatement(sql) { prepared in
+                bindText(String(decoding: data, as: UTF8.self), to: 1, in: prepared)
                 let result = sqlite3_step(prepared)
                 guard result == SQLITE_DONE else {
                     throw sqliteError(.stepFailed, code: result)
@@ -1086,7 +1497,8 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                CASE WHEN json_valid(metadata_json)
                     THEN json_extract(metadata_json, '$.starlink.popPingDropRate')
                END,
-               network_interface_top, network_name_top
+               COALESCE(network_interface_top, network_interface),
+               COALESCE(network_name_top, network_name)
         FROM ping_samples
         WHERE host_id IN (\(placeholders)) AND timestamp >= ? AND timestamp <= ?
         ORDER BY host_id ASC, timestamp ASC, id ASC;
@@ -1112,19 +1524,26 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    private func queryUnsynced(limit: Int) throws -> [PingResult] {
+    private func queryUnsynced(limit: Int, after cursor: PingHistoryOutboxCursor?) throws -> [PingResult] {
+        let cursorCondition = cursor == nil ? "" : " AND (timestamp, id) < (?, ?)"
         let sql = """
         SELECT id, host_id, address, method, port, timestamp, latency_ms, failure_reason, metadata_note, metadata_json,
                latitude, longitude, horizontal_accuracy, network_name, network_interface,
                network_interface_top, network_name_top, is_vpn
         FROM ping_samples
-        WHERE synced = 0
-        ORDER BY timestamp DESC
+        WHERE synced = 0\(cursorCondition)
+        ORDER BY timestamp DESC, id DESC
         LIMIT ?;
         """
         var results: [PingResult] = []
         try withStatement(sql) { statement in
-            sqlite3_bind_int64(statement, 1, Int64(limit))
+            if let cursor {
+                sqlite3_bind_double(statement, 1, cursor.timestamp.timeIntervalSince1970)
+                bindText(cursor.id.uuidString, to: 2, in: statement)
+                sqlite3_bind_int64(statement, 3, Int64(limit))
+            } else {
+                sqlite3_bind_int64(statement, 1, Int64(limit))
+            }
             var stepResult = sqlite3_step(statement)
             while stepResult == SQLITE_ROW {
                 if let result = result(from: statement) { results.append(result) }
@@ -1135,19 +1554,21 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         return results
     }
 
-    private func streamSamples(hostID: UUID, since: Date, to writer: HistoryExportSampleWriter) throws -> Int {
+    private func streamSamples(hostID: UUID, since: Date, limit: Int?, to writer: HistoryExportSampleWriter) throws -> Int {
         let sql = """
         SELECT id, host_id, address, method, port, timestamp, latency_ms, failure_reason, metadata_note, metadata_json,
                latitude, longitude, horizontal_accuracy, network_name, network_interface,
                network_interface_top, network_name_top, is_vpn
         FROM ping_samples
         WHERE host_id = ? AND timestamp >= ?
-        ORDER BY timestamp ASC;
+        ORDER BY timestamp ASC LIMIT ?;
         """
         var count = 0
         try withStatement(sql) { statement in
             bindText(hostID.uuidString, to: 1, in: statement)
             sqlite3_bind_double(statement, 2, since.timeIntervalSince1970)
+            // A negative SQLite LIMIT preserves the app's full history export.
+            sqlite3_bind_int64(statement, 3, Int64(limit ?? -1))
 
             var stepResult = sqlite3_step(statement)
             while stepResult == SQLITE_ROW {
@@ -1164,16 +1585,38 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         return count
     }
 
-    private func pruneSync(olderThan cutoff: Date, excludingIDs: [UUID] = []) throws {
+    private struct PruneResult {
+        let ids: [UUID]
+        let deletedCount: Int
+    }
+
+    private func pruneSync(
+        olderThan cutoff: Date,
+        excludingIDs: [UUID] = [],
+        collectIDsForHandler: Bool = true
+    ) throws -> PruneResult {
+        // Collect IDs about to be deleted when a retention-prune handler is
+        // installed for append callbacks or durable mirroring. Explicit
+        // pruning discards callback IDs, so it can skip that scan when sync
+        // is off. Mirroring stays inside the surrounding delete transaction.
+        var prunedIDs: [UUID] = []
+        let shouldMirror = retentionPruneHandler != nil && shouldMirrorRetentionDeletions()
+        if retentionPruneHandler != nil, collectIDsForHandler || shouldMirror {
+            prunedIDs = try prunedSampleIDs(olderThan: cutoff, excludingIDs: excludingIDs)
+            if shouldMirror {
+                try markPendingSampleDeletionsSync(prunedIDs)
+            }
+        }
         guard !excludingIDs.isEmpty else {
-            try withStatement("DELETE FROM ping_samples WHERE timestamp < ?;") { statement in
+            let deleted = try withStatement("DELETE FROM ping_samples WHERE timestamp < ?;") { statement -> Int in
                 sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
                 let result = sqlite3_step(statement)
                 guard result == SQLITE_DONE else {
                     throw sqliteError(.stepFailed, code: result)
                 }
+                return Int(sqlite3_changes(connection.db))
             }
-            return
+            return PruneResult(ids: prunedIDs, deletedCount: deleted)
         }
         let encodedIDs = try metadataEncoder.encode(excludingIDs.map(\.uuidString))
         guard let jsonIDs = String(data: encodedIDs, encoding: .utf8) else {
@@ -1184,14 +1627,50 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         WHERE timestamp < ?
           AND id NOT IN (SELECT value FROM json_each(?));
         """
-        try withStatement(sql) { statement in
+        let deleted = try withStatement(sql) { statement -> Int in
             sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
             bindText(jsonIDs, to: 2, in: statement)
             let result = sqlite3_step(statement)
             guard result == SQLITE_DONE else {
                 throw sqliteError(.stepFailed, code: result)
             }
+            return Int(sqlite3_changes(connection.db))
         }
+        return PruneResult(ids: prunedIDs, deletedCount: deleted)
+    }
+
+    private func prunedSampleIDs(olderThan cutoff: Date, excludingIDs: [UUID]) throws -> [UUID] {
+        var ids: [UUID] = []
+        func collect(_ sql: String, bindExclusions: (OpaquePointer) throws -> Void) throws {
+            try withStatement(sql) { statement in
+                sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
+                try bindExclusions(statement)
+                while true {
+                    let result = sqlite3_step(statement)
+                    if result == SQLITE_DONE { break }
+                    guard result == SQLITE_ROW else {
+                        throw sqliteError(.stepFailed, code: result)
+                    }
+                    if let text = text(at: 0, in: statement), let id = UUID(uuidString: text) {
+                        ids.append(id)
+                    }
+                }
+            }
+        }
+        if excludingIDs.isEmpty {
+            try collect("SELECT id FROM ping_samples WHERE timestamp < ?;") { _ in }
+        } else {
+            let encodedIDs = try metadataEncoder.encode(excludingIDs.map(\.uuidString))
+            guard let jsonIDs = String(data: encodedIDs, encoding: .utf8) else {
+                throw SQLiteHistoryError.stepFailed(code: SQLITE_MISMATCH, message: "unable to encode retention exclusions")
+            }
+            try collect(
+                "SELECT id FROM ping_samples WHERE timestamp < ? AND id NOT IN (SELECT value FROM json_each(?));"
+            ) { statement in
+                bindText(jsonIDs, to: 2, in: statement)
+            }
+        }
+        return ids
     }
 
     private func weeklyDigestSample(from statement: OpaquePointer) -> HistoryWeeklyDigestSample? {
@@ -1210,15 +1689,23 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 ? value
                 : nil
         }
-        let lossFractionOverride = sqlite3_column_type(statement, 5) == SQLITE_NULL
-            ? nil
-            : sqlite3_column_double(statement, 5)
+        // Only accept a finite numeric JSON value. Non-finite Starlink rates
+        // are stored as text ("NaN"/"+Infinity"); sqlite3_column_double on
+        // TEXT would silently turn them into 0.0 (zero loss) instead of nil.
+        let lossColumnType = sqlite3_column_type(statement, 5)
+        let lossFractionOverride: Double?
+        if lossColumnType == SQLITE_FLOAT || lossColumnType == SQLITE_INTEGER {
+            let value = sqlite3_column_double(statement, 5)
+            lossFractionOverride = value.isFinite ? value : nil
+        } else {
+            lossFractionOverride = nil
+        }
         return HistoryWeeklyDigestSample(
             id: id,
             hostID: hostID,
             timestamp: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2)),
             latencyMilliseconds: latencyMilliseconds,
-            failureReason: text(at: 4, in: statement).flatMap(FailureReason.init(rawValue:)),
+            failureReason: text(at: 4, in: statement).map { FailureReason(rawValue: $0) ?? .unknown },
             lossFractionOverride: lossFractionOverride,
             networkInterface: text(at: 6, in: statement),
             networkName: text(at: 7, in: statement)
@@ -1254,6 +1741,22 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
 
     private func addColumnIfNeeded(table: String, column: String, definition: String) throws {
         guard connection.db != nil else { throw SQLiteHistoryError.openFailed(message: "database is not open") }
+        guard try !columnExists(table: table, column: column) else { return }
+        columnMigrationHookForTesting?(table, column)
+        do {
+            try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+        } catch {
+            // Two processes opening a pre-migration DB concurrently can both
+            // observe the missing column; the loser's ALTER fails. Confirm the
+            // column now exists instead of matching SQLite's English error
+            // wording, and only then treat it as success.
+            if try !columnExists(table: table, column: column) {
+                throw error
+            }
+        }
+    }
+
+    private func columnExists(table: String, column: String) throws -> Bool {
         let escapedTable = table.replacingOccurrences(of: "'", with: "''")
         var exists = false
         try withStatement("PRAGMA table_info('\(escapedTable)');") { statement in
@@ -1264,9 +1767,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 }
             }
         }
-        if !exists {
-            try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
-        }
+        return exists
     }
 
     private func withStatement<Value>(
@@ -1326,10 +1827,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
               let hostIDText = text(at: 1, in: statement),
               let hostID = UUID(uuidString: hostIDText),
               let address = text(at: 2, in: statement),
-              let methodText = text(at: 3, in: statement),
-              let method = PingMethod(rawValue: methodText) else {
+              let methodText = text(at: 3, in: statement) else {
             return nil
         }
+        let method = PingMethod(rawValue: methodText) ?? .tcp
 
         let port: UInt16?
         if sqlite3_column_type(statement, 4) == SQLITE_NULL {
@@ -1353,7 +1854,8 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 latency = nil
             }
         }
-        let failureReason = text(at: 7, in: statement).flatMap(FailureReason.init(rawValue:))
+        let failureReasonText = text(at: 7, in: statement)
+        let failureReason = failureReasonText.map { FailureReason(rawValue: $0) ?? .unknown }
         let metadata: ProbeMetadata
         if let metadataText = text(at: 9, in: statement),
            let metadataData = metadataText.data(using: .utf8),
@@ -1393,17 +1895,26 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             networkInterface: text(at: 15, in: statement),
             networkName: text(at: 16, in: statement),
             isVPN: sqlite3_column_type(statement, 17) != SQLITE_NULL
-                && sqlite3_column_int(statement, 17) != 0
+                && sqlite3_column_int(statement, 17) != 0,
+            preservedForeignMethodRawValue: methodText,
+            preservedForeignFailureReasonRawValue: failureReasonText
         )
     }
 
     private func bindText(_ value: String, to index: Int32, in statement: OpaquePointer) {
-        sqlite3_bind_text(statement, index, value, -1, sqliteTransient)
+        // Explicit UTF-8 byte length preserves embedded NULs (raw foreign
+        // method/failure-reason values can contain them).
+        value.withCString { cString in
+            _ = sqlite3_bind_text(statement, index, cString, Int32(value.utf8.count), sqliteTransient)
+        }
     }
 
     private func text(at index: Int32, in statement: OpaquePointer) -> String? {
         guard let pointer = sqlite3_column_text(statement, index) else { return nil }
-        return String(cString: pointer)
+        let byteCount = Int(sqlite3_column_bytes(statement, index))
+        guard byteCount > 0 else { return "" }
+        let data = Data(bytes: pointer, count: byteCount)
+        return String(data: data, encoding: .utf8)
     }
 }
 
@@ -1431,9 +1942,12 @@ private enum SQLiteHistoryError: Error, CustomStringConvertible {
     var isTransient: Bool {
         switch self {
         case .openFailed:
-            false
+            return false
         case .prepareFailed(let code, _), .stepFailed(let code, _):
-            code == SQLITE_BUSY || code == SQLITE_LOCKED
+            // Extended result codes (SQLITE_BUSY_SNAPSHOT=517 etc.) share the
+            // primary code in the low byte.
+            let primaryCode = code & 0xFF
+            return primaryCode == SQLITE_BUSY || primaryCode == SQLITE_LOCKED
         }
     }
 }

@@ -107,10 +107,12 @@ public struct PingScopeLiveActivityHostRow: Codable, Hashable, Sendable {
             hostID: try container.decode(UUID.self, forKey: .hostID),
             displayName: try container.decode(String.self, forKey: .displayName),
             endpointCaption: try container.decode(String.self, forKey: .endpointCaption),
-            status: try container.decode(PingScopeLiveActivityHealthStatus.self, forKey: .status),
+            // Lossy on unknown status (a future build's case must not make
+            // a persisted activity unrenderable by this build).
+            status: (try? container.decodeIfPresent(PingScopeLiveActivityHealthStatus.self, forKey: .status)) ?? nil ?? .noData,
             latestLatencyMilliseconds: try container.decodeIfPresent(Int.self, forKey: .latestLatencyMilliseconds),
-            samples: try container.decode([Int].self, forKey: .samples),
-            isStale: try container.decode(Bool.self, forKey: .isStale),
+            samples: (try? container.decodeIfPresent([Int].self, forKey: .samples)) ?? nil ?? [],
+            isStale: (try? container.decodeIfPresent(Bool.self, forKey: .isStale)) ?? nil ?? true,
             isDefaultGateway: try container.decodeIfPresent(Bool.self, forKey: .isDefaultGateway) ?? false,
             identityColor: (try? container.decodeIfPresent(WidgetGraphDisplayColor.self, forKey: .identityColor)) ?? nil
         )
@@ -184,7 +186,7 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
             self.showsDynamicIslandDetails = showsDynamicIslandDetails
         }
 
-        private enum CodingKeys: String, CodingKey {
+        enum CodingKeys: String, CodingKey {
             case latencyMilliseconds
             case status
             case lastUpdatedAt
@@ -200,13 +202,13 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.init(
                 latencyMilliseconds: try container.decodeIfPresent(Int.self, forKey: .latencyMilliseconds),
-                status: try container.decode(PingScopeLiveActivityHealthStatus.self, forKey: .status),
+                status: (try? container.decodeIfPresent(PingScopeLiveActivityHealthStatus.self, forKey: .status)) ?? nil ?? .noData,
                 lastUpdatedAt: try container.decodeIfPresent(Date.self, forKey: .lastUpdatedAt),
-                remainingSeconds: try container.decode(Int.self, forKey: .remainingSeconds),
-                isStale: try container.decode(Bool.self, forKey: .isStale),
+                remainingSeconds: (try? container.decodeIfPresent(Int.self, forKey: .remainingSeconds)) ?? nil ?? 0,
+                isStale: (try? container.decodeIfPresent(Bool.self, forKey: .isStale)) ?? nil ?? true,
                 failureMessage: try container.decodeIfPresent(String.self, forKey: .failureMessage),
-                mode: try container.decodeIfPresent(PingScopeLiveActivityMode.self, forKey: .mode) ?? .focused,
-                hostRows: try container.decodeIfPresent([PingScopeLiveActivityHostRow].self, forKey: .hostRows) ?? [],
+                mode: (try? container.decodeIfPresent(PingScopeLiveActivityMode.self, forKey: .mode)) ?? nil ?? .focused,
+                hostRows: (try? container.decode(LossyArray<PingScopeLiveActivityHostRow>.self, forKey: .hostRows))?.elements ?? [],
                 showsDynamicIslandDetails: try container.decodeIfPresent(Bool.self, forKey: .showsDynamicIslandDetails) ?? true
             )
         }
@@ -258,8 +260,8 @@ public struct PingScopeLiveActivityAttributes: Codable, Sendable {
             hostID: try container.decode(UUID.self, forKey: .hostID),
             hostName: try container.decode(String.self, forKey: .hostName),
             address: try container.decode(String.self, forKey: .address),
-            method: try container.decode(PingScopeLiveActivityMethod.self, forKey: .method),
-            duration: try container.decode(PingScopeLiveActivityDuration.self, forKey: .duration),
+            method: (try? container.decodeIfPresent(PingScopeLiveActivityMethod.self, forKey: .method)) ?? nil ?? .tcp,
+            duration: (try? container.decodeIfPresent(PingScopeLiveActivityDuration.self, forKey: .duration)) ?? nil ?? .continuous,
             identityColor: (try? container.decodeIfPresent(WidgetGraphDisplayColor.self, forKey: .identityColor)) ?? nil
         )
     }

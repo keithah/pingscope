@@ -17,9 +17,24 @@ public struct PingScopeExtensionControlStateProjection: Sendable {
     }
 
     public static func load() -> Self {
-        let defaults = UserDefaults(suiteName: "group.com.hadm.pingscope")
+        load(from: UserDefaults(suiteName: "group.com.hadm.pingscope"))
+    }
+
+    static func load(from defaults: UserDefaults?) -> Self {
         let data = defaults?.data(forKey: "PingScopeWidgetSnapshot")
-        let monitoring = data.flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0).monitoring?.isActive } ?? false
+        let snapshot = data.flatMap { data in
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try? decoder.decode(Snapshot.self, from: data)
+        }
+        // A days-old snapshot must not report "Monitoring On": require a
+        // fresh generatedAt (same freshness window as widget staleness). A
+        // timestamp in our future is not proof of a live monitoring session.
+        let now = Date()
+        let isFresh = snapshot?.generatedAt.map {
+            Self.isSnapshotFresh(generatedAt: $0, now: now)
+        } ?? false
+        let monitoring = (snapshot?.monitoring?.isActive == true) && isFresh
         return .init(
             isMonitoring: monitoring,
             statusText: monitoring ? "Monitoring On" : "Monitoring Off",
@@ -27,8 +42,13 @@ public struct PingScopeExtensionControlStateProjection: Sendable {
         )
     }
 
+    static func isSnapshotFresh(generatedAt: Date, now: Date) -> Bool {
+        generatedAt <= now && !WidgetContentFreshness.isStale(contentGeneratedAt: generatedAt, at: now)
+    }
+
     private struct Snapshot: Decodable {
         let monitoring: Monitoring?
+        let generatedAt: Date?
         struct Monitoring: Decodable { let isActive: Bool }
     }
 }

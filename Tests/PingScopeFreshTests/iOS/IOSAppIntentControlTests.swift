@@ -44,6 +44,52 @@ final class IOSAppIntentControlTests: XCTestCase {
         )
     }
 
+    func testStartHostResolutionRejectsUnsavedFallbacksAndPreservesPersistedFallbackIDsReadOnly() throws {
+        for unreadableLegacy in [true, false] {
+            for hasPersistedFallback in [true, false] {
+                let sharedSuite = "IntentFallback.shared.\(UUID().uuidString)"
+                let legacySuite = "IntentFallback.legacy.\(UUID().uuidString)"
+                let shared = try XCTUnwrap(UserDefaults(suiteName: sharedSuite))
+                let legacy = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+                defer {
+                    shared.removePersistentDomain(forName: sharedSuite)
+                    legacy.removePersistentDomain(forName: legacySuite)
+                }
+                let unreadable = Data("future host format".utf8)
+                (unreadableLegacy ? legacy : shared).set(unreadable, forKey: SharedHostStoreKeys.current)
+                let savedFallback = HostConfig(displayName: "Fallback", address: "example.com")
+                if hasPersistedFallback {
+                    _ = PingScopeIOSHostStore(
+                        defaults: shared, defaultHosts: [savedFallback],
+                        migratesFromStandard: true, legacyDefaults: legacy
+                    ).load()
+                }
+                let intentDefault = HostConfig(displayName: "Fallback", address: "example.com")
+                let intentStore = PingScopeIOSHostStore(
+                    defaults: shared, defaultHosts: [intentDefault],
+                    migratesFromStandard: true, legacyDefaults: legacy
+                )
+                let sharedBefore = NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:])
+                let legacyBefore = NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:])
+                let hosts = intentStore.loadHostsReadOnly()
+                let expected = hasPersistedFallback
+                    ? PingScopeIOSIntentHostResolution.found(savedFallback)
+                    : .notFound
+                let requested = hasPersistedFallback ? savedFallback : intentDefault
+
+                XCTAssertEqual(hosts, hasPersistedFallback ? [savedFallback] : [])
+                XCTAssertEqual(PingScopeIOSIntentHostResolver.resolve(
+                    PingScopeIOSIntentHostReference(id: requested.id, name: requested.displayName), in: hosts
+                ), expected)
+                XCTAssertEqual(PingScopeIOSIntentHostResolver.resolve(
+                    PingScopeIOSIntentHostReference(name: requested.displayName), in: hosts
+                ), expected)
+                XCTAssertEqual(NSDictionary(dictionary: shared.persistentDomain(forName: sharedSuite) ?? [:]), sharedBefore)
+                XCTAssertEqual(NSDictionary(dictionary: legacy.persistentDomain(forName: legacySuite) ?? [:]), legacyBefore)
+            }
+        }
+    }
+
     func testStatusProjectionRepresentsFocusedAndAllHostsSnapshots() {
         let homeID = UUID()
         let serviceID = UUID()
@@ -94,6 +140,60 @@ final class IOSAppIntentControlTests: XCTestCase {
             allProjection.outputText,
             "All Hosts — Home: Healthy, 18 ms; Service: Degraded, 220 ms"
         )
+    }
+
+    func testFocusedIntentReadsSelectedHostEvenWhenItIsNotFirst() {
+        let other = UUID(), selected = UUID()
+        var snapshot = makeSnapshot(
+            primaryHostID: selected,
+            hosts: [
+                makeWidgetHost(id: other, name: "Router", isPrimary: false),
+                makeWidgetHost(id: selected, name: "Service", isPrimary: true)
+            ],
+            health: [
+                makeWidgetHealth(hostID: other, status: .down, latency: nil),
+                makeWidgetHealth(hostID: selected, status: .healthy, latency: 21.5)
+            ],
+            monitoring: WidgetMonitoringContext(isActive: true, scope: .focused)
+        )
+        let projection = PingScopeIOSStatusIntentProjection(snapshot: snapshot)
+        XCTAssertEqual(projection.title, "Service")
+        XCTAssertEqual(projection.outputText, "Service: Healthy, 22 ms")
+        snapshot.primaryHostID = UUID()
+        XCTAssertEqual(PingScopeIOSStatusIntentProjection(snapshot: snapshot).title, "Service")
+    }
+
+    func testExpiredOrFutureSnapshotCannotReportActiveMonitoring() {
+        let id = UUID()
+        let snapshot = makeSnapshot(
+            primaryHostID: id,
+            hosts: [makeWidgetHost(id: id, name: "Service", isPrimary: true)],
+            health: [makeWidgetHealth(hostID: id, status: .healthy, latency: 20)],
+            monitoring: WidgetMonitoringContext(isActive: true, scope: .focused)
+        )
+        for age: TimeInterval in [-1, 3600, 86400] {
+            let now = snapshot.generatedAt.addingTimeInterval(age)
+            XCTAssertEqual(PingScopeIOSStatusIntentProjection(snapshot: snapshot, now: now).mode, .empty)
+            XCTAssertFalse(PingScopeIOSControlStateProjection(snapshot: snapshot, now: now).isMonitoring)
+        }
+        let fresh = snapshot.generatedAt.addingTimeInterval(3599)
+        XCTAssertTrue(PingScopeIOSControlStateProjection(snapshot: snapshot, now: fresh).isMonitoring)
+    }
+
+    func testIntentToleratesDuplicateHealthAndUnrepresentableLatency() {
+        let id = UUID()
+        let snapshot = makeSnapshot(
+            primaryHostID: nil,
+            hosts: [makeWidgetHost(id: id, name: "Service", isPrimary: true)],
+            health: [
+                makeWidgetHealth(hostID: id, status: .down, latency: nil),
+                makeWidgetHealth(hostID: id, status: .healthy, latency: .greatestFiniteMagnitude)
+            ],
+            monitoring: WidgetMonitoringContext(isActive: true, scope: .focused)
+        )
+        let projection = PingScopeIOSStatusIntentProjection(snapshot: snapshot)
+        XCTAssertEqual(projection.summary, "Healthy")
+        XCTAssertEqual(projection.outputText, "Service: Healthy")
     }
 
     func testStatusProjectionRepresentsEmptyAndMonitoringOffStates() {
@@ -174,7 +274,7 @@ final class IOSAppIntentControlTests: XCTestCase {
                     isMonitoring: false
                 )
             ),
-            .none
+            .stop, "A cold-launch stop must persist even without an active session"
         )
     }
 
@@ -304,6 +404,48 @@ final class IOSAppIntentControlTests: XCTestCase {
         XCTAssertEqual(store.takePending(), request)
         XCTAssertNil(store.takePending())
     }
+
+    func testIntentRequestDecodesWidgetExtensionWireForms() throws {
+        // The widget extension enqueues its own payload-free enum type under
+        // the same defaults key. Its synthesized wire form is the keyed
+        // object; a plain-string form must also decode so neither writer
+        // can silently lose a Control Center start/stop.
+        let decoder = JSONDecoder()
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#"{"start":{}}"#.utf8)),
+            .start(hostID: nil)
+        )
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#"{"stop":{}}"#.utf8)),
+            .stop
+        )
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#""start""#.utf8)),
+            .start(hostID: nil)
+        )
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#""stop""#.utf8)),
+            .stop
+        )
+        let hostID = UUID()
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#"{"start":{"hostID":"\#(hostID.uuidString)"}}"#.utf8)),
+            .start(hostID: hostID)
+        )
+    }
+
+    func testIntentCommandStoreDoesNotConsumeUndecodablePayload() {
+        let suiteName = "IOSAppIntentCommandTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = PingScopeIOSIntentCommandStore(defaults: defaults)
+        defaults.set(Data("not-json".utf8), forKey: PingScopeIOSIntentCommandStore.defaultKey)
+
+        XCTAssertNil(store.takePending())
+        // The payload must survive a failed decode instead of being
+        // destroyed before the decode attempt.
+        XCTAssertNotNil(defaults.data(forKey: PingScopeIOSIntentCommandStore.defaultKey))
+    }
 }
 
 private func makeSnapshot(
@@ -318,7 +460,7 @@ private func makeSnapshot(
         health: health,
         recentSamples: [],
         networkStatus: .connected,
-        generatedAt: Date(timeIntervalSince1970: 1_752_580_800),
+        generatedAt: Date(),
         monitoring: monitoring
     )
 }

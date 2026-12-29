@@ -18,6 +18,7 @@ public enum PingScopeCloudKitModel {
         public static let timestamp = "timestamp"
         public static let latencyMilliseconds = "latencyMs"
         public static let failureReason = "failureReason"
+        public static let failureReasonDetail = "failureReasonDetail"
         public static let metadataNote = "metadataNote"
         public static let metadataJSON = "metadataJSON"
         public static let latitude = "latitude"

@@ -32,6 +32,8 @@ public struct PingScopeIOSHostRowSnapshot: Equatable, Sendable {
     public let status: HealthStatus
     public let latestLatencyMilliseconds: Double?
     public let samples: [PingResult]
+    /// The latency graph drops failures. An outage is still a measurement.
+    public let hasMeasurements: Bool
     public let isStale: Bool
     public let isCached: Bool
     public let isDefaultGateway: Bool
@@ -60,6 +62,7 @@ public struct PingScopeIOSHostRowSnapshot: Equatable, Sendable {
         status: HealthStatus,
         latestLatencyMilliseconds: Double?,
         samples: [PingResult],
+        hasMeasurements: Bool,
         isStale: Bool,
         isCached: Bool = false,
         isDefaultGateway: Bool = false,
@@ -72,6 +75,7 @@ public struct PingScopeIOSHostRowSnapshot: Equatable, Sendable {
         self.status = status
         self.latestLatencyMilliseconds = latestLatencyMilliseconds
         self.samples = samples
+        self.hasMeasurements = hasMeasurements
         self.isStale = isStale
         self.isCached = isCached
         self.isDefaultGateway = isDefaultGateway
@@ -89,7 +93,7 @@ public struct PingScopeIOSHostRowSnapshot: Equatable, Sendable {
     ) {
         self.hostID = host.id
         self.displayName = host.displayName
-        self.endpointCaption = "\(host.method.displayName) \(host.address)"
+        self.endpointCaption = "\(host.methodDisplayName) \(host.address)"
         self.status = health?.status ?? .noData
         if isCached {
             self.latestLatencyMilliseconds = samples
@@ -100,6 +104,7 @@ public struct PingScopeIOSHostRowSnapshot: Equatable, Sendable {
         } else {
             self.latestLatencyMilliseconds = health?.latestResult?.latency?.milliseconds
         }
+        self.hasMeasurements = health?.latestResult != nil || !samples.isEmpty
         self.samples = PingScopeIOSLatencySampleReducer.reduce(samples, limit: sampleLimit)
         self.isStale = isStale
         self.isCached = isCached
@@ -116,6 +121,7 @@ public struct PingScopeIOSHostRowSnapshot: Equatable, Sendable {
             status: status,
             latestLatencyMilliseconds: latestLatencyMilliseconds,
             samples: PingScopeIOSLatencySampleReducer.reduce(samples, limit: PingScopeIOSLatencySampleReducer.defaultLimit),
+            hasMeasurements: hasMeasurements,
             isStale: isStale,
             isCached: isCached,
             isDefaultGateway: isDefaultGateway,

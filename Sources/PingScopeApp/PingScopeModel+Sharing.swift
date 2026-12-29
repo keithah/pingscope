@@ -160,9 +160,9 @@ extension PingScopeModel {
         }
         guard let primaryHost else { return "No monitored host" }
         if let port = primaryHost.port {
-            return "\(primaryHost.method.displayName) \(primaryHost.address):\(port)"
+            return "\(primaryHost.methodDisplayName) \(primaryHost.address):\(port)"
         }
-        return "\(primaryHost.method.displayName) \(primaryHost.address)"
+        return "\(primaryHost.methodDisplayName) \(primaryHost.address)"
     }
 
     private func presentShareGraph(_ presentation: PingScopeShareGraphPresentation) {

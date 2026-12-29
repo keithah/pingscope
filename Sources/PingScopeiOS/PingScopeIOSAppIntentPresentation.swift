@@ -47,6 +47,11 @@ public struct PingScopeIOSIntentHostStatus: Equatable, Sendable {
     public let status: HealthStatus
     public let latencyMilliseconds: Double?
 
+    fileprivate var roundedLatency: Int? {
+        guard let latencyMilliseconds, latencyMilliseconds >= 0 else { return nil }
+        return Int(exactly: latencyMilliseconds.rounded())
+    }
+
     public init(
         hostID: UUID,
         name: String,
@@ -72,30 +77,21 @@ public struct PingScopeIOSStatusIntentProjection: Equatable, Sendable {
     public let title: String
     public let summary: String
     public let hosts: [PingScopeIOSIntentHostStatus]
+    public let outputText: String
 
-    public var outputText: String {
-        switch mode {
-        case .empty:
-            summary
-        case .monitoringOff:
-            "\(title) — \(summary)"
-        case .focused:
-            hosts.first.map(Self.hostOutput) ?? summary
-        case .allHosts:
-            "All Hosts — \(hosts.map(Self.hostOutput).joined(separator: "; "))"
-        }
-    }
-
-    public init(snapshot: WidgetSnapshot?) {
-        guard let snapshot, !snapshot.hosts.isEmpty else {
+    public init(snapshot: WidgetSnapshot?, now: Date = Date()) {
+        // Widgets tolerate clock skew, but controls must never report a future state.
+        guard let snapshot, !snapshot.hosts.isEmpty,
+              snapshot.generatedAt <= now, !snapshot.isStale(at: now) else {
             mode = .empty
             title = "PingScope"
             summary = "No monitoring data"
+            outputText = summary
             hosts = []
             return
         }
 
-        let healthByHostID = Dictionary(uniqueKeysWithValues: snapshot.health.map { ($0.hostID, $0) })
+        let healthByHostID = Dictionary(snapshot.health.map { ($0.hostID, $0) }, uniquingKeysWith: { _, last in last })
         hosts = snapshot.hosts.map { host in
             let health = healthByHostID[host.id]
             return PingScopeIOSIntentHostStatus(
@@ -105,12 +101,16 @@ public struct PingScopeIOSStatusIntentProjection: Equatable, Sendable {
                 latencyMilliseconds: health?.latencyMilliseconds
             )
         }
-        let primary = hosts.first(where: { $0.hostID == snapshot.primaryHostID }) ?? hosts[0]
+        let primaryIndex = snapshot.hosts.firstIndex { $0.id == snapshot.primaryHostID }
+            ?? snapshot.hosts.firstIndex(where: \.isPrimary)
+            ?? snapshot.hosts.startIndex
+        let primary = hosts[primaryIndex]
         title = snapshot.monitoring?.scope == .allHosts ? "All Hosts" : primary.name
 
         guard snapshot.monitoring?.isActive == true else {
             mode = .monitoringOff
             summary = "Monitoring is off"
+            outputText = "\(title) — \(summary)"
             return
         }
 
@@ -118,24 +118,26 @@ public struct PingScopeIOSStatusIntentProjection: Equatable, Sendable {
         case .allHosts:
             mode = .allHosts
             summary = "\(hosts.count) hosts · \(Self.statusLabel(Self.aggregateStatus(hosts.map(\.status))))"
+            outputText = "All Hosts — \(hosts.map(Self.hostOutput).joined(separator: "; "))"
         case .focused, .none:
             mode = .focused
             summary = Self.hostSummary(primary)
+            outputText = Self.hostOutput(primary)
         }
     }
 
     private static func hostSummary(_ host: PingScopeIOSIntentHostStatus) -> String {
         let status = statusLabel(host.status)
-        guard let latency = host.latencyMilliseconds, latency.isFinite else { return status }
-        return "\(status) · \(Int(latency.rounded())) ms"
+        guard let latency = host.roundedLatency else { return status }
+        return "\(status) · \(latency) ms"
     }
 
     private static func hostOutput(_ host: PingScopeIOSIntentHostStatus) -> String {
         let status = statusLabel(host.status)
-        guard let latency = host.latencyMilliseconds, latency.isFinite else {
+        guard let latency = host.roundedLatency else {
             return "\(host.name): \(status)"
         }
-        return "\(host.name): \(status), \(Int(latency.rounded())) ms"
+        return "\(host.name): \(status), \(latency) ms"
     }
 
     private static func aggregateStatus(_ statuses: [HealthStatus]) -> HealthStatus {
@@ -158,6 +160,49 @@ public struct PingScopeIOSStatusIntentProjection: Equatable, Sendable {
 public enum PingScopeIOSIntentRequest: Codable, Equatable, Sendable {
     case start(hostID: UUID?)
     case stop
+
+    // Explicit Codable: this enum shares the `pendingIntentCommand` key with
+    // the widget extension's payload-free `PingScopeExtensionIntentRequest`.
+    // The synthesized formats happen to cross-decode today, but that is an
+    // accident of two independent declarations. Accept both wire forms
+    // (keyed object and plain string) so either writer stays readable, and
+    // keep encoding the established keyed form so stored commands and the
+    // in-app Siri path are unchanged.
+    public init(from decoder: Decoder) throws {
+        if let raw = try? decoder.singleValueContainer().decode(String.self) {
+            switch raw {
+            case "start": self = .start(hostID: nil); return
+            case "stop": self = .stop; return
+            default:
+                throw DecodingError.dataCorruptedError(
+                    in: try decoder.singleValueContainer(),
+                    debugDescription: "Unknown intent request \(raw)"
+                )
+            }
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.stop) {
+            self = .stop
+            return
+        }
+        let payload = try container.nestedContainer(keyedBy: StartPayloadKeys.self, forKey: .start)
+        self = .start(hostID: try payload.decodeIfPresent(UUID.self, forKey: .hostID))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .stop:
+            try container.encode(EmptyPayload(), forKey: .stop)
+        case .start(let hostID):
+            var payload = container.nestedContainer(keyedBy: StartPayloadKeys.self, forKey: .start)
+            try payload.encodeIfPresent(hostID, forKey: .hostID)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case start, stop }
+    private enum StartPayloadKeys: String, CodingKey { case hostID }
+    private struct EmptyPayload: Encodable {}
 }
 
 public final class PingScopeIOSIntentCommandStore: @unchecked Sendable {
@@ -201,8 +246,15 @@ public final class PingScopeIOSIntentCommandStore: @unchecked Sendable {
         guard isAvailable else { return nil }
         return lock.withLock {
             guard let data = defaults.data(forKey: key) else { return nil }
+            // Decode before consuming: a payload written by another build or
+            // the widget extension must not be destroyed by a failed decode.
+            // Undecodable bytes stay queued (the next enqueue overwrites the
+            // single slot) rather than being silently dropped here.
+            guard let request = try? JSONDecoder().decode(PingScopeIOSIntentRequest.self, from: data) else {
+                return nil
+            }
             defaults.removeObject(forKey: key)
-            return try? JSONDecoder().decode(PingScopeIOSIntentRequest.self, from: data)
+            return request
         }
     }
 }
@@ -234,7 +286,9 @@ public enum PingScopeIOSIntentActionDecision {
     ) -> PingScopeIOSIntentAction {
         switch request {
         case .stop:
-            return current.isMonitoring ? .stop : .none
+            // A control or shortcut can launch an idle process just to
+            // stop monitoring. Persist that choice for subsequent launches.
+            return .stop
         case .start(let requestedHostID):
             guard let requestedHostID else {
                 guard !current.isMonitoring else { return .none }
@@ -260,9 +314,9 @@ public struct PingScopeIOSControlStateProjection: Equatable, Sendable {
         self.symbolName = symbolName
     }
 
-    public init(snapshot: WidgetSnapshot?) {
-        let status = PingScopeIOSStatusIntentProjection(snapshot: snapshot)
-        isMonitoring = snapshot?.monitoring?.isActive == true
+    public init(snapshot: WidgetSnapshot?, now: Date = Date()) {
+        let status = PingScopeIOSStatusIntentProjection(snapshot: snapshot, now: now)
+        isMonitoring = status.mode == .focused || status.mode == .allHosts
         symbolName = isMonitoring ? "wave.3.right.circle.fill" : "wave.3.right.circle"
         switch status.mode {
         case .empty:

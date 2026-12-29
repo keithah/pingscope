@@ -13,14 +13,10 @@ struct LargeWidgetView: View {
 
                 Spacer()
 
-                if let snapshot = entry.snapshot {
-                    WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
-                } else if entry.data != nil {
-                    WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
-                }
+                WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
             }
 
-            if let snapshot = entry.snapshot {
+            if let snapshot = entry.snapshot, !snapshot.hosts.isEmpty {
                 let healthByHostID = snapshot.healthByHostID
                 let presentation = snapshot.graphPresentation
                 let layout = WidgetLargeFamilyLayout(hostCount: presentation.legend.count)
@@ -59,8 +55,8 @@ struct LargeWidgetView: View {
                         .padding(.vertical, 1)
                     }
                 }
-            } else if let data = entry.data {
-                ForEach(Array(zip(data.hosts, data.results)), id: \.0.id) { host, result in
+            } else if let rows = entry.data?.hostResults, !rows.isEmpty {
+                ForEach(rows, id: \.host.id) { host, result in
                     HStack {
                         Circle()
                             .fill(WidgetStatusStyle.color(for: result))
@@ -77,12 +73,14 @@ struct LargeWidgetView: View {
                                 .font(.caption.monospacedDigit().weight(.medium))
                                 .foregroundColor(.secondary)
                         } else {
-                            Text("Timeout")
+                            Text(result.missingLatencyLabel)
                                 .font(.caption)
-                                .foregroundColor(.red)
+                                .foregroundColor(result.isSuccess ? .secondary : .red)
                         }
                     }
                 }
+            } else {
+                Text("No monitoring data")
             }
 
             Spacer()

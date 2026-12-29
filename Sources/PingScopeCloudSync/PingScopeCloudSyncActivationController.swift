@@ -11,10 +11,20 @@ extension PingScopeCloudSyncService: PingScopeCloudSyncControlling {}
 public struct PingScopeCloudSyncActivationState: Equatable, Sendable {
     public let isEnabled: Bool
     public let statusText: String
+    /// A paused startup can keep the user's opt-in for the next launch.
+    /// In that case the stopped engine's status would hide the retry message.
+    public let shouldObserveStatus: Bool
 
     public init(isEnabled: Bool, statusText: String) {
         self.isEnabled = isEnabled
         self.statusText = statusText
+        self.shouldObserveStatus = false
+    }
+
+    fileprivate init(startedWith status: PingScopeCloudSyncStatus) {
+        self.isEnabled = true
+        self.statusText = status.settingsText
+        self.shouldObserveStatus = true
     }
 }
 
@@ -79,7 +89,7 @@ public actor PingScopeCloudSyncActivationController {
             await service.setEnabled(false, hosts: hosts)
             return PingScopeCloudSyncActivationState(isEnabled: false, statusText: "Off")
         }
-        defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
+        PingScopeCloudSyncPreference.recordConsent(true, in: defaults)
         return await attemptEnable(
             hosts: hosts,
             automaticFailureCount: nil,
@@ -100,14 +110,15 @@ public actor PingScopeCloudSyncActivationController {
         guard generation == activationGeneration else {
             return currentPersistedState()
         }
+        // Startup can race a purge delivered during the engine's initial fetch.
+        if defaults.bool(forKey: PingScopeCloudSyncPreference.requiresConsentKey) {
+            return currentPersistedState()
+        }
         switch status {
         case .idle, .syncing:
             defaults.set(0, forKey: PingScopeCloudSyncPreference.automaticStartFailureCountKey)
             defaults.set(true, forKey: PingScopeCloudSyncPreference.enabledKey)
-            return PingScopeCloudSyncActivationState(
-                isEnabled: true,
-                statusText: status == .syncing ? "Syncing…" : "Up to date"
-            )
+            return PingScopeCloudSyncActivationState(startedWith: status)
         case .accountUnavailable:
             return await parkDisabled(
                 message: "Private iCloud account unavailable",
@@ -142,22 +153,33 @@ public actor PingScopeCloudSyncActivationController {
         guard generation == activationGeneration else {
             return currentPersistedState()
         }
+        // Manual enables (nil count) are the user's explicit preference: a
+        // transient failure parks the runtime but must not silently turn
+        // the preference off — that is reserved for repeated AUTOMATIC
+        // startup failures reaching the threshold.
         let reachedAutomaticFailureThreshold = automaticFailureCount.map {
             $0 >= maximumAutomaticStartFailures
-        } ?? true
+        } ?? false
         defaults.set(
             !reachedAutomaticFailureThreshold,
             forKey: PingScopeCloudSyncPreference.enabledKey
         )
         await service.setEnabled(false, hosts: hosts)
-        guard generation == activationGeneration else {
+        // A purge can revoke consent while the service is stopping, without
+        // starting another activation on this controller.
+        guard generation == activationGeneration,
+              !defaults.bool(forKey: PingScopeCloudSyncPreference.requiresConsentKey) else {
             return currentPersistedState()
         }
         let action = reachedAutomaticFailureThreshold
             ? "was turned off because it failed to start"
             : "is paused after a startup failure and will retry next launch"
+        // The stored preference is kept on below the automatic-failure
+        // threshold (and for manual enables); report that preference so the
+        // toggle matches what will run next launch.
+        let reportedEnabled = !reachedAutomaticFailureThreshold
         return PingScopeCloudSyncActivationState(
-            isEnabled: false,
+            isEnabled: reportedEnabled,
             statusText: "iCloud sync \(action): \(message)"
         )
     }

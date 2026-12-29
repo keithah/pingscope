@@ -175,6 +175,14 @@ public struct NetworkCapturedHistoryStore: PingHistoryStore {
         try await destination.unsyncedSamples(limit: limit)
     }
 
+    public func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        try await destination.unsyncedSamples(limit: limit, after: cursor)
+    }
+
+    public func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        try await destination.unsyncedSampleIDs(matching: ids)
+    }
+
     public func markSamplesSynced(ids: [UUID]) async throws {
         try await destination.markSamplesSynced(ids: ids)
     }
@@ -203,6 +211,25 @@ public struct NetworkCapturedHistoryStore: PingHistoryStore {
         await destination.weeklyDigestSamples(hostIDs: hostIDs, since: since, through: through)
     }
 
+    public func weeklyDigestSampleStream(
+        hostIDs: [UUID],
+        since: Date,
+        through: Date
+    ) -> AsyncStream<HistoryWeeklyDigestSample> {
+        destination.weeklyDigestSampleStream(hostIDs: hostIDs, since: since, through: through)
+    }
+
+    public func forEachWeeklyDigestSample(
+        hostIDs: [UUID],
+        since: Date,
+        through: Date,
+        onSample: @escaping @Sendable (HistoryWeeklyDigestSample) -> Void
+    ) async {
+        await destination.forEachWeeklyDigestSample(
+            hostIDs: hostIDs, since: since, through: through, onSample: onSample
+        )
+    }
+
     public func historyRevision() async -> UInt64 {
         await destination.historyRevision()
     }
@@ -213,6 +240,10 @@ public struct NetworkCapturedHistoryStore: PingHistoryStore {
 
     public func exportSamples(host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL) async throws -> Int {
         try await destination.exportSamples(host: host, since: since, format: format, to: url)
+    }
+
+    public func sampleIDs(olderThan cutoff: Date, limit: Int) async throws -> [UUID] {
+        try await destination.sampleIDs(olderThan: cutoff, limit: limit)
     }
 
     public func prune(olderThan cutoff: Date) async {

@@ -36,7 +36,7 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         sampleLimitPerHost: Int = 60,
         generatedAt: Date = Date()
     ) -> WidgetSnapshot {
-        let enabledHosts = snapshot.hosts.filter(\.isEnabled)
+        let enabledHosts = snapshot.hosts.filter { $0.isEnabled && $0.hasSupportedMethod }
         let primaryHostID = snapshot.primaryHostID.flatMap { id in
             enabledHosts.contains { $0.id == id } ? id : nil
         } ?? HostConfig.preferredPrimary(in: enabledHosts)?.id
@@ -96,7 +96,14 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     )
 
     public var isStale: Bool {
-        Date().timeIntervalSince(generatedAt) > 60 * 60
+        isStale(at: Date())
+    }
+
+    public func isStale(at date: Date) -> Bool {
+        let age = date.timeIntervalSince(generatedAt)
+        // Match WidgetContentFreshness across the app and extension targets.
+        // Controls separately disallow any future timestamp before an action.
+        return !(-60..<(60 * 60)).contains(age)
     }
 
     public func hasSameContent(as other: WidgetSnapshot?) -> Bool {
@@ -282,13 +289,14 @@ public actor WidgetSnapshotStore {
             return false
         }
         defaults.set(data, forKey: key)
-        if defaults.data(forKey: Self.legacyKey) == nil {
-            do {
-                let legacyData = try encoder.encode(LegacyWidgetData(snapshot: snapshot))
-                defaults.set(legacyData, forKey: Self.legacyKey)
-            } catch {
-                logger?("legacy widget snapshot encode failed: \(error)")
-            }
+        // Refresh the legacy blob on every save: it is the widget's fallback
+        // when the primary snapshot fails to decode, and a write-once blob
+        // would freeze that fallback at first-install data forever.
+        do {
+            let legacyData = try encoder.encode(LegacyWidgetData(snapshot: snapshot))
+            defaults.set(legacyData, forKey: Self.legacyKey)
+        } catch {
+            logger?("legacy widget snapshot encode failed: \(error)")
         }
         return true
     }
@@ -322,18 +330,31 @@ private struct LegacyWidgetData: Codable, Equatable, Sendable {
             }
             latest[sample.hostID] = sample
         }
-        let healthByHost = Dictionary(uniqueKeysWithValues: snapshot.health.map { ($0.hostID, $0) })
+        let healthByHost = Dictionary(
+            snapshot.health.map { ($0.hostID, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         self.hosts = snapshot.hosts.map {
             SimplifiedHost(id: $0.id, name: $0.displayName, address: $0.address)
         }
-        self.results = snapshot.hosts.map { host in
+        self.results = snapshot.hosts.compactMap { host in
             let latest = latestByHost[host.id]
             let health = healthByHost[host.id]
+            if let health, let latestResultAt = health.latestResultAt,
+               latest.map({ latestResultAt >= $0.timestamp }) ?? true {
+                return SimplifiedPingResult(
+                    hostID: host.id,
+                    latencyMS: health.latencyMilliseconds,
+                    isSuccess: health.failureReason == nil && health.latencyMilliseconds != nil,
+                    timestamp: latestResultAt
+                )
+            }
+            guard let latest else { return nil }
             return SimplifiedPingResult(
                 hostID: host.id,
-                latencyMS: latest?.latencyMilliseconds ?? health?.latencyMilliseconds,
-                isSuccess: (latest?.failureReason ?? health?.failureReason) == nil && (latest?.latencyMilliseconds ?? health?.latencyMilliseconds) != nil,
-                timestamp: latest?.timestamp ?? health?.latestResultAt ?? snapshot.generatedAt
+                latencyMS: latest.latencyMilliseconds,
+                isSuccess: latest.failureReason == nil && latest.latencyMilliseconds != nil,
+                timestamp: latest.timestamp
             )
         }
         self.lastUpdate = snapshot.generatedAt

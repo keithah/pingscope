@@ -5,6 +5,69 @@ import XCTest
 @testable import PingScopeiOS
 
 final class PingScopeIOSHistoryMapPresentationTests: XCTestCase {
+    @MainActor
+    func testCancelledPinsRefreshKeepsVisibleMapAndCannotReplaceNewerHeatResult() async throws {
+        let selection = selection()
+        let original = emptyPresentation(selection: selection)
+        let newest = emptyPresentation(selection: selection, endingAt: date(10_002))
+        var state = PingScopeIOSHistoryPresentationState.loaded(selection: selection, presentation: original)
+        let started = AsyncFirstResult<Bool>()
+        let reply = AsyncFirstResult<PingScopeIOSHistoryPresentation>()
+        // As in production, the worker can return a result even after its caller is cancelled.
+        let worker = Task { try? await reply.value() }
+        let pins = Task { @MainActor in
+            await PingScopeIOSHistoryRangedRefreshPolicy.refresh(
+                selection, visibleSelection: state.selection,
+                load: {
+                    await started.finish(true)
+                    return await worker.value
+                },
+                publish: { state = $0 }
+            )
+        }
+        _ = try await started.value()
+        XCTAssertEqual(state, .loaded(selection: selection, presentation: original))
+        pins.cancel()
+        await PingScopeIOSHistoryRangedRefreshPolicy.refresh(
+            selection, visibleSelection: state.selection, load: { newest }, publish: { state = $0 }
+        )
+        await reply.finish(original)
+        await pins.value
+        XCTAssertNotEqual(original, newest)
+        XCTAssertEqual(state, .loaded(selection: selection, presentation: newest))
+    }
+
+    @MainActor
+    func testChangingHistoryHostReplacesOldContentWithLoadingUntilResultArrives() async {
+        let previous = selection()
+        let next = PingScopeIOSHistorySelection(hostID: UUID(), range: previous.range)
+        let presentation = emptyPresentation(selection: next)
+        var changes: [PingScopeIOSHistoryPresentationState] = []
+        await PingScopeIOSHistoryRangedRefreshPolicy.refresh(
+            next, visibleSelection: previous, load: { presentation }, publish: { changes.append($0) }
+        )
+        XCTAssertEqual(changes, [.loading(selection: next), .loaded(selection: next, presentation: presentation)])
+    }
+
+    func testVisibleMapReloadsOnLensChangeAndFirstTaggedReadingButNotEachProbe() {
+        let selection = PingScopeIOSHistorySelection(hostID: Self.hostID, range: .h24)
+        func refresh(_ lens: HistoryLens, _ mode: HistoryMapLens, _ samples: [PingResult]) -> HistoryRefreshID {
+            HistoryRefreshID(selection: selection, lens: lens, mapLens: mode, recent: samples)
+        }
+        let first = locatedSuccess(id: 1, at: 1, latency: 20, latitude: 37, longitude: -122)
+        let next = locatedSuccess(id: 2, at: 2, latency: 30, latitude: 38, longitude: -121)
+        var otherHost = first
+        otherHost.hostID = UUID()
+        var untagged = next
+        untagged.location = nil
+        XCTAssertEqual(refresh(.chart, .pins, []), refresh(.chart, .heat, [first]))
+        XCTAssertNotEqual(refresh(.chart, .pins, []), refresh(.map, .pins, []))
+        XCTAssertNotEqual(refresh(.map, .pins, []), refresh(.map, .heat, []))
+        XCTAssertEqual(refresh(.map, .heat, []), refresh(.map, .heat, [otherHost, untagged]))
+        XCTAssertNotEqual(refresh(.map, .heat, []), refresh(.map, .heat, [first]))
+        XCTAssertEqual(refresh(.map, .heat, [first]), refresh(.map, .heat, [first, next]))
+    }
+
     func testHistoryLensPersistenceDefaultsToChartRoundTripsAndRejectsInvalidValues() throws {
         try withDefaults { defaults in
 
@@ -513,6 +576,20 @@ final class PingScopeIOSHistoryMapPresentationTests: XCTestCase {
         XCTAssertTrue(presentation.summary.networkLabels.isEmpty)
     }
 
+    func testMapKeepsCoordinatesWhenImportedMeasurementsCannotBeDisplayed() throws {
+        var sample = locatedSuccess(id: 702, at: 1_235, latency: 12, latitude: 37.7, longitude: -122.4)
+        sample.location?.horizontalAccuracy = .greatestFiniteMagnitude
+        let point = try XCTUnwrap(HistoryMapPresentation(samples: [sample]).points.first)
+        XCTAssertNil(point.horizontalAccuracy)
+        XCTAssertNil(HistoryMapPointDetailPresentation(point: point).horizontalAccuracyText)
+        XCTAssertEqual(HistoryMapPointDetailPresentation(point: point).readingText, "12 ms")
+
+        sample.latency = .seconds(Int64.max)
+        let invalid = try XCTUnwrap(HistoryMapPresentation(samples: [sample]).points.first)
+        XCTAssertNil(invalid.latencyMilliseconds)
+        XCTAssertEqual(HistoryMapWorstZonePresentation(point: invalid).readingText, "Failed")
+    }
+
     func testHistoryMapPointDetailUsesOnlyRealPerSampleFields() throws {
         let success = locatedSuccess(
             id: 700,
@@ -769,9 +846,9 @@ final class PingScopeIOSHistoryMapPresentationTests: XCTestCase {
     }
 
     private func emptyPresentation(
-        selection: PingScopeIOSHistorySelection
+        selection: PingScopeIOSHistorySelection,
+        endingAt: Date = Date(timeIntervalSince1970: 10_000)
     ) -> PingScopeIOSHistoryPresentation {
-        let endingAt = Date(timeIntervalSince1970: 10_000)
         return PingScopeIOSHistoryPresentation(
             loadResult: PingScopeIOSHistoryLoadResult(
                 hostID: selection.hostID,

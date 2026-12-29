@@ -47,17 +47,14 @@ extension SettingsRootView {
                     onSelect: model.selectHostForEditing,
                     onMakePrimary: model.setPrimaryHost,
                     onDelete: { hostID in
-                        model.deleteHost(hostID)
-                        if model.editingHostID == hostID {
-                            model.clearDraftHost()
-                        }
+                        pendingDeleteHost = model.configuredHosts.first { $0.id == hostID }
                     }
                 )
             }
 
             if model.isCreatingHost || model.editingHostID != nil {
                 SettingsSection(model.editingHostID == nil ? "Add Host" : "Edit Host") {
-                    hostEditor
+                    hostEditor.id(model.draftHostID)
                 }
             }
         }
@@ -82,18 +79,21 @@ extension SettingsRootView {
                 HStack(alignment: .top, spacing: 14) {
                     SettingsField("Method") {
                         Picker("Method", selection: Binding(
-                            get: { model.draftMethod },
-                            set: { model.applyDraftMethod($0) }
+                            get: { model.draftPreservedForeignMethodRawValue ?? model.draftMethod.rawValue },
+                            set: { if let method = PingMethod(rawValue: $0) { model.applyDraftMethod(method) } }
                         )) {
+                            if let raw = model.draftPreservedForeignMethodRawValue {
+                                Text(model.draftHost.methodDisplayName).tag(raw)
+                            }
                             ForEach(model.methodsForCurrentBuild, id: \.self) { method in
-                                Text(method.rawValue.uppercased()).tag(method)
+                                Text(method.rawValue.uppercased()).tag(method.rawValue)
                             }
                         }
                         .labelsHidden()
-                        .frame(width: 100)
+                        .frame(width: model.draftPreservedForeignMethodRawValue == nil ? 100 : 175)
                     }
                     SettingsField("Port") {
-                        TextField("Port", value: $model.draftPort, format: .number)
+                        TextField("Port", value: $model.draftPort, format: .number.grouping(.never))
                             .frame(width: 84)
                             .disabled(model.draftMethod == .icmp)
                     }
@@ -123,6 +123,8 @@ extension SettingsRootView {
                 }
 
                 Button {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    if model.showsAdvancedHostFields && !model.draftNumberWarnings.isEmpty { return }
                     model.showsAdvancedHostFields.toggle()
                 } label: {
                     Label(model.showsAdvancedHostFields ? "Hide Advanced" : "Show Advanced", systemImage: model.showsAdvancedHostFields ? "chevron.down" : "chevron.right")
@@ -134,7 +136,10 @@ extension SettingsRootView {
                 if model.showsAdvancedHostFields {
                     VStack(alignment: .leading, spacing: 10) {
                         SettingsField("Notifications") {
-                            Picker("Notifications", selection: $model.draftNotificationPolicy) {
+                            Picker("Notifications", selection: Binding(
+                                get: { model.draftNotificationPolicy },
+                                set: { model.applyDraftNotificationPolicy($0) }
+                            )) {
                                 ForEach(HostNotificationPolicy.allCases, id: \.self) { policy in
                                     Text(policy.displayName).tag(policy)
                                 }
@@ -147,7 +152,11 @@ extension SettingsRootView {
                             Picker("Network role", selection: Binding(
                                 get: { model.draftNetworkTier?.rawValue ?? Self.autoNetworkTierSelection },
                                 set: { selection in
-                                    model.draftNetworkTier = selection == Self.autoNetworkTierSelection ? nil : NetworkTier(rawValue: selection)
+                                    model.applyDraftNetworkTier(
+                                        selection == Self.autoNetworkTierSelection
+                                            ? nil
+                                            : NetworkTier(rawValue: selection)
+                                    )
                             }
                         )) {
                             Text("Auto: \(model.draftHost.effectiveNetworkTier.settingsName)").tag(Self.autoNetworkTierSelection)
@@ -166,21 +175,22 @@ extension SettingsRootView {
                         }
 
                         HStack(alignment: .top, spacing: 14) {
-                            SettingsField("Ping interval") {
-                                UnitNumberField(value: $model.draftIntervalMilliseconds, unit: "ms", width: 78)
-                            }
-                            SettingsField("Timeout") {
-                                UnitNumberField(value: $model.draftTimeoutMilliseconds, unit: "ms", width: 78)
-                            }
-                            SettingsField("Degraded at") {
-                                UnitNumberField(value: $model.draftDegradedThresholdMilliseconds, unit: "ms", width: 78)
-                            }
+                            hostNumberField("Ping interval", value: $model.draftIntervalMilliseconds)
+                            hostNumberField("Timeout", value: $model.draftTimeoutMilliseconds)
+                            hostNumberField("Degraded at", value: $model.draftDegradedThresholdMilliseconds)
                         }
 
                         Stepper("Down after \(model.draftDownAfterFailures) failures", value: $model.draftDownAfterFailures, in: 1...10)
                             .frame(width: 190, alignment: .leading)
                     }
                 }
+            }
+
+            if let field = model.draftNumberWarnings.keys.sorted().first,
+               let message = model.draftNumberWarnings[field] {
+                Text("\(field) needs review. \(message) Edit the field or press Return in it to confirm.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
 
             HStack(spacing: 10) {
@@ -191,13 +201,15 @@ extension SettingsRootView {
                 }
                 Spacer()
                 Button {
+                    NSApp.keyWindow?.makeFirstResponder(nil)
                     model.testDraftHost()
                 } label: {
                     Label("Test", systemImage: "bolt")
                 }
-                .disabled(!model.canAddDraftHost || model.isTestingDraftHost)
+                .disabled(!model.canAddDraftHost || !model.draftNumberWarnings.isEmpty || model.isTestingDraftHost)
                 Button {
                     NSApp.keyWindow?.makeFirstResponder(nil)
+                    guard model.draftNumberWarnings.isEmpty else { return }
                     displayColorEditor.save { displayColor in
                         model.draftDisplayColor = displayColor
                         model.addDraftHost()
@@ -205,7 +217,7 @@ extension SettingsRootView {
                 } label: {
                     Label(model.draftActionTitle, systemImage: model.editingHostID == nil ? "plus" : "checkmark")
                 }
-                .disabled(!model.canAddDraftHost)
+                .disabled(!model.canAddDraftHost || !model.draftNumberWarnings.isEmpty)
                 .accessibilityIdentifier("settings.hostEditor.save")
                 Button {
                     displayColorEditor.cancel {
@@ -216,6 +228,19 @@ extension SettingsRootView {
                 }
             }
             .controlSize(.small)
+        }
+    }
+
+    private func hostNumberField(_ title: String, value: Binding<Double>) -> some View {
+        let draftID = model.draftHostID
+        return SettingsField(title) {
+            UnitNumberField(value: Binding(
+                get: { value.wrappedValue },
+                set: { if draftID == model.draftHostID { value.wrappedValue = $0 } }
+            ), unit: "ms", width: 78) { warning in
+                guard draftID == model.draftHostID else { return }
+                model.draftNumberWarnings[title] = warning
+            }
         }
     }
 

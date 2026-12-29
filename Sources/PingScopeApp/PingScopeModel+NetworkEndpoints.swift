@@ -91,53 +91,74 @@ extension PingScopeModel {
             DebugLog.write("starlink discovery failed removeMissing=\(removeMissing)")
         case .cancelled:
             DebugLog.write("starlink discovery cancelled removeMissing=\(removeMissing)")
+        case .timedOut:
+            // Slow dish, not a missing one: never remove the configured host.
+            DebugLog.write("starlink discovery timed out removeMissing=\(removeMissing)")
         }
     }
 
     func syncStarlinkHost(_ host: HostConfig) {
-        var starlinkHost = host
-        let preferredPrimaryID = preferredPrimaryAfterStarlinkSync(starlinkHost)
-        if let existing = snapshot.hosts.first(where: {
-            $0.method == .starlink || $0.displayName == host.displayName || ($0.address == host.address && $0.port == host.port)
-        }) {
-            starlinkHost.id = existing.id
-            starlinkHost.isEnabled = existing.isEnabled
-            starlinkHost.notifications = existing.notifications
-        }
-
         if !allowsLocalNetworkProbes {
             allowsLocalNetworkProbes = true
         }
 
-        let isExisting = snapshot.hosts.contains { $0.id == starlinkHost.id }
-        DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
-        if editingHostID == starlinkHost.id {
-            loadDraft(from: starlinkHost)
-        }
-        if let existing = snapshot.hosts.first(where: { $0.id == starlinkHost.id }), existing == starlinkHost {
-            return
-        }
-        performAutomaticHostMutation { runtime in
-            await runtime.upsertHost(starlinkHost)
-            if let preferredPrimaryID {
-                await runtime.selectPrimaryHost(preferredPrimaryID)
+        performAutomaticHostMutation { [weak self] runtime in
+            guard let self else { return }
+            let previousSnapshot = await runtime.currentSnapshot()
+            // Start from the existing host so user customisations (interval,
+            // timeout, thresholds, colour, tier, name) survive re-detection:
+            // only the dish identity fields follow the detector's preset.
+            // Match a known dish before moving another one. Preserve saved
+            // order among fallback candidates. Only migrate a name match
+            // from a known TCP preset, never an unrelated check sharing it.
+            let exact = previousSnapshot.hosts.filter {
+                $0.hasSupportedMethod && $0.address == host.address && $0.port == host.port
             }
+            let matchingDish = exact.first { $0.method == .starlink } ?? exact.first { $0.method == .tcp }
+            let existing = matchingDish ?? previousSnapshot.hosts.first { saved in
+                guard saved.hasSupportedMethod else { return false }
+                if saved.method == .starlink { return true }
+                return saved.method == .tcp && saved.displayName == host.displayName
+                    && HostConfig.starlinkDiscoveryCandidates.contains {
+                        $0.address == saved.address && $0.port == saved.port
+                    }
+            }
+            var starlinkHost = existing ?? host
+            starlinkHost.address = host.address
+            starlinkHost.method = host.method
+            starlinkHost.port = host.port
+
+            let isExisting = existing != nil
+            DebugLog.write("starlink dish detected address=\(DebugLog.redacted(starlinkHost.address)) existing=\(isExisting)")
+            if let existing, existing == starlinkHost {
+                self.recordCompletedStarlinkObservation(for: starlinkHost.id, observedHosts: previousSnapshot.hosts)
+                self.updateDetectedHostDraftEndpoint(from: starlinkHost, replacing: existing)
+                return
+            }
+            await runtime.upsertHost(starlinkHost)
+            self.recordCompletedStarlinkObservation(for: starlinkHost.id, observedHosts: previousSnapshot.hosts)
+            // Deliberately no loadDraft for an in-progress edit of this host:
+            // reloading would silently discard the user's unsaved draft. The
+            // detected endpoint fields (address, method, port) follow the
+            // detector only while untouched, preserving intentional edits too.
+            if let existing {
+                self.updateDetectedHostDraftEndpoint(from: starlinkHost, replacing: existing)
+            }
+            // HostStore.upsert already resolved the automatic primary.
+            // Selecting here would overwrite another dish chosen by the
+            // user or persist an automatic fallback as an explicit choice.
             DebugLog.write("starlink host upsert requested address=\(DebugLog.redacted(starlinkHost.address))")
         }
     }
 
-    func preferredPrimaryAfterStarlinkSync(_ starlinkHost: HostConfig) -> UUID? {
-        let gatewayHost = snapshot.hosts.first { $0.displayName == "Default Gateway" }
-        if gatewayHost?.address == starlinkHost.address {
-            return nil
+    private func recordCompletedStarlinkObservation(for hostID: UUID, observedHosts: [HostConfig]) {
+        // Keep evidence for other matched hosts until their queued Saves run,
+        // without retaining IDs beyond the latest observed topology plus an insertion.
+        let retainedIDs = Set(observedHosts.map(\.id)).union([hostID])
+        completedAutomaticStarlinkObservations = completedAutomaticStarlinkObservations.filter {
+            retainedIDs.contains($0.key)
         }
-        if let primary = snapshot.primaryHost, primary.method != .starlink {
-            // A local-only primary is left to HostStore's takeover rule, which
-            // keeps an explicit router once an internet host exists but lets the
-            // first internet path (this dish) replace a router-only primary.
-            return primary.measuresOnlyLocalNetwork ? nil : primary.id
-        }
-        return HostConfig.preferredPrimary(in: snapshot.hosts)?.id
+        completedAutomaticStarlinkObservations[hostID] = UUID()
     }
 
     func removeStaleStarlinkHosts() {
@@ -150,36 +171,108 @@ extension PingScopeModel {
         }
     }
 
+    var managedGatewayDraftEndpointBaseline: HostConfig? {
+        guard let baseline = detectedDraftEndpointBaseline,
+              baseline.isManagedDefaultGateway,
+              baseline.id == draftHostID,
+              baseline.id == editingHostID || (isCreatingHost && pendingDraftEnablesLocalNetworkProbes) else { return nil }
+        return baseline
+    }
+
+    var pendingDetectedGatewayDraftBaseline: HostConfig? {
+        guard pendingDraftEnablesLocalNetworkProbes else { return nil }
+        return managedGatewayDraftEndpointBaseline
+    }
+
     func syncDefaultGatewayHost(_ resolvedHost: HostConfig) {
-        let existing = snapshot.hosts.first { $0.displayName == "Default Gateway" }
         if !allowsLocalNetworkProbes {
             allowsLocalNetworkProbes = true
         }
 
-        var updated = existing ?? resolvedHost
-        updated.address = resolvedHost.address
-        updated.tier = resolvedHost.tier
-        updated.method = resolvedHost.method
-        updated.port = resolvedHost.port
-        allowsLocalNetworkProbes = true
-        if let existing, existing == updated {
-            return
-        }
-
-        if let existing {
-            DebugLog.write("default gateway host updated from \(DebugLog.redacted(existing.address)) to \(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
-        } else {
-            DebugLog.write("default gateway host added address=\(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
-        }
-        if editingHostID == updated.id {
-            loadDraft(from: updated)
-        }
-        let isPrimary = primaryHost?.id == updated.id
-        performAutomaticHostMutation { runtime in
-            await runtime.upsertHost(updated)
-            if isPrimary {
-                await runtime.selectPrimaryHost(updated.id)
+        performAutomaticHostMutation { [weak self] runtime in
+            guard let self else { return }
+            let previousSnapshot = await runtime.currentSnapshot()
+            let existing = previousSnapshot.hosts.first(where: \.isManagedDefaultGateway)
+            var updated = existing ?? resolvedHost
+            // Discovery cannot infer the endpoint semantics of a newer probe.
+            guard updated.hasSupportedMethod else { return }
+            updated.address = resolvedHost.address
+            if updated.preservedForeignTierRawValue == nil {
+                updated.tier = resolvedHost.tier
             }
+            updated.method = resolvedHost.method
+            updated.port = resolvedHost.port
+            if let existing, existing == updated {
+                self.completedAutomaticGatewayObservation = (UUID(), updated.id)
+                self.updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
+                self.reconcilePendingGatewayDraft(with: updated)
+                return
+            }
+
+            if let existing {
+                DebugLog.write("default gateway host updated from \(DebugLog.redacted(existing.address)) to \(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
+            } else {
+                DebugLog.write("default gateway host added address=\(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
+            }
+            // HostStore already preserves the selected ID on an upsert.
+            // Re-selecting it would turn an automatic fallback into a user choice.
+            await runtime.upsertHost(updated)
+            self.completedAutomaticGatewayObservation = (UUID(), updated.id)
+            // Deliberately no loadDraft for an in-progress edit of this host:
+            // reloading would discard the user's unsaved draft. The detected
+            // endpoint fields (address, method, port, tier) follow the resolver
+            // only while untouched, preserving intentional endpoint edits too.
+            if let existing {
+                self.updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
+            }
+            self.reconcilePendingGatewayDraft(with: updated)
+        }
+    }
+
+    private func reconcilePendingGatewayDraft(with gateway: HostConfig) {
+        guard let pending = pendingDetectedGatewayDraftBaseline,
+              pending.id != gateway.id else { return }
+        // Only the detected gateway draft adopts the committed identity.
+        // The endpoint helper preserves fields the user has already edited.
+        updateDetectedHostDraftEndpoint(from: gateway, replacing: pending)
+        draftHostID = gateway.id
+        editingHostID = gateway.id
+        isCreatingHost = false
+        detectedDraftEndpointBaseline?.id = gateway.id
+    }
+
+    func updateDetectedHostDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {
+        guard editingHostID == previous.id || pendingDetectedGatewayDraftBaseline?.id == previous.id else { return }
+        var baseline = previous
+        if let owned = detectedDraftEndpointBaseline, owned.id == previous.id {
+            baseline = owned
+        }
+        let previousDraftEndpoint = (draftHostAddress, draftMethod, draftPort, draftNetworkTier)
+        if draftHostAddress == baseline.address {
+            draftHostAddress = updated.address
+            baseline.address = updated.address
+        }
+        // Method and port form one endpoint; changing either preserves both.
+        if draftMethod == baseline.method,
+           draftPreservedForeignMethodRawValue == baseline.preservedForeignMethodRawValue,
+           draftPort == Int(baseline.port ?? baseline.method.defaultPort ?? 0) {
+            draftMethod = updated.method
+            draftPort = Int(updated.port ?? updated.method.defaultPort ?? 0)
+            draftPreservedForeignMethodRawValue = updated.preservedForeignMethodRawValue
+            draftPreservedForeignPortWasNil = updated.preservedForeignMethodRawValue != nil && updated.port == nil
+            baseline.method = updated.method
+            baseline = baseline.preservingForeignMethodRawValue(updated.preservedForeignMethodRawValue)
+            baseline.port = updated.port
+        }
+        if draftNetworkTier == baseline.tier,
+           draftPreservedForeignTierRawValue == baseline.preservedForeignTierRawValue {
+            draftNetworkTier = updated.tier
+            draftPreservedForeignTierRawValue = updated.preservedForeignTierRawValue
+            baseline.tier = updated.tier
+        }
+        detectedDraftEndpointBaseline = baseline
+        if previousDraftEndpoint != (draftHostAddress, draftMethod, draftPort, draftNetworkTier) {
+            invalidateDraftTest()
         }
     }
 

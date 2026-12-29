@@ -7,6 +7,10 @@ public struct AsyncProcessResult: Sendable {
     public let terminationStatus: Int32
     public let standardOutput: Data
     public let standardError: Data
+    /// True when standard output hit its byte cap and reading stopped there
+    /// (the pipe is then closed, which ends runaway producers via SIGPIPE
+    /// instead of letting them run to timeout).
+    public let outputWasTruncated: Bool
 }
 
 public enum AsyncProcessError: Error, Equatable, Sendable {
@@ -77,6 +81,11 @@ public enum AsyncProcess {
         let error = Pipe()
         process.standardOutput = output
         process.standardError = error
+        // Children read stdin from /dev/null, inherit the environment with only
+        // DYLD_* variables removed, and use a fixed cwd regardless of caller state.
+        process.standardInput = FileHandle.nullDevice
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
+        process.currentDirectoryURL = URL(fileURLWithPath: "/")
 
         let outputReadHandle = output.fileHandleForReading
         let errorReadHandle = error.fileHandleForReading
@@ -106,23 +115,46 @@ public enum AsyncProcess {
                 throw error
             }
 
-            async let outputData = outputReader.read()
-            async let errorData = errorReader.read()
+            async let outputResult = outputReader.readWithTruncation()
+            async let errorResult = errorReader.readWithTruncation()
 
-            if let timeout {
-                try await process.waitForTermination(timeout: timeout, box: box)
-            } else {
-                await process.waitForTermination(box: box)
+            var waitError: Error?
+            do {
+                if let timeout {
+                    try await process.waitForTermination(timeout: timeout, box: box)
+                } else {
+                    await process.waitForTermination(box: box)
+                }
+            } catch {
+                waitError = error
             }
 
+            // The process has terminated (or timed out and termination was
+            // requested). Drain whatever is buffered, but do not wait forever
+            // for pipe EOF: a grandchild that inherited stdout/stderr may
+            // hold it open long after the parent exited.
+            box.cancelReaders()
+
+            let output = await outputResult
+            let errorOutput = await errorResult
             let result = AsyncProcessResult(
-                terminationStatus: process.terminationStatus,
-                standardOutput: await outputData,
-                standardError: await errorData
+                // terminationStatus traps while the process is still running
+                // (timeout path: KILL sent but reap not yet observed).
+                terminationStatus: process.isRunning ? -1 : process.terminationStatus,
+                standardOutput: output.data,
+                standardError: errorOutput.data,
+                outputWasTruncated: output.truncated
             )
             // Atomically close the operation boundary and join any cleanup
             // installed by a cancellation handler before returning to caller.
             await box.finishOperationAndWaitForTermination()
+            // Cancellation after launch must surface as CancellationError, not
+            // as a plausible-looking result: callers distinguish "cancelled"
+            // from "ran and failed" (a signal death looks identical otherwise).
+            try Task.checkCancellation()
+            if let waitError {
+                throw waitError
+            }
             return result
         } onCancel: {
             box.terminateDetached()
@@ -231,9 +263,14 @@ private final class ProcessBox: @unchecked Sendable {
         _ = requestTermination()
     }
 
+    func cancelReaders() {
+        outputReader.cancel()
+        errorReader.cancel()
+    }
+
     func markLaunchFinished(processID: pid_t?) {
         if let processID, processID > 0 {
-            lifetime.markLaunched(processID: processID)
+            lifetime.markLaunched(processID: processID, identity: currentProcessIdentity(processID))
         }
         lock.lock()
         launchFinished = true
@@ -293,36 +330,73 @@ private final class ProcessBox: @unchecked Sendable {
             Thread.sleep(forTimeInterval: 0.001)
         }
 
-        guard let parentProcessID = lifetime.unreapedProcessID else { return }
+        guard let root = lifetime.captureUnreapedProcess(currentIdentity: currentProcessIdentity) else { return }
+        let parentProcessID = root.identity.processID
+        let rootIdentity = root.identity
         // Capture the complete tree before TERM. Once the parent exits its
-        // children are reparented, so a later `pkill -P parent` can no longer
+        // children are reparented, so a later parent-PID lookup can no longer
         // find the survivors that still require escalation.
-        let descendants = captureDescendantProcesses(of: parentProcessID)
+        let descendants = captureDescendantProcesses(of: parentProcessID, expectedRootIdentity: rootIdentity)
         descendants.reversed().forEach { descendant in
             descendant.performIfCurrent { signalProcess($0, signal: SIGTERM) }
         }
-        _ = lifetime.signalIfUnreaped { processID in
-            signalProcess(processID, signal: SIGTERM)
+        _ = lifetime.signalIfUnreaped { _ in
+            root.performIfCurrent { signalProcess($0, signal: SIGTERM) }
         }
 
+        // During the grace period, keep re-capturing: a child forked after
+        // the initial capture (while the parent is still alive to be found
+        // by direct child-process lookup) must be TERM'd when discovered. Once the parent
+        // exits its children are reparented and the same lookup can no longer
+        // find late spawns, so this polling is the only window that works.
+        var allDescendants = descendants
+        var knownIdentities = Set(descendants.map(\.identity))
         let deadline = ContinuousClock.now.advanced(by: Self.termGracePeriod)
         while ContinuousClock.now < deadline {
             Thread.sleep(forTimeInterval: 0.01)
+            // Expected-root check: if the parent exited and its PID was
+            // reused within the grace window, a parent-PID lookup would find the new
+            // process's children — never signal another tree.
+            let lateDescendants = captureDescendantProcesses(
+                of: parentProcessID,
+                expectedRootIdentity: rootIdentity,
+                excluding: knownIdentities,
+                deadline: deadline
+            )
+            for descendant in lateDescendants {
+                knownIdentities.insert(descendant.identity)
+            }
+            for descendant in lateDescendants {
+                descendant.performIfCurrent { signalProcess($0, signal: SIGTERM) }
+                allDescendants.append(descendant)
+            }
         }
 
         // Escalate every captured survivor independently of the parent's
         // status. The parent commonly exits on TERM while a child ignores it.
-        descendants.reversed().forEach { descendant in
+        allDescendants.reversed().forEach { descendant in
             descendant.performIfCurrent { signalProcess($0, signal: SIGKILL) }
         }
-        _ = lifetime.signalIfUnreaped { processID in
-            signalProcess(processID, signal: SIGKILL)
+        _ = lifetime.signalIfUnreaped { _ in
+            root.performIfCurrent { signalProcess($0, signal: SIGKILL) }
         }
-        let killDeadline = ContinuousClock.now.advanced(by: Self.termGracePeriod)
-        while descendants.contains(where: \.isCurrent),
+        // KILL cannot be ignored, but death/reaping is not instantaneous —
+        // under load it can exceed the 200ms TERM grace, which made
+        // cancellation return while a captured descendant was still
+        // technically alive. Wait for the pid to actually disappear
+        // (bounded at 2s for a pathological process). Pid existence, not
+        // proc identity: a zombie fails proc_pidinfo (identity gone) while
+        // its pid still exists until init reaps it.
+        let killDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while allDescendants.contains(where: { Self.processExists($0.identity.processID) }),
               ContinuousClock.now < killDeadline {
             Thread.sleep(forTimeInterval: 0.01)
         }
+    }
+
+    private static func processExists(_ processID: pid_t) -> Bool {
+        if Darwin.kill(processID, 0) == 0 { return true }
+        return errno == EPERM
     }
 
     private func signalProcess(_ processID: pid_t, signal: Int32) {
@@ -332,9 +406,21 @@ private final class ProcessBox: @unchecked Sendable {
         }
     }
 
-    private func captureDescendantProcesses(of rootProcessID: pid_t) -> [AsyncProcessCapturedProcess] {
+    private func captureDescendantProcesses(
+        of rootProcessID: pid_t,
+        expectedRootIdentity: AsyncProcessInstanceIdentity? = nil,
+        excluding knownIdentities: Set<AsyncProcessInstanceIdentity> = [],
+        deadline: ContinuousClock.Instant? = nil
+    ) -> [AsyncProcessCapturedProcess] {
         guard rootProcessID > 0,
               let rootIdentity = currentProcessIdentity(rootProcessID) else { return [] }
+        if let expectedRootIdentity, rootIdentity != expectedRootIdentity { return [] }
+        // Cleanup must not itself become the denial of service: a forking
+        // child would otherwise keep the walk ahead of any signal forever.
+        // Bound the walk by time, and honour an enclosing TERM grace deadline
+        // so a late sweep cannot delay escalation past that budget.
+        let ownDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let captureDeadline = deadline.map { min($0, ownDeadline) } ?? ownDeadline
         var descendants: [AsyncProcessCapturedProcess] = []
         var pendingParents = [
             AsyncProcessCapturedProcess(
@@ -344,15 +430,32 @@ private final class ProcessBox: @unchecked Sendable {
         ]
         var seen = Set([rootProcessID])
 
-        while let parent = pendingParents.popLast() {
+        captureLoop: while let parent = pendingParents.popLast() {
+            if ContinuousClock.now >= captureDeadline {
+                logger?("async process descendant capture truncated count=\(descendants.count)")
+                break
+            }
             guard parent.isCurrent else { continue }
-            for childProcessID in directChildProcessIDs(of: parent.identity.processID)
+            let childProcessIDs = directChildProcessIDs(of: parent.identity.processID)
+            // Recheck the parent after the lookup: its PID may have been
+            // reaped and reused while the lookup ran. Discard children from a
+            // replacement tree.
+            guard parent.isCurrent else { continue }
+            for childProcessID in childProcessIDs
                 where childProcessID > 0 && seen.insert(childProcessID).inserted {
                 guard let identity = currentProcessIdentity(childProcessID) else { continue }
                 let child = AsyncProcessCapturedProcess(
                     identity: identity,
                     currentIdentity: currentProcessIdentity
                 )
+                if knownIdentities.contains(identity) {
+                    pendingParents.append(child)
+                    continue
+                }
+                if ContinuousClock.now >= captureDeadline {
+                    logger?("async process descendant capture truncated count=\(descendants.count)")
+                    break captureLoop
+                }
                 descendants.append(child)
                 pendingParents.append(child)
             }
@@ -361,24 +464,26 @@ private final class ProcessBox: @unchecked Sendable {
     }
 
     private func directChildProcessIDs(of parentProcessID: pid_t) -> [pid_t] {
-        let childLookup = Process()
-        let output = Pipe()
-        childLookup.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        childLookup.arguments = ["-P", "\(parentProcessID)"]
-        childLookup.standardOutput = output
-        childLookup.standardError = FileHandle.nullDevice
-        do {
-            try childLookup.run()
-            // Drain before waiting so an unusually broad process tree cannot
-            // fill pgrep's pipe and deadlock descendant discovery.
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            childLookup.waitUntilExit()
-            guard let text = String(data: data, encoding: .utf8) else { return [] }
-            return text.split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
-        } catch {
-            logger?("async process descendant discovery failed: \(error)")
-            return []
+        guard parentProcessID > 0 else { return [] }
+        // Direct kernel lookup: fast, complete, and it spawns no helper whose
+        // own lifetime would need to be bounded by the TERM grace budget.
+        var capacity = 64
+        let maximumCapacity = 65_536
+        while capacity <= maximumCapacity {
+            var buffer = [pid_t](repeating: 0, count: capacity)
+            let byteCount = Int32(capacity * MemoryLayout<pid_t>.size)
+            let result = proc_listchildpids(parentProcessID, &buffer, byteCount)
+            if result < 0 {
+                logger?("async process descendant discovery failed errno=\(errno)")
+                return []
+            }
+            let count = Int(result)
+            if count < capacity {
+                return Array(buffer.prefix(count)).filter { $0 > 0 }
+            }
+            capacity *= 2
         }
+        return []
     }
 
 }
@@ -402,7 +507,7 @@ private func currentProcessIdentity(_ processID: pid_t) -> AsyncProcessInstanceI
     )
 }
 
-/// Runs process-management work that may block (pgrep, waitpid, and bounded
+/// Runs process-management work that may block (process lookup, waitpid, and bounded
 /// grace sleeps) on bounded OperationQueue workers instead of Swift's
 /// cooperative executor.
 final class AsyncProcessWorkerPool: @unchecked Sendable {
@@ -445,22 +550,32 @@ enum AsyncProcessBlockingExecutor {
     }
 }
 
-/// Tracks whether the PID assigned to this Process instance is still safe to
-/// signal. Holding the lock across the signal closes the check/signal race with
-/// the termination handler that records Foundation's reap notification.
+/// Tracks the launched process identity and Foundation's reap notification.
+/// Holding the lock across the signal closes the check/signal race with the
+/// notification; the captured kernel identity also rejects PID reuse before
+/// that notification reaches the lifetime owner.
 final class AsyncProcessLifetimeState: @unchecked Sendable {
     private let lock = NSLock()
     private var processID: pid_t?
+    private var launchIdentity: AsyncProcessInstanceIdentity?
     private var isReaped = false
 
-    var unreapedProcessID: pid_t? {
-        lock.withLock { isReaped ? nil : processID }
-    }
-
-    func markLaunched(processID: pid_t) {
+    func markLaunched(processID: pid_t, identity: AsyncProcessInstanceIdentity? = nil) {
         lock.withLock {
             self.processID = processID
+            launchIdentity = identity
             isReaped = false
+        }
+    }
+
+    func captureUnreapedProcess(
+        currentIdentity: @escaping @Sendable (pid_t) -> AsyncProcessInstanceIdentity?
+    ) -> AsyncProcessCapturedProcess? {
+        lock.withLock {
+            guard !isReaped, let processID, let identity = launchIdentity,
+                  identity.processID == processID,
+                  currentIdentity(processID) == identity else { return nil }
+            return AsyncProcessCapturedProcess(identity: identity, currentIdentity: currentIdentity)
         }
     }
 
@@ -481,28 +596,63 @@ final class AsyncProcessLifetimeState: @unchecked Sendable {
 struct AsyncProcessPipeOperations: @unchecked Sendable {
     let read: @Sendable (Int) -> Data?
     let close: @Sendable () -> Void
+    /// Polls briefly for readability. Returns true when a read should be
+    /// attempted (data available, EOF, or error), false on timeout so the
+    /// reader can re-check its cancellation flag. Nil for test doubles,
+    /// which keep the immediate-read behaviour.
+    let waitForReadable: (@Sendable () -> Bool)?
 
     init(
         read: @escaping @Sendable (Int) -> Data?,
-        close: @escaping @Sendable () -> Void
+        close: @escaping @Sendable () -> Void,
+        waitForReadable: (@Sendable () -> Bool)? = nil
     ) {
         self.read = read
         self.close = close
+        self.waitForReadable = waitForReadable
     }
 
     init(handle: FileHandle) {
         read = { byteCount in
-            try? handle.read(upToCount: byteCount) ?? Data()
+            // One POSIX read returns the available bytes. Foundation's
+            // read(upToCount:) can wait to fill the chunk while a writer stays open.
+            var data = Data(count: byteCount)
+            let count = data.withUnsafeMutableBytes { buffer in
+                var count: Int
+                repeat {
+                    count = Darwin.read(handle.fileDescriptor, buffer.baseAddress, buffer.count)
+                } while count < 0 && errno == EINTR
+                return count
+            }
+            guard count >= 0 else { return nil }
+            data.count = count
+            return data
         }
         close = {
             try? handle.close()
+        }
+        waitForReadable = {
+            var pollFD = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            while true {
+                let result = poll(&pollFD, 1, 50)
+                if result > 0 {
+                    return true
+                }
+                if result == 0 {
+                    return false
+                }
+                if errno != EINTR {
+                    // Surface the error via the read itself.
+                    return true
+                }
+            }
         }
     }
 }
 
 /// Owns a pipe's read handle for its entire lifetime. Cancellation is a flag;
 /// only the dispatch-queue reader closes the handle, after any active read has
-/// returned, so FileHandle is never closed concurrently with read(upToCount:).
+/// returned, so FileHandle is never closed concurrently with a read.
 final class AsyncProcessPipeReader: @unchecked Sendable {
     private static let defaultWorkerPool = AsyncProcessWorkerPool(
         // Two readers are used per subprocess. This remains well above the
@@ -544,27 +694,68 @@ final class AsyncProcessPipeReader: @unchecked Sendable {
     }
 
     func read() async -> Data {
+        await readWithTruncation().data
+    }
+
+    func readWithTruncation() async -> (data: Data, truncated: Bool) {
         await workerPool.run {
             self.readBlocking()
         }
     }
 
-    private func readBlocking() -> Data {
+    private func readBlocking() -> (data: Data, truncated: Bool) {
         defer { operations.close() }
         var data = Data()
+        var truncated = false
+        // After cancellation we still drain already-buffered output, but
+        // only a bounded number of chunks: a grandchild trickling bytes
+        // forever must not keep the reader (and the run permit) hostage
+        // just because every poll slice reports readable.
+        var postCancelChunks = 0
+        let maxPostCancelChunks = 32
 
         while true {
-            if lock.withLock({ isCancelled }) {
-                return data
+            let cancelled = lock.withLock { isCancelled }
+            if cancelled {
+                guard operations.waitForReadable != nil else { return (data, truncated) }
+                postCancelChunks += 1
+                if postCancelChunks > maxPostCancelChunks {
+                    return (data, truncated)
+                }
+            }
+            if let waitForReadable = operations.waitForReadable {
+                if waitForReadable() {
+                    // Data, EOF, or an error to surface: fall through to the
+                    // read even when cancelled, so buffered output written
+                    // before termination is not discarded.
+                } else if cancelled {
+                    // No data within a poll slice and cancellation was
+                    // requested: stop instead of blocking forever behind a
+                    // writer (e.g. a grandchild) that never closes the pipe.
+                    // This is early termination, not a byte-cap hit.
+                    return (data, truncated)
+                } else {
+                    continue
+                }
+            } else if cancelled {
+                return (data, truncated)
             }
             guard let chunk = operations.read(8_192), !chunk.isEmpty else {
-                return data
+                return (data, truncated)
             }
-            let remaining = max(0, maxBytes - data.count)
-            guard remaining > 0 else { return data }
-            data.append(chunk.prefix(remaining))
-            if data.count >= maxBytes {
-                return data
+            // At the cap: stop reading (prior contract — the caller asked
+            // for bounded output, and closing the pipe ends runaway
+            // producers via SIGPIPE instead of letting them run to
+            // timeout) but FLAG the truncation so it isn't silent.
+            let remaining = maxBytes - data.count
+            if remaining > 0 {
+                data.append(chunk.prefix(remaining))
+                if chunk.count >= remaining { truncated = true }
+            } else {
+                truncated = true
+            }
+            if truncated {
+                return (data, truncated)
             }
         }
     }

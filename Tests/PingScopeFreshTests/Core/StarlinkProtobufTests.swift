@@ -185,6 +185,48 @@ final class StarlinkProtobufTests: XCTestCase {
         return writer.data
     }
 
+    func testNonFiniteTelemetryRatesAreSanitizedAndNoteSummaryCannotTrap() throws {
+        // Direct assignment bypasses the sanitizing initializer; noteSummary
+        // must still be trap-proof (Int(Double.infinity) crashes).
+        var telemetry = StarlinkTelemetry()
+        telemetry.popPingDropRate = .infinity
+        telemetry.fractionObstructed = .nan
+        XCTAssertEqual(telemetry.noteSummary, "Starlink dish status")
+
+        telemetry.popPingDropRate = 42
+        telemetry.fractionObstructed = -3
+        XCTAssertTrue(telemetry.noteSummary.contains("drop=100%"))
+        XCTAssertTrue(telemetry.noteSummary.contains("obstructed=0%"))
+    }
+
+    func testDecodedTelemetryClampsRatesAndTruncatesOversizedStrings() throws {
+        let payload = """
+        {"popPingDropRate":42,"fractionObstructed":-1,"downlinkThroughputBps":-5,"hardwareVersion":"\(String(repeating: "h", count: 300))","countryCode":"ABCDEFGHXYZ"}
+        """
+        let decoded = try JSONDecoder().decode(StarlinkTelemetry.self, from: Data(payload.utf8))
+        XCTAssertEqual(decoded.popPingDropRate, 1)
+        XCTAssertEqual(decoded.fractionObstructed, 0)
+        XCTAssertNil(decoded.downlinkThroughputBps)
+        XCTAssertEqual(decoded.hardwareVersion?.count, 128)
+        XCTAssertEqual(decoded.countryCode, "ABCDEFGH")
+    }
+
+    func testDishStatusWithNonFiniteFloatsDecodesToNilRates() throws {
+        let codec = StarlinkProtobufCodec()
+        var obstructionWriter = ProtobufWriter()
+        obstructionWriter.writeFixed32(field: 1, Float.nan)
+        let response = makeResponse(
+            latency: nil,
+            dropRate: Float.infinity,
+            obstructionStats: obstructionWriter.data
+        )
+
+        let status = try codec.decodeStatus(fromResponseMessage: response)
+        XCTAssertNil(status.telemetry.popPingDropRate)
+        XCTAssertNil(status.telemetry.fractionObstructed)
+        _ = status.telemetry.noteSummary
+    }
+
     private func makeOutage(cause: UInt64) -> Data {
         var writer = ProtobufWriter()
         writer.writeVarint(field: 1, cause)

@@ -121,7 +121,14 @@ final class CorePlatformImportGuardTests: XCTestCase {
 
         XCTAssertTrue(iOSApp.contains("rules: PingScopeIOSNotificationRuleSource.persistedRules()"))
         XCTAssertTrue(iOSApp.contains("await notificationEngine.update(rules: PingScopeIOSNotificationRuleSource.persistedRules())"))
-        XCTAssertTrue(iOSApp.contains("case .active:\n            powerMonitor?.setBackgrounded(false)\n            runLifecycleTask { model, context in\n                await model.refreshNotificationConfiguration()"))
+        let transition = try XCTUnwrap(iOSApp.range(of: "lifecycleHarness.transitionScene(to: lifecyclePhase)"))
+        let foreground = try XCTUnwrap(iOSApp[transition.upperBound...].range(of: "case .active:"))
+        let background = try XCTUnwrap(iOSApp[foreground.upperBound...].range(of: "case .background:"))
+        let active = iOSApp[foreground.upperBound..<background.lowerBound]
+        XCTAssertTrue(active.contains("activateHistoryLocation()"))
+        XCTAssertTrue(active.contains("powerMonitor?.setBackgrounded(false)"))
+        let lifecycle = try XCTUnwrap(active.range(of: "runLifecycleTask { model, context in"))
+        XCTAssertTrue(active[lifecycle.upperBound...].contains("await model.refreshNotificationConfiguration()"))
         XCTAssertTrue(iOSApp.contains("await notificationEngine.refreshAuthorization()"))
     }
 

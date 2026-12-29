@@ -35,6 +35,10 @@ require_overlay() {
 }
 
 cleanup_fullscreen_app() {
+  local cleanup_status=0
+  if type restore_pingscope_defaults >/dev/null 2>&1; then
+    restore_pingscope_defaults || cleanup_status=$?
+  fi
   osascript <<'APPLESCRIPT' >/dev/null 2>&1 || true
 tell application "System Events"
   if exists process "TextEdit" then
@@ -48,11 +52,16 @@ tell application "System Events"
 end tell
 tell application "TextEdit" to quit
 APPLESCRIPT
+  return "$cleanup_status"
 }
 
 osascript -e 'tell application "System Events" to if not UI elements enabled then error "Accessibility is not enabled for this terminal"'
 
-trap cleanup_fullscreen_app EXIT
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+stop_pingscope_for_defaults_restore || fail "PingScope is still running. No settings were changed."
+snapshot_pingscope_defaults
+
+trap 'run_pingscope_exit_cleanup cleanup_fullscreen_app' EXIT
 
 echo "== Overlay, popover, settings, and About smoke =="
 scripts/validate-app-smoke.sh "$APP_PATH"

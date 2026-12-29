@@ -3,6 +3,51 @@ import XCTest
 @testable import PingScopeExtensionSupport
 
 final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
+    func testSmallWidgetDistinguishesAnIdleHostFromFailedProbes() {
+        var health = WidgetSnapshotData.HostHealth(
+            hostID: UUID(), status: "noData", latencyMilliseconds: nil,
+            consecutiveFailureCount: 0, failureReason: nil, latestResultAt: nil
+        )
+        XCTAssertFalse(health.showsFailureRing)
+        health.failureReason = "timeout"
+        XCTAssertTrue(health.showsFailureRing)
+        health.failureReason = nil
+        health.status = "down"
+        XCTAssertTrue(health.showsFailureRing)
+        health.status = "healthy"
+        health.latencyMilliseconds = 23
+        XCTAssertFalse(health.showsFailureRing)
+    }
+
+    func testCoreAndExtensionAgreeOnClockSkewAndExpiration() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        var snapshot = WidgetSnapshot.empty
+        for offset in [-3601, -3600, -3599, 0, 60, 61] {
+            snapshot.generatedAt = now.addingTimeInterval(TimeInterval(offset))
+            XCTAssertEqual(
+                snapshot.isStale(at: now),
+                WidgetContentFreshness.isStale(contentGeneratedAt: snapshot.generatedAt, at: now)
+            )
+        }
+    }
+
+    func testControlSnapshotFreshnessRejectsFutureAndStaleTimestamps() {
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertTrue(PingScopeExtensionControlStateProjection.isSnapshotFresh(
+            generatedAt: now.addingTimeInterval(-1),
+            now: now
+        ))
+        XCTAssertFalse(PingScopeExtensionControlStateProjection.isSnapshotFresh(
+            generatedAt: now.addingTimeInterval(1),
+            now: now
+        ))
+        XCTAssertFalse(PingScopeExtensionControlStateProjection.isSnapshotFresh(
+            generatedAt: now.addingTimeInterval(-WidgetTimelineSchedule.staleInterval),
+            now: now
+        ))
+    }
+
     func testLargeWidgetLayoutKeepsDetailRowsOnlyWhenTheyFitAlongsideKeyAndGraph() {
         XCTAssertEqual(WidgetLargeFamilyLayout(hostCount: 2).detailRowCount, 2)
         XCTAssertEqual(WidgetLargeFamilyLayout(hostCount: 3).detailRowCount, 3)
@@ -169,6 +214,21 @@ final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
         XCTAssertTrue(dates.allSatisfy { $0 >= now })
     }
 
+    func testStaleEntrySurvivesDelayedReloadWithoutMovingTheReloadRequest() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        for age: TimeInterval in [0, 25 * 60, 35 * 60] {
+            let generatedAt = now.addingTimeInterval(-age)
+            let expiry = generatedAt.addingTimeInterval(WidgetTimelineSchedule.staleInterval)
+            let entries = WidgetTimelineEntryMapper.entries(now: now, contentGeneratedAt: generatedAt)
+            XCTAssertEqual(entries.first(where: \.isStale)?.date, expiry)
+            XCTAssertEqual(entries.filter { $0.date == expiry }.count, 1)
+            XCTAssertEqual(
+                WidgetTimelineSchedule.reloadDate(after: entries.map(\.date)),
+                now.addingTimeInterval(WidgetTimelineSchedule.horizon + WidgetTimelineSchedule.refreshInterval)
+            )
+        }
+    }
+
     func testWidgetEntryMapperOwnsExactBoundaryClockSkewHorizonAndMissingContent() {
         let now = Date(timeIntervalSince1970: 10_000)
         let normalRefreshDelay = WidgetTimelineEntryMapper.entries(
@@ -208,11 +268,23 @@ final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
             now.addingTimeInterval(2 * WidgetTimelineSchedule.refreshInterval),
             now.addingTimeInterval(3 * WidgetTimelineSchedule.refreshInterval),
         ])
-        XCTAssertTrue(beyondHorizon.allSatisfy { !$0.isStale })
+        XCTAssertTrue(beyondHorizon.allSatisfy(\.isStale))
 
         let missing = WidgetTimelineEntryMapper.entries(now: now, contentGeneratedAt: nil)
         XCTAssertEqual(missing.map(\.date), beyondHorizon.map(\.date))
-        XCTAssertTrue(missing.allSatisfy { !$0.isStale })
+        // No content at all is stale, not live.
+        XCTAssertTrue(missing.allSatisfy { $0.isStale })
+    }
+
+    func testFutureSnapshotCannotBecomeLiveAsTimelineAdvances() {
+        let now = Date(timeIntervalSince1970: 12_000)
+        for offset: TimeInterval in [61, 24 * 60 * 60] {
+            let timestamp = now.addingTimeInterval(offset)
+            XCTAssertTrue(WidgetContentFreshness.isStale(contentGeneratedAt: timestamp, at: now))
+            let entries = WidgetTimelineEntryMapper.entries(now: now, contentGeneratedAt: timestamp)
+            XCTAssertEqual(entries.first?.date, now)
+            XCTAssertTrue(entries.allSatisfy(\.isStale))
+        }
     }
 
     func testWidgetFamilyGraphPolicyIsConsistentForEveryFamilyWithRoom() {

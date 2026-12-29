@@ -7,7 +7,7 @@ struct MediumWidgetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let snapshot = entry.snapshot {
+            if let snapshot = entry.snapshot, !snapshot.hosts.isEmpty {
                 let healthByHostID = snapshot.healthByHostID
                 let presentation = snapshot.graphPresentation
                 WidgetHostKey(presentation: presentation, healthByHostID: healthByHostID)
@@ -19,9 +19,9 @@ struct MediumWidgetView: View {
                     }
                     WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
                 }
-            } else if let data = entry.data {
+            } else if let rows = entry.data?.hostResults, !rows.isEmpty {
                 HStack(alignment: .top, spacing: 10) {
-                    ForEach(Array(zip(data.hosts.prefix(3), data.results.prefix(3))), id: \.0.id) { host, result in
+                    ForEach(rows.prefix(3), id: \.host.id) { host, result in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 5) {
                                 Circle()
@@ -38,9 +38,9 @@ struct MediumWidgetView: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundColor(.secondary)
                             } else {
-                                Text("Timeout")
+                                Text(result.missingLatencyLabel)
                                     .font(.caption2)
-                                    .foregroundColor(.red)
+                                    .foregroundColor(result.isSuccess ? .secondary : .red)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -48,6 +48,9 @@ struct MediumWidgetView: View {
                 }
 
                 Spacer(minLength: 0)
+                WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
+            } else {
+                Text("No monitoring data")
                 WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
             }
         }

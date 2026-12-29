@@ -31,8 +31,7 @@ enum WidgetStatusStyle {
     }
 
     static func color(for result: WidgetData.SimplifiedPingResult) -> Color {
-        guard result.isSuccess, let latency = result.latencyMS else { return .red }
-        return ringColor(forLatency: latency)
+        result.isSuccess ? ringColor(forLatency: result.latencyMS) : .red
     }
 
     static func ringColor(forLatency ms: Double?) -> Color {

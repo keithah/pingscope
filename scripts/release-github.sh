@@ -15,7 +15,6 @@ NOTARY_ISSUER="${NOTARY_ISSUER:-}"
 SIGN_APP_IDENTITY="${CODESIGN_IDENTITY:-Developer ID Application: Keith Herrington (6R7S5GA944)}"
 PROVISIONING_PROFILE="${PING_SCOPE_DEVELOPER_ID_PROFILE:-}"
 WIDGET_PROVISIONING_PROFILE="${PING_SCOPE_WIDGET_DEVELOPER_ID_PROFILE:-}"
-SPARKLE_KEY_ACCOUNT="${SPARKLE_KEY_ACCOUNT:-pingscope-ed25519}"
 RELEASE_NOTES=""
 DRY_RUN=0
 PAGES_BRANCH="${PING_SCOPE_PAGES_BRANCH:-gh-pages}"
@@ -31,12 +30,12 @@ stamp_site_release_fallbacks() {
 
   VERSION="${version}" perl -0pi -e '
     my $version = $ENV{VERSION};
-    s{releases/download/v[0-9.]+/PingScope-v[0-9.]+\\.dmg}{releases/download/v$version/PingScope-v$version.dmg}g;
+    s{releases/download/v[0-9.]+/PingScope-v[0-9.]+\.dmg}{releases/download/v$version/PingScope-v$version.dmg}g;
     s{releases/tag/v[0-9.]+}{releases/tag/v$version}g;
     s{Download [0-9.]+(?: DMG)?}{"Download $version" . ($& =~ /DMG/ ? " DMG" : "")}ge;
     s{(id="release-version">)v[0-9.]+}{$1v$version}g;
-    s{(id="release-asset">)PingScope-v[0-9.]+\\.dmg}{$1PingScope-v$version.dmg}g;
-    s{Latest Developer ID release: v[0-9.]+\\. Download information is fetched from GitHub when available\\.}{Latest Developer ID release: v$version. Download information is fetched from GitHub when available.}g;
+    s{(id="release-asset">)PingScope-v[0-9.]+\.dmg}{$1PingScope-v$version.dmg}g;
+    s{Latest Developer ID release: v[0-9.]+\. Download information is fetched from GitHub when available\.}{Latest Developer ID release: v$version. Download information is fetched from GitHub when available.}g;
   ' "${index_file}"
 }
 
@@ -89,7 +88,7 @@ Required local credentials:
   - Developer ID provisioning profiles for the app and widget, passed with
     --provisioning-profile and --widget-provisioning-profile.
   - notarytool keychain profile, default: NotarytoolProfile, or App Store Connect API key auth.
-  - Sparkle EdDSA private key in Keychain, default account: pingscope-ed25519.
+  - Sparkle EdDSA private key in Keychain, default account: pingscope-ed25519-v2.
 
 The generated appcast is also published to GitHub Pages at:
   https://keithah.github.io/pingscope/appcast.xml
@@ -126,6 +125,9 @@ publish_pages_updates() {
     ditto "${PAGES_SITE_DIR}" "${pages_dir}"
     stamp_site_release_fallbacks "${pages_dir}" "${version}"
   fi
+  # Keep the canonical policy readable alongside public release assets even
+  # when the source repository requires authentication.
+  ditto "${SCRIPT_DIR}/../PRIVACY.md" "${pages_dir}/privacy.txt"
 
   git -C "${pages_dir}" add .
   if git -C "${pages_dir}" diff --cached --quiet; then
@@ -196,6 +198,31 @@ if [[ -z "${WIDGET_PROVISIONING_PROFILE}" || ! -f "${WIDGET_PROVISIONING_PROFILE
   exit 66
 fi
 
+python3 "${SCRIPT_DIR}/sync-privacy-policy.py" --check
+
+# Lookup only. Generating a new key on a fresh Mac would leave installed
+# versions unable to verify an ordinary update.
+# Prints the tool path, or nothing if it cannot be found. The `|| true` keeps
+# the friendly diagnostic below reachable under `set -e`.
+GENERATE_KEYS=$(find_sparkle_tool generate_keys || true)
+if [[ -z "${GENERATE_KEYS}" ]]; then
+  echo "Cannot select Sparkle generate_keys. Build the Developer ID scheme once to resolve Sparkle, or set SPARKLE_GENERATE_KEYS to a single executable path." >&2
+  exit 69
+fi
+if ! public_key=$("${GENERATE_KEYS}" --account "${SPARKLE_KEY_ACCOUNT}" -p); then
+  echo "Cannot read the Sparkle key for ${SPARKLE_KEY_ACCOUNT}. Unlock the signing keychain or restore the backup for this account." >&2
+  exit 65
+fi
+if ! expected_key=$(plutil -extract SUPublicEDKey raw "${SCRIPT_DIR}/../Configuration/Info.plist") ||
+    [[ -z "${expected_key}" ]]; then
+  echo "Cannot read SUPublicEDKey from Configuration/Info.plist." >&2
+  exit 65
+fi
+if [[ "${public_key}" != "${expected_key}" ]]; then
+  echo "Sparkle key for ${SPARKLE_KEY_ACCOUNT} does not match SUPublicEDKey in Configuration/Info.plist." >&2
+  exit 65
+fi
+
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   gh auth status >/dev/null
 fi
@@ -215,15 +242,6 @@ else
   NOTARY_ARGS=(--notary-profile "${NOTARY_PROFILE}")
   xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >/dev/null
 fi
-
-# Prints the tool path, or nothing if it cannot be found. The `|| true` keeps
-# the friendly diagnostic below reachable under `set -e`.
-GENERATE_KEYS=$(find_sparkle_tool generate_keys || true)
-if [[ -z "${GENERATE_KEYS}" ]]; then
-  echo "Sparkle generate_keys was not found. Build the Xcode project once to resolve Sparkle." >&2
-  exit 69
-fi
-"${GENERATE_KEYS}" --account "${SPARKLE_KEY_ACCOUNT}" -p >/dev/null
 
 if ! security find-identity -v -p codesigning | grep -F "${SIGN_APP_IDENTITY}" >/dev/null; then
   echo "Developer ID Application identity not found: ${SIGN_APP_IDENTITY}" >&2
@@ -266,6 +284,8 @@ if [[ -n "${RELEASE_NOTES}" ]]; then
   APPCAST_ARGS+=(--release-notes "${RELEASE_NOTES}")
 fi
 scripts/appcast.sh "${APPCAST_ARGS[@]}"
+PING_SCOPE_DMG_SHA256="$(awk 'NR == 1 { print $1 }' "${CHECKSUMS}")" \
+  scripts/validate-sparkle-feed.sh "${VERSION}" --local-dir "${UPDATE_DIR}"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "Dry run complete. Artifacts:"

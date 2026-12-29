@@ -22,8 +22,7 @@ struct Provider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<WidgetEntry>) -> Void) {
         let now = Date()
-        let snapshot = loadSnapshotData()
-        let legacyData = snapshot == nil ? loadLegacyData() : nil
+        let (snapshot, legacyData) = resolvedSnapshotAndLegacy()
         let entryMappings = WidgetTimelineEntryMapper.entries(
             now: now,
             contentGeneratedAt: snapshot?.generatedAt ?? legacyData?.lastUpdate
@@ -40,14 +39,25 @@ struct Provider: TimelineProvider {
     }
 
     private func makeEntry(date: Date = Date()) -> WidgetEntry {
-        let snapshot = loadSnapshotData()
-        let legacyData = snapshot == nil ? loadLegacyData() : nil
+        let (snapshot, legacyData) = resolvedSnapshotAndLegacy()
         return WidgetEntry(
             date: date,
             data: legacyData,
             snapshot: snapshot,
-            isStale: snapshot?.isStale(at: date) ?? legacyData?.isStale(at: date) ?? false
+            isStale: snapshot?.isStale(at: date) ?? legacyData?.isStale(at: date) ?? true
         )
+    }
+
+    /// Empty snapshots are valid when no hosts are enabled and still carry
+    /// network status. The decoder rejects unusable host lists, so only a
+    /// failed primary decode should select the legacy fallback.
+    private func resolvedSnapshotAndLegacy() -> (snapshot: WidgetSnapshotData?, legacy: WidgetData?) {
+        let snapshot = loadSnapshotData()
+        if let snapshot {
+            return (snapshot, nil)
+        }
+        let legacy = loadLegacyData()
+        return (nil, legacy)
     }
 
     private func loadSnapshotData() -> WidgetSnapshotData? {

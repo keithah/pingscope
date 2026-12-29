@@ -4,11 +4,17 @@ import PingScopeCore
 struct PersistedHostState: Equatable {
     var hosts: [HostConfig]
     var primaryHostID: UUID?
+    var primaryIsExplicit = false
 }
 
 struct LoadedHostConfiguration {
     var hosts: [HostConfig]
     var primaryHostID: UUID?
+    var primaryIsExplicit: Bool?
+
+    func makeHostStore() -> HostStore {
+        HostStore(defaultHosts: hosts, primaryHostID: primaryHostID, primaryIsExplicit: primaryIsExplicit)
+    }
 }
 
 enum StoredHostConfigs {
@@ -26,6 +32,9 @@ final class HostConfigPersistence {
     private var preservesUndecodableData = false
     private var pendingMigratedPrimaryID: UUID?
     private let seededDefaultsKey = "didSeedDefaultHosts"
+    // Selection intent belongs to this Mac and must match the persisted host.
+    private let explicitPrimaryKey = "PingScope.ExplicitPrimaryHostID"
+    static let cloudflareMigrationKey = "didMigrateCloudflareTCPToHTTPS"
     static let undecodableBackupKey = "hostConfigsUndecodableBackup"
     static let movedPrimaryOffGatewayKey = "didMovePrimaryOffDefaultGateway"
 
@@ -73,7 +82,11 @@ final class HostConfigPersistence {
         let hosts = sanitizedHosts
         lastObservedSharedState = sharedStore.load().state.map(Self.sanitizedSharedState)
         let resolvedPrimaryID = movePrimaryOffDefaultGatewayIfNeeded(primaryHostID, hosts: hosts, logger: logger)
-        return LoadedHostConfiguration(hosts: hosts, primaryHostID: resolvedPrimaryID)
+        return LoadedHostConfiguration(
+            hosts: hosts,
+            primaryHostID: resolvedPrimaryID,
+            primaryIsExplicit: defaults.string(forKey: explicitPrimaryKey).map { $0 == resolvedPrimaryID?.uuidString }
+        )
     }
 
     /// Earlier builds could leave the router as the primary host (adding the
@@ -107,7 +120,10 @@ final class HostConfigPersistence {
         guard !preservesUndecodableData else { return nil }
         let hosts = HostConfig.sanitizedHosts(snapshot.hosts)
         let primaryHostID = hosts.contains { $0.id == snapshot.primaryHostID } ? snapshot.primaryHostID : HostConfig.preferredPrimary(in: hosts)?.id
-        let hostState = PersistedHostState(hosts: hosts, primaryHostID: primaryHostID)
+        let hostState = PersistedHostState(
+            hosts: hosts, primaryHostID: primaryHostID,
+            primaryIsExplicit: snapshot.primaryIsExplicit && snapshot.primaryHostID == primaryHostID
+        )
         let latest = sharedStore.load().state.map(Self.sanitizedSharedState)
         let desired = SharedHostStoreState(
             hosts: hosts,
@@ -118,29 +134,55 @@ final class HostConfigPersistence {
             return latest ?? lastObservedSharedState ?? desired
         }
         let baseline = lastObservedSharedState ?? latest ?? desired
-        let resolved = latest.map {
+        let resolved = Self.sanitizedSharedState(latest.map {
             SharedHostStoreReconciliation.mergingLocalChanges(
                 from: baseline,
                 desired: desired,
                 into: $0
             )
-        } ?? desired
+        } ?? desired)
         do {
             try sharedStore.save(resolved)
         } catch {
             logger("host config encode failed; leaving previous persisted state error=\(error.localizedDescription)")
             return nil
         }
+        // Return the latest stored values to callers and the migration checks.
+        // The runtime can still be showing an older state until its queued
+        // CloudKit callback runs.
+        let persisted = sharedStore.load().state.map(Self.sanitizedSharedState) ?? resolved
         lastPersistedHostState = hostState
+        if hostState.primaryIsExplicit, let primaryHostID, persisted.primaryHostID == primaryHostID {
+            defaults.set(primaryHostID.uuidString, forKey: explicitPrimaryKey)
+        } else {
+            // Absence means pre-migration data. Store automatic intent too.
+            defaults.set("", forKey: explicitPrimaryKey)
+        }
+        // One-time migration gate: the first successful save with no
+        // legacy-shape host latches it (a host synced from another device
+        // was already migrated there; a legacy host deliberately re-added
+        // later must stay as configured). A save that still carries a legacy
+        // host leaves the gate open, so the next launch's migration run
+        // rewrites it to HTTPS; the gate latches only once none remain.
+        if !defaults.bool(forKey: Self.cloudflareMigrationKey),
+           !HostConfigMigrator().requiresMigration(persisted.hosts) {
+            defaults.set(true, forKey: Self.cloudflareMigrationKey)
+        }
         // Only a save that still carries the moved primary completes the
         // migration; a reconcile that restored the router leaves it to retry.
-        if let migratedID = pendingMigratedPrimaryID, resolved.primaryHostID == migratedID {
+        if let migratedID = pendingMigratedPrimaryID, persisted.primaryHostID == migratedID {
             defaults.set(true, forKey: Self.movedPrimaryOffGatewayKey)
             pendingMigratedPrimaryID = nil
         }
-        lastObservedSharedState = resolved
+        // Diff the next runtime snapshot against what the runtime actually
+        // saw. A remote addition or rename merged into the store is not a
+        // local deletion or undo while its acceptance callback is queued.
+        // Selection is owned by the shared store, not the Mac runtime.
+        lastObservedSharedState = SharedHostStoreState(
+            hosts: desired.hosts, primaryHostID: desired.primaryHostID, selectedHostID: resolved.selectedHostID
+        )
         preservedSelectedHostID = resolved.selectedHostID
-        return resolved
+        return persisted
     }
 
     func resolveAcceptedHostState(_ captured: SharedHostStoreState) -> SharedHostStoreState {
@@ -148,13 +190,16 @@ final class HostConfigPersistence {
             ?? Self.sanitizedSharedState(captured)
     }
 
-    func commitAcceptedHostState(_ state: SharedHostStoreState) {
+    func commitAcceptedHostState(_ state: SharedHostStoreState, primaryIsExplicit: Bool) {
         let accepted = Self.sanitizedSharedState(state)
         lastObservedSharedState = accepted
         preservedSelectedHostID = accepted.selectedHostID
+        let explicitID = primaryIsExplicit ? accepted.primaryHostID : nil
+        defaults.set(explicitID?.uuidString ?? "", forKey: explicitPrimaryKey)
         lastPersistedHostState = PersistedHostState(
             hosts: accepted.hosts,
-            primaryHostID: accepted.primaryHostID
+            primaryHostID: accepted.primaryHostID,
+            primaryIsExplicit: explicitID != nil
         )
     }
 
@@ -164,17 +209,17 @@ final class HostConfigPersistence {
     }
 
     private nonisolated static func sanitizedSharedState(_ state: SharedHostStoreState) -> SharedHostStoreState {
-        let hosts = HostConfig.sanitizedHosts(state.hosts)
-        let ids = Set(hosts.map(\.id))
-        return SharedHostStoreState(
-            hosts: hosts,
-            primaryHostID: state.primaryHostID.flatMap { ids.contains($0) ? $0 : nil },
-            selectedHostID: state.selectedHostID.flatMap { ids.contains($0) ? $0 : nil }
-        )
+        state.sanitized()
     }
 
     private func migrateExistingHosts(_ hosts: [HostConfig], logger: (String) -> Void) -> [HostConfig] {
-        var migratedHosts = HostConfigMigrator().migrate(hosts)
+        let migrator = HostConfigMigrator()
+        var migratedHosts = hosts
+        if !defaults.bool(forKey: Self.cloudflareMigrationKey) {
+            // Runs only until the first successful save latches the gate.
+            migratedHosts = migrator.migrate(hosts)
+        }
+        var legacyWriteSucceeded = true
         if shouldAddGoogleDNSLegacyDefault(to: migratedHosts) {
             let googleDNS = HostConfig.sanitizedHosts(
                 BuildFlavor.current.normalizedHosts([.defaultGoogleDNS])
@@ -185,11 +230,14 @@ final class HostConfigPersistence {
                     try defaults.setHostConfigs(migratedHosts)
                     logger("added Google DNS to legacy default host set")
                 } catch {
+                    legacyWriteSucceeded = false
                     logger("legacy Google DNS default encode failed; using in-memory host error=\(error.localizedDescription)")
                 }
             }
         }
-        defaults.set(true, forKey: seededDefaultsKey)
+        if legacyWriteSucceeded {
+            defaults.set(true, forKey: seededDefaultsKey)
+        }
         return migratedHosts
     }
 

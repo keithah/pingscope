@@ -46,6 +46,13 @@ final class ManualClock: Clock, @unchecked Sendable {
 
     var minimumResolution: Duration { .zero }
 
+    var durationUntilNextSleepDeadline: Duration? {
+        lock.withLock {
+            guard let deadline = sleepers.map(\.deadline).min() else { return nil }
+            return currentInstant.duration(to: deadline)
+        }
+    }
+
     func sleep(until deadline: Instant, tolerance: Duration?) async throws {
         let id = UUID()
         try await withTaskCancellationHandler {
@@ -175,5 +182,22 @@ struct StubStarlinkStatusClient: StarlinkStatusFetching {
 
     func fetchStatus(host: HostConfig) async throws -> StarlinkStatus {
         status
+    }
+}
+
+final class TestMonotonicClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: ContinuousClock.Instant
+
+    init(start: ContinuousClock.Instant = ContinuousClock.now) {
+        current = start
+    }
+
+    var now: ContinuousClock.Instant {
+        lock.withLock { current }
+    }
+
+    func advance(by duration: Duration) {
+        lock.withLock { current = current.advanced(by: duration) }
     }
 }

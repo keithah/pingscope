@@ -71,11 +71,96 @@ final class SharedHostStoreTests: XCTestCase {
         }
     }
 
-    func testNonFiniteLegacyEncodeFailureKeepsSuccessfulSharedWriteAndExistingLegacyMirror() throws {
+    func testConditionalSaveAcceptsUnchangedNaNObservationFromEitherStorageFormat() throws {
+        for platform in [SharedHostStoreLegacyPlatform.macOS, .iOS] {
+            for sharedEnvelope in [true, false] {
+                try withDefaults { defaults in
+                    let first = HostConfig(
+                        displayName: "Stored NaN", address: "first.example",
+                        thresholds: LatencyThresholds(degradedMilliseconds: .nan, downAfterFailures: 4)
+                    )
+                    let second = HostConfig(displayName: "Second", address: "second.example")
+                    let state = SharedHostStoreState(
+                        hosts: [first, second], primaryHostID: first.id, selectedHostID: second.id
+                    )
+                    if sharedEnvelope {
+                        defaults.set(try SharedHostStoreCodec.encode(state), forKey: SharedHostStoreKeys.current)
+                    } else {
+                        let encoder = JSONEncoder()
+                        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+                            positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN"
+                        )
+                        let key = switch platform {
+                        case .macOS: SharedHostStoreKeys.macHosts
+                        case .iOS: SharedHostStoreKeys.iOSHosts
+                        }
+                        defaults.set(try encoder.encode(state.hosts), forKey: key)
+                        defaults.set(first.id.uuidString, forKey: SharedHostStoreKeys.macPrimaryHostID)
+                        defaults.set(second.id.uuidString, forKey: SharedHostStoreKeys.iOSSelectedHostID)
+                    }
+                    let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: platform)
+                    let observed = store.load()
+                    XCTAssertEqual(observed.source, sharedEnvelope ? .shared : .legacy)
+                    var desired = try XCTUnwrap(observed.state)
+                    XCTAssertTrue(try XCTUnwrap(desired.hosts.first).thresholds.degradedMilliseconds.isNaN)
+                    desired.hosts[0].displayName = "Recovered finite threshold"
+                    desired.hosts[0].thresholds.degradedMilliseconds = 27
+
+                    let saved = try store.save(desired, ifUnchangedSince: observed)
+
+                    XCTAssertTrue(saved, "unchanged decoded NaN is still the same recovery observation")
+                    let written = defaults.data(forKey: SharedHostStoreKeys.current)
+                    XCTAssertNotNil(written)
+                    if let written {
+                        XCTAssertEqual(try SharedHostStoreCodec.decode(written), desired)
+                    }
+                    XCTAssertEqual(store.load().state, desired)
+                }
+            }
+        }
+    }
+
+    func testConditionalSaveRejectsAnotherStoreChangingNaNObservation() throws {
+        for mutation in ["finite threshold", "endpoint", "selection"] {
+            try withDefaults { defaults in
+                let first = HostConfig(
+                    displayName: "Observed", address: "first.example",
+                    thresholds: LatencyThresholds(degradedMilliseconds: .nan, downAfterFailures: 4)
+                )
+                let second = HostConfig(displayName: "Second", address: "second.example")
+                let original = SharedHostStoreState(
+                    hosts: [first, second], primaryHostID: first.id, selectedHostID: first.id
+                )
+                defaults.set(try SharedHostStoreCodec.encode(original), forKey: SharedHostStoreKeys.current)
+                let recovery = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+                let observed = recovery.load()
+                var desired = original
+                desired.hosts[0].displayName = "Stale recovery"
+                desired.hosts[0].thresholds.degradedMilliseconds = 27
+                var latest = original
+                if mutation == "endpoint" { latest.hosts[0].address = "newer.example" }
+                if mutation == "selection" { latest.selectedHostID = second.id }
+                let writer = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+                // Even the threshold-only write is a real change: ordinary
+                // saving replaces NaN with the default, which must not equal
+                // the earlier observation merely because both can sanitize.
+                try writer.save(latest)
+                let expected = try XCTUnwrap(writer.load().state)
+                XCTAssertEqual(expected.hosts[0].thresholds.degradedMilliseconds, LatencyThresholds.defaults.degradedMilliseconds)
+                let committedBytes = defaults.data(forKey: SharedHostStoreKeys.current)
+                let mirrorBytes = defaults.data(forKey: SharedHostStoreKeys.iOSHosts)
+
+                XCTAssertFalse(try recovery.save(desired, ifUnchangedSince: observed), mutation)
+
+                XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.current), committedBytes, mutation)
+                XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.iOSHosts), mirrorBytes, mutation)
+                XCTAssertEqual(recovery.load().state, expected, mutation)
+            }
+        }
+    }
+
+    func testNonFiniteThresholdIsSanitizedOnSaveInsteadOfPartialFailure() throws {
         try withDefaults { defaults in
-            let oldHosts = [HostConfig(id: UUID(), displayName: "Old", address: "old.example")]
-            let oldLegacyData = try JSONEncoder().encode(oldHosts)
-            defaults.set(oldLegacyData, forKey: SharedHostStoreKeys.macHosts)
             let host = HostConfig(
                 id: UUID(),
                 displayName: "Non-finite",
@@ -85,13 +170,25 @@ final class SharedHostStoreTests: XCTestCase {
             let state = SharedHostStoreState(hosts: [host], primaryHostID: host.id)
             let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
 
-            XCTAssertThrowsError(try store.save(state))
+            // Previously: envelope written, legacy encode threw, and every
+            // later save retried the same partial failure forever. The
+            // threshold falls back to the default at sanitization, so the save
+            // completes cleanly with the sanitized value in both mirrors.
+            try store.save(state)
 
             let sharedData = try XCTUnwrap(defaults.data(forKey: SharedHostStoreKeys.current))
             let decoded = try SharedHostStoreCodec.decode(sharedData)
-            XCTAssertTrue(try XCTUnwrap(decoded.hosts.first).thresholds.degradedMilliseconds.isNaN)
+            XCTAssertEqual(
+                decoded.hosts.first?.thresholds.degradedMilliseconds,
+                LatencyThresholds.defaults.degradedMilliseconds
+            )
             XCTAssertEqual(decoded.primaryHostID, host.id)
-            XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.macHosts), oldLegacyData)
+            let legacyData = try XCTUnwrap(defaults.data(forKey: SharedHostStoreKeys.macHosts))
+            let legacyDecoded = try JSONDecoder().decode([HostConfig].self, from: legacyData)
+            XCTAssertEqual(
+                legacyDecoded.first?.thresholds.degradedMilliseconds,
+                LatencyThresholds.defaults.degradedMilliseconds
+            )
         }
     }
 
@@ -147,6 +244,107 @@ final class SharedHostStoreTests: XCTestCase {
         XCTAssertEqual(finalState.hosts, scenario.localWinsHosts)
         XCTAssertEqual(finalState.primaryHostID, scenario.receiverOnly.id)
         XCTAssertEqual(finalState.selectedHostID, scenario.localOnly.id)
+    }
+
+    func testRejectedEnvelopeDoesNotAdvanceRevisionsOrOverwriteTheLegacyMirror() throws {
+        final class RejectingDefaults: UserDefaults {
+            override func set(_ value: Any?, forKey key: String) {
+                guard key != SharedHostStoreKeys.current else { return }
+                super.set(value, forKey: key)
+            }
+        }
+
+        let suiteName = "SharedHostStoreTests.Rejected.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(RejectingDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+        let host = HostConfig(displayName: "Recovered", address: "legacy.example")
+        let recovery = SharedHostStoreState(hosts: [host], selectedHostID: host.id)
+        XCTAssertThrowsError(try store.save(recovery, ifUnchangedSince: store.load()))
+        XCTAssertEqual(store.revision(), 0)
+        XCTAssertEqual(store.hostRevision(host.id), 0)
+        XCTAssertNil(defaults.data(forKey: SharedHostStoreKeys.iOSHosts))
+        XCTAssertNil(defaults.string(forKey: SharedHostStoreKeys.iOSSelectedHostID))
+    }
+
+    func testDeletedHostRevisionsAreBoundedAndReaddedIDsGetNewRevisions() throws {
+        try withDefaults { defaults in
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+            let hosts = (0..<16).map { _ in HostConfig(id: UUID(), displayName: "Host", address: "test.example") }
+            try store.save(SharedHostStoreState(hosts: hosts))
+            let original = store.hostRevision(hosts[0].id)
+            try store.save(SharedHostStoreState(hosts: []))
+            XCTAssertTrue(hosts.allSatisfy { store.hostRevision($0.id) == 0 })
+            try store.save(SharedHostStoreState(hosts: [hosts[0]]))
+            XCTAssertGreaterThan(store.hostRevision(hosts[0].id), original)
+        }
+    }
+
+    func testSharedStoreRevisionsTrackPerHostChangesAndConditionalRevisionSave() throws {
+        try withDefaults { defaults in
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+            let hostA = HostConfig(id: UUID(), displayName: "A", address: "a.example")
+            let hostB = HostConfig(id: UUID(), displayName: "B", address: "b.example")
+            try store.save(SharedHostStoreState(hosts: [hostA, hostB]))
+            let storeRevision1 = store.revision()
+            let hostARevision1 = store.hostRevision(hostA.id)
+            let hostBRevision1 = store.hostRevision(hostB.id)
+            XCTAssertGreaterThan(storeRevision1, 0)
+            XCTAssertGreaterThan(hostARevision1, 0)
+            XCTAssertEqual(hostARevision1, hostBRevision1)
+
+            var editedA = hostA
+            editedA.address = "a2.example"
+            try store.save(SharedHostStoreState(hosts: [editedA, hostB]))
+            XCTAssertGreaterThan(store.revision(), storeRevision1)
+            XCTAssertGreaterThan(store.hostRevision(hostA.id), hostARevision1)
+            XCTAssertEqual(store.hostRevision(hostB.id), hostBRevision1)
+
+            // A -> B -> A changes the values and returns to an equal host
+            // list, but must still advance that host's revision.
+            let beforeRevert = store.hostRevision(editedA.id)
+            let revertRevision = store.revision()
+            var second = hostB
+            second.displayName = "B2"
+            try store.save(SharedHostStoreState(hosts: [hostA, second]))
+            try store.save(SharedHostStoreState(hosts: [hostA, hostB]))
+            XCTAssertEqual(store.hostRevision(hostB.id), store.hostRevision(hostA.id))
+            XCTAssertNotEqual(store.hostRevision(hostB.id), beforeRevert)
+            XCTAssertGreaterThan(store.revision(), revertRevision)
+
+            // Stale expected revision refuses the save and writes nothing.
+            let stale = try store.save(
+                SharedHostStoreState(hosts: [editedA]),
+                ifHostListMatches: [hostA, hostB],
+                matchingRevision: revertRevision
+            )
+            XCTAssertFalse(stale)
+            XCTAssertEqual(store.load().state?.hosts, [hostA, hostB])
+        }
+    }
+
+    func testConditionalSharedSaveRefusesConcurrentHostListChange() throws {
+        try withDefaults { defaults in
+            let baseline = [HostConfig(id: UUID(), displayName: "Fallback", address: "fallback.example")]
+            let legacy = [HostConfig(id: UUID(), displayName: "Legacy", address: "legacy.example")]
+            let concurrent = [HostConfig(id: UUID(), displayName: "Synced", address: "synced.example")]
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+            try store.save(SharedHostStoreState(hosts: baseline, selectedHostID: baseline[0].id))
+            _ = store.load()
+
+            // Another writer changes the shared host list after this store's
+            // baseline check.
+            let otherWrite = SharedHostStoreState(hosts: concurrent, selectedHostID: concurrent[0].id)
+            try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS).save(otherWrite)
+
+            let saved = try store.save(
+                SharedHostStoreState(hosts: legacy, selectedHostID: legacy[0].id),
+                ifHostListMatches: baseline
+            )
+
+            XCTAssertFalse(saved, "conditional recovery must detect the concurrent host-list change")
+            XCTAssertEqual(store.load().state?.hosts, concurrent)
+        }
     }
 
     func testStoreFallsBackToLegacyForMalformedOrFutureSharedData() throws {
@@ -284,6 +482,27 @@ final class SharedHostStoreTests: XCTestCase {
 
         XCTAssertThrowsError(try SharedHostStoreCodec.decode(future)) { error in
             XCTAssertEqual(error as? SharedHostStoreCodecError, .unsupportedSchemaVersion(2))
+        }
+    }
+
+    func testRepeatSaveKeepsNewerSelectionWrittenByAnotherStore() throws {
+        try withDefaults { defaults in
+            let first = HostConfig(displayName: "First", address: "first.example")
+            let second = HostConfig(displayName: "Second", address: "second.example")
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+            let other = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .iOS)
+            _ = store.load()
+
+            let desired = SharedHostStoreState(
+                hosts: [first, second],
+                selectedHostID: UUID()
+            )
+            try store.save(desired)
+            try other.save(SharedHostStoreState(hosts: [first, second], selectedHostID: second.id))
+
+            try store.save(desired)
+
+            XCTAssertEqual(store.load().state?.selectedHostID, second.id)
         }
     }
 

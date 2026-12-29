@@ -33,7 +33,21 @@ struct PingScopeHostEntityQuery: EntityQuery {
     }
 
     private func configuredHosts() -> [HostConfig] {
-        PingScopeIOSHostStore().load().hosts
+        Self.intentHosts()
+    }
+
+    /// Reads the shared app-group suite without seeding defaults. This query
+    /// belongs to the iOS app target, so its standard defaults are the app's
+    /// legacy suite. Before the upgraded app migrates its hosts, use that
+    /// legacy suite read-only to resolve previously configured Shortcuts.
+    static func intentHosts() -> [HostConfig] {
+        let defaults = UserDefaults(suiteName: WidgetSnapshotStore.defaultSuiteName) ?? .standard
+        // An extension's standard suite belongs to its own container. Only
+        // the app can verify that no legacy hosts await migration.
+        let isApp = Bundle.main.object(forInfoDictionaryKey: "NSExtension") == nil
+        return PingScopeIOSHostStore(defaults: defaults, migratesFromStandard: isApp)
+            .loadHostsReadOnly(includingDefaultsOnFreshInstall: isApp)
+            .filter { $0.isEnabled && $0.hasSupportedMethod }
     }
 }
 
@@ -48,7 +62,7 @@ struct StartPingScopeMonitoringIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let hostID: UUID?
         if let host {
-            let configuredHosts = PingScopeIOSHostStore().load().hosts
+            let configuredHosts = PingScopeHostEntityQuery.intentHosts()
             switch PingScopeIOSIntentHostResolver.resolve(
                 PingScopeIOSIntentHostReference(id: UUID(uuidString: host.id), name: host.name),
                 in: configuredHosts

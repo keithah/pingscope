@@ -35,12 +35,12 @@ The compact overlay shows the current latency and a live graph for the selected 
 
 PingScope measures latency with fresh work for every sample.
 
-- **TCP** opens a new TCP connection to the configured host and port. This is the default because it works in sandboxed builds and reflects application-level reachability.
+- **TCP** opens a new TCP connection to the configured host and port. It works in sandboxed builds and reflects application-level reachability.
 - **UDP** sends a fresh UDP datagram to the configured host and port. The current implementation validates the datagram send/readiness path; it does not require a remote UDP echo response.
 - **ICMP** uses the system ping tool in Developer ID builds. ICMP is hidden in App Store builds.
-- **HTTPS** performs a fresh HTTPS round trip to the configured host and port (443 by default).
+- **HTTPS** is the default for new hosts on Mac. It measures the first response from the configured host and port (443 by default). Responses from 200 through 499 count as reachable. Server errors from 500 through 599 count as failures. PingScope does not follow redirects.
 
-The UI labels the method so users know whether they are seeing TCP connection latency, UDP send latency, or ICMP round-trip behavior.
+The method label tells you what the reading measures. HTTPS shows time to the first response, TCP shows connection time, UDP shows send readiness, and ICMP shows round-trip time. Starlink reports latency from the dish.
 
 On iOS, PingScope uses the App Store-safe probe set and monitors continuously while the app is open. When monitoring moves to the background, PingScope asks iOS for finite background runtime and ends or marks the Live Activity stale if iOS expires that runtime. Live Activities show the latest known state instead of representing an always-on background monitor. Recent session samples are stored locally for quick review.
 
@@ -65,8 +65,8 @@ For App Store builds, install through the App Store once published.
 
 - Left-click the menu bar item to open the live popover.
 - Right-click the menu bar item for overlay, update, settings, and quit actions. Quit is also in the popover's gear menu.
-- In the overlay, click the graph to open the popover.
-- Right-click the overlay for compact mode, host selection, popover, settings, or close.
+- Drag the overlay to move it. Click the graph to open the popover or click the host address to copy it.
+- Right-click the overlay to copy or open the focused host address, switch hosts, toggle compact mode, open the popover or settings, or close the overlay.
 - Use Settings to add/edit hosts, select the primary host, configure notifications, export history, and control display behavior.
 
 Status colors:
@@ -133,6 +133,8 @@ scripts/test-ui.sh --adhoc    # no team certificate (this is what CI runs)
 
 With XcodeBuildMCP, `test_macos` (CLI: `xcodebuildmcp macos test --profile ui-tests`) uses the `ui-tests` profile in `.xcodebuildmcp/config.yaml`. The `UI Tests` GitHub Actions workflow runs the same scheme on every pull request and uploads the `.xcresult` bundle.
 
+For an isolated debug session, set `PINGSCOPE_DEBUG_LOG_URL` to a writable file path before launching a DEBUG build. The app reads it once. Release builds ignore this variable.
+
 UI tests launch a DEBUG build with `PINGSCOPE_UI_TESTING=1`. That mode (`Sources/PingScopeApp/UITestingEnvironment.swift`) gives each launch a wiped defaults suite, a temporary history database, its own single-instance lock, and no iCloud sync or Sparkle updater, so a run never touches an installed PingScope's hosts, history, or iCloud data. The test host shares the installed app's bundle ID, so starting a run quits a running PingScope; reopen it afterwards. Release builds ignore the variable. Tests find controls by accessibility identifier (`popover.*`, `settings.*`, `history.*`); add one when you add a control a test needs. The first local run asks macOS to allow Xcode's test runner to control the computer (Accessibility).
 
 Validation coverage:
@@ -157,12 +159,15 @@ xcrun notarytool store-credentials "NotarytoolProfile" \
   --password "APP_SPECIFIC_PASSWORD"
 ```
 
-Sparkle uses the Keychain account `pingscope-ed25519`. The public key is already in the app plist; keep the private key in Keychain.
+Starting with 0.5.4 (build 99), Sparkle uses the Keychain account `pingscope-ed25519-v2`. The public key is in the app plist. Keep the private key in Keychain and maintain an encrypted backup. [Release instructions](deploy/README.md) cover the one-time manual update for older DMG installs.
 
-Release command:
+Prepare a signed, notarized DMG and Sparkle feed locally. Replace the example profile paths with the Developer ID profiles for the app and widget. The dry run submits the build to Apple for notarization and skips publishing to GitHub Releases and Pages.
 
 ```bash
-scripts/release-github.sh --version 0.3.1 --release-notes RELEASE_NOTES.md
+scripts/release-github.sh --version 0.5.4 --release-notes RELEASE_NOTES.md \
+  --provisioning-profile /path/to/DeveloperID.provisionprofile \
+  --widget-provisioning-profile /path/to/WidgetDeveloperID.provisionprofile \
+  --dry-run
 ```
 
 ## Xcode Cloud
@@ -187,12 +192,22 @@ PING_SCOPE_DMG_SHA256=<release-dmg-sha256> scripts/validate-sparkle-feed.sh
 
 When no version argument is passed, `validate-sparkle-feed.sh` derives the version and build number from `PingScope.xcodeproj/project.pbxproj`.
 
+### Manual TestFlight uploads with GitHub Actions
+
+The optional [TestFlight workflow](.github/workflows/testflight.yml) reads three GitHub Actions secrets. Set `ASC_KEY_ID` and `ASC_ISSUER_ID` to the App Store Connect key ID and issuer ID. Set `ASC_PRIVATE_KEY` to the base64 encoding of the entire downloaded `.p8` file, including its header and footer. The workflow decodes it once before signing.
+
+From the target repository checkout, replace the example path and pipe the encoded file directly to GitHub CLI.
+
+```bash
+base64 < /path/to/AuthKey_KEYID.p8 | gh secret set ASC_PRIVATE_KEY
+```
+
 ## Architecture
 
 PingScope is split into small layers:
 
 - **Domain core:** hosts, results, health, thresholds, stats, alerts, samples, history, and widget snapshots.
-- **Probe layer:** TCP, UDP, and ICMP probes behind protocols.
+- **Probe layer** includes HTTPS, TCP, UDP, ICMP, and Starlink implementations behind the probe protocols.
 - **Runtime layer:** scheduling, measurement, host storage, history, network status, notifications, and widget publishing.
 - **App shell:** AppKit status item, popover, overlay window, settings window, lifecycle, single-instance behavior, and the iOS app entry point.
 - **UI layer:** SwiftUI views and view models that consume runtime state.
@@ -212,4 +227,4 @@ GNU Affero General Public License v3.0. See `LICENSE`.
 
 ## Privacy
 
-PingScope stores settings, samples, history, exports, and optional widget snapshots locally on your device. It does not collect analytics, sell data, or require an account. See `PRIVACY.md`.
+PingScope stores settings, samples, history, exports, and optional widget snapshots locally on your device. If you enable iCloud Sync, retained history and host settings also sync through your private iCloud database. Reset Everything on Mac leaves synced history in iCloud. PingScope does not collect analytics, sell data, or require a PingScope account. See [the privacy policy](PRIVACY.md).

@@ -41,7 +41,8 @@ struct SmallWidgetView: View {
         .aspectRatio(1, contentMode: .fit)
         .padding(8)
         .overlay(alignment: .topTrailing) {
-            if WidgetFamilyRenderPolicy.forFamily(.small).showsStalenessMarker, entry.isStale {
+            if WidgetFamilyRenderPolicy.forFamily(.small).showsStalenessMarker,
+               entry.isStale || entry.snapshot?.isMonitoringActive == false {
                 WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
             }
         }
@@ -57,24 +58,23 @@ struct SmallWidgetView: View {
            let host = snapshot.primaryHost {
             let health = snapshot.primaryHealth
             let latency = health?.latencyMilliseconds
-            let isFailure = health?.status == "down" || latency == nil
+            let isFailure = health?.showsFailureRing ?? false
             return SmallWidgetRingPresentation(
                 hostName: host.displayName,
                 latency: isFailure ? nil : latency,
-                failureText: health?.failureReason ?? "--",
+                failureText: isFailure ? (health?.failureReason ?? "--")
+                    : snapshot.pendingMeasurementLabel,
                 color: isFailure ? .red : WidgetStatusStyle.color(for: health),
                 progress: isFailure ? 1 : WidgetStatusStyle.ringProgress(forLatency: latency),
                 isFailure: isFailure
             )
         }
 
-        if let data = entry.data,
-           let host = data.hosts.first,
-           let result = data.results.first {
+        if let (host, result) = entry.data?.hostResults.first {
             return SmallWidgetRingPresentation(
                 hostName: host.name,
                 latency: result.isSuccess ? result.latencyMS : nil,
-                failureText: result.isSuccess ? "--" : "Timeout",
+                failureText: result.missingLatencyLabel,
                 color: WidgetStatusStyle.color(for: result),
                 progress: result.isSuccess
                     ? WidgetStatusStyle.ringProgress(forLatency: result.latencyMS)
@@ -86,10 +86,10 @@ struct SmallWidgetView: View {
         return SmallWidgetRingPresentation(
             hostName: "PingScope",
             latency: nil,
-            failureText: "--",
-            color: .red,
-            progress: 1,
-            isFailure: true
+            failureText: entry.snapshot?.pendingMeasurementLabel ?? "Waiting",
+            color: .gray,
+            progress: 0,
+            isFailure: false
         )
     }
 }

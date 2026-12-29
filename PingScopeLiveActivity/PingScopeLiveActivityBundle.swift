@@ -11,6 +11,16 @@ struct PingScopeLiveActivityBundle: WidgetBundle {
     }
 }
 
+private extension ActivityViewContext where Attributes == PingScopeLiveActivityAttributes {
+    // The system can expire an activity while the app is suspended and unable
+    // to publish a final state. Preserve explicit pauses in the payload too.
+    var presentationState: PingScopeLiveActivityAttributes.ContentState {
+        var content = state
+        content.isStale = content.isStale || isStale
+        return content
+    }
+}
+
 struct PingScopeLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PingScopeLiveActivityAttributes.self) { context in
@@ -88,7 +98,7 @@ struct PingScopeLiveActivityWidget: Widget {
     ) -> [PingScopeLiveActivityRowPresentation] {
         PingScopeLiveActivityPresentation.dynamicIslandRows(
             attributes: context.attributes,
-            contentState: context.state
+            contentState: context.presentationState
         )
     }
 
@@ -98,7 +108,7 @@ struct PingScopeLiveActivityWidget: Widget {
         PingScopeLiveActivityPresentation.sessionText(
             duration: context.attributes.duration,
             remainingSeconds: context.state.remainingSeconds,
-            isStale: context.state.isStale
+            isStale: context.presentationState.isStale
         )
     }
 
@@ -111,7 +121,7 @@ struct PingScopeLiveActivityWidget: Widget {
     private func aggregateStatus(
         for context: ActivityViewContext<PingScopeLiveActivityAttributes>
     ) -> PingScopeLiveActivityHealthStatus {
-        PingScopeLiveActivityPresentation.dynamicIslandAggregateStatus(contentState: context.state)
+        PingScopeLiveActivityPresentation.dynamicIslandAggregateStatus(contentState: context.presentationState)
     }
 
     private func primaryIdentityColor(
@@ -124,7 +134,7 @@ struct PingScopeLiveActivityWidget: Widget {
         for context: ActivityViewContext<PingScopeLiveActivityAttributes>
     ) -> String {
         PingScopeLiveActivityPresentation.dynamicIslandAggregateStatusAccessibilityDescription(
-            contentState: context.state
+            contentState: context.presentationState
         )
     }
 
@@ -163,17 +173,18 @@ private struct PingScopeLiveActivityView: View {
     let context: ActivityViewContext<PingScopeLiveActivityAttributes>
 
     var body: some View {
+        let state = context.presentationState
         PingScopeLiveActivityRowsView(
             rows: PingScopeLiveActivityPresentation.rows(
                 attributes: context.attributes,
-                contentState: context.state
+                contentState: state
             ),
             sessionText: PingScopeLiveActivityPresentation.sessionText(
                 duration: context.attributes.duration,
-                remainingSeconds: context.state.remainingSeconds,
-                isStale: context.state.isStale
+                remainingSeconds: state.remainingSeconds,
+                isStale: state.isStale
             ),
-            aggregateStatus: PingScopeLiveActivityPresentation.aggregateStatus(contentState: context.state),
+            aggregateStatus: PingScopeLiveActivityPresentation.aggregateStatus(contentState: state),
             density: .lockScreen
         )
         .padding(.horizontal, PingScopeLiveActivityLayout.lockScreenHorizontalPadding)

@@ -1,3 +1,4 @@
+import AppKit
 import PingScopeCore
 import SwiftUI
 
@@ -100,7 +101,13 @@ extension SettingsRootView {
             }
 
             SettingsSection("Advanced") {
-                DisclosureGroup(isExpanded: $showsAdvancedNotificationThresholds) {
+                DisclosureGroup(isExpanded: Binding(
+                    get: { showsAdvancedNotificationThresholds },
+                    set: { isExpanded in
+                        NSApp.keyWindow?.makeFirstResponder(nil)
+                        showsAdvancedNotificationThresholds = isExpanded
+                    }
+                )) {
                     VStack(alignment: .leading, spacing: 8) {
                         notificationThresholdRows
                     }
@@ -146,7 +153,7 @@ extension SettingsRootView {
             SettingsRow(systemImage: "speedometer", tint: .yellow, title: "High latency") {
                 UnitNumberField(value: Binding(
                     get: { model.notificationRules.latencyThreshold.milliseconds },
-                    set: { model.notificationRules.latencyThreshold = .milliseconds($0) }
+                    set: { model.notificationRules.commitLatencyThreshold(.milliseconds($0)) }
                 ), unit: "ms", width: 82)
             }
             SettingsRow(systemImage: "number", tint: .yellow, title: "High latency after") {
@@ -163,7 +170,7 @@ extension SettingsRootView {
             SettingsRow(systemImage: "timer", tint: .blue, title: "Cooldown") {
                 UnitNumberField(value: Binding(
                     get: { model.notificationRules.cooldown.seconds },
-                    set: { model.notificationRules.cooldown = .seconds($0) }
+                    set: { model.notificationRules.commitCooldown(.seconds($0)) }
                 ), unit: "sec", width: 82)
             }
             SettingsRow(systemImage: "wifi.slash", tint: .orange, title: "Internet loss at") {
@@ -279,7 +286,9 @@ struct NotificationPermissionControls: View {
         HStack(spacing: 10) {
             Button("Request", action: onRequest)
                 .help("Request notification permission")
-                .disabled([.authorized, .provisional, .requesting, .unavailable].contains(state))
+                // .denied cannot be re-prompted (System Settings handles it);
+                // .unknown still accepts a request.
+                .disabled([.authorized, .provisional, .requesting, .unavailable, .denied].contains(state))
             Button("Test", action: onTest)
                 .help("Send a test notification")
                 .disabled(state == .requesting || state == .unavailable)

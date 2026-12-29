@@ -26,9 +26,13 @@ scripts/validate-app-smoke.sh "${APP_PATH}"
 
 echo
 echo "== Widget bundle/shared data =="
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+snapshot_pingscope_defaults
+trap 'run_pingscope_exit_cleanup restore_pingscope_defaults' EXIT
 defaults write com.hadm.PingScope widgetsEnabled -bool true
 pkill -x PingScope 2>/dev/null || true
-open "${APP_PATH}"
+# Supply the sharing flag only for this validation launch.
+open "${APP_PATH}" --args -widgetSharingOptedIn YES
 sleep 3
 scripts/validate-widget-bundle.sh "${APP_PATH}"
 

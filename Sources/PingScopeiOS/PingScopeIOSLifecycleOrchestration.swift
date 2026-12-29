@@ -403,6 +403,41 @@ public final class PingScopeIOSLifecycleOperationQueue {
     }
 }
 
+/// Keep local edits and tombstones in order even when the network stalls.
+/// Every send waits for its own durable reservation and the previous send.
+@MainActor
+public final class PingScopeIOSHostMutationQueue {
+    private let reservations = PingScopeIOSLifecycleOperationQueue()
+    private let uploads = PingScopeIOSLifecycleOperationQueue()
+
+    public init() {}
+
+    /// Queue only the version that survived persistence. A dropped edit
+    /// must not reserve its proposed value or refresh any other host.
+    @discardableResult
+    public func enqueuePersistedEdit(
+        id: UUID,
+        in hosts: [HostConfig],
+        reserve: @escaping @MainActor (HostConfig) async -> Void,
+        upload: @escaping @MainActor (HostConfig) async -> Void
+    ) -> HostConfig? {
+        guard let host = hosts.first(where: { $0.id == id }) else { return nil }
+        enqueue { await reserve(host) } upload: { await upload(host) }
+        return host
+    }
+
+    public func enqueue(
+        reserve: @escaping @MainActor () async -> Void,
+        upload: @escaping @MainActor () async -> Void
+    ) {
+        let reservation = reservations.enqueue(reserve)
+        uploads.enqueue {
+            await reservation.value
+            await upload()
+        }
+    }
+}
+
 public struct PingScopeIOSActivityOwnershipLease: Equatable, Sendable {
     fileprivate let generation: UInt64
 }

@@ -29,10 +29,15 @@ final class StatusContentUITests: PingScopeUITestCase {
         // app's accessibility root, so the status item reports its state.
         statusItem.click()
         waitUntil("Popover opens") { statusItem.value as? String == "open" }
-        attachScreenshot(named: "status-popover")
 
         statusItem.click()
         waitUntil("Popover closes") { statusItem.value as? String == "closed" }
+
+        // Capturing the accessory app can move focus and dismiss a transient
+        // popover. Finish the toggle assertions before asking for a screenshot.
+        statusItem.click()
+        waitUntil("Popover reopens") { statusItem.value as? String == "open" }
+        attachScreenshot(named: "status-popover")
     }
 
     func testStatusContentShowsHeaderControls() throws {

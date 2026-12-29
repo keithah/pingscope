@@ -3,6 +3,218 @@ import SQLite3
 @testable import PingScopeCore
 
 final class HistoryStoreTests: XCTestCase {
+    func testUnsyncedPaginationKeepsTimestampTiesAfterCursorRowIsDeleted() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let base = Date()
+        let tiedIDs = try (1...3).map {
+            try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", $0)))
+        }
+        let tied = tiedIDs.map {
+            PingResult(id: $0, hostID: UUID(), timestamp: base, latency: .milliseconds(1), failureReason: nil)
+        }
+        let newer = PingResult.success(hostID: UUID(), latency: .milliseconds(2), timestamp: base.addingTimeInterval(1))
+        let older = PingResult.success(hostID: UUID(), latency: .milliseconds(3), timestamp: base.addingTimeInterval(-1))
+        try await store.appendAndWait([tied[1], older, tied[2], newer, tied[0]])
+
+        let first = try await store.unsyncedSamples(limit: 2, after: nil)
+        XCTAssertEqual(first.map(\.id), [newer.id, tiedIDs[2]])
+        let cursor = PingHistoryOutboxCursor(sample: try XCTUnwrap(first.last))
+        try await store.deleteSamples(ids: [cursor.id])
+        let next = try await store.unsyncedSamples(limit: 2, after: cursor)
+        XCTAssertEqual(next.map(\.id), [tiedIDs[1], tiedIDs[0]])
+        let last = try await store.unsyncedSamples(
+            limit: 2, after: PingHistoryOutboxCursor(sample: try XCTUnwrap(next.last))
+        )
+        XCTAssertEqual(last.map(\.id), [older.id])
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let plan = try queryPlanDetails(db: db, sql: """
+            EXPLAIN QUERY PLAN SELECT id FROM ping_samples
+            WHERE synced = 0 AND (timestamp, id) < (0, 'cursor')
+            ORDER BY timestamp DESC, id DESC LIMIT 2;
+            """)
+        XCTAssertTrue(plan.contains { $0.contains("ping_samples_unsynced_time_id") }, plan.joined(separator: "\n"))
+        XCTAssertFalse(plan.contains { $0.contains("USE TEMP B-TREE") }, plan.joined(separator: "\n"))
+    }
+
+    func testUnsyncedCandidateLookupExcludesConfirmedDeletionsAndAcknowledgedRows() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let live = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        let deleted = PingResult.success(hostID: UUID(), latency: .milliseconds(2))
+        let acknowledged = PingResult.success(hostID: UUID(), latency: .milliseconds(3))
+        try await store.appendAndWait([live, deleted, acknowledged])
+        try await store.deleteSamplesAndMarkPendingDeletions(ids: [deleted.id])
+        try await store.confirmSampleDeletions([deleted.id])
+        try await store.markSamplesSynced(ids: [acknowledged.id])
+
+        let candidates = try await store.unsyncedSampleIDs(matching: [live.id, deleted.id, acknowledged.id, UUID()])
+        let tombstones = try await store.pendingSampleDeletions()
+        XCTAssertEqual(candidates, [live.id])
+        XCTAssertTrue(tombstones.isEmpty)
+    }
+
+    func testPendingDeletionQueriesBoundWorkAndPropagateStorageFailures() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let ids = (0..<501).map { _ in UUID() }
+        try await store.markPendingSampleDeletions(ids)
+        let batch = try await store.pendingSampleDeletionBatch(limit: 200)
+        let matching = try await store.pendingSampleDeletions(matching: [ids[450], UUID()])
+        XCTAssertEqual(batch, Array(ids.sorted { $0.uuidString < $1.uuidString }.prefix(200)))
+        XCTAssertEqual(matching, [ids[450]])
+        try executeHistorySQL("DROP TABLE pending_sample_deletions;", url: url)
+        do {
+            try await store.markPendingSampleDeletions([UUID()])
+            XCTFail("a failed mark must not look like a durable deletion")
+        } catch {}
+        do {
+            _ = try await store.pendingSampleDeletions()
+            XCTFail("a read error must not look like an empty outbox")
+        } catch {}
+        do {
+            try await store.confirmSampleDeletions([ids[0]])
+            XCTFail("a failed acknowledgement must stop the drain")
+        } catch {}
+    }
+
+    func testPendingDeletionPaginationAdvancesAfterAcknowledgedCursorUsingIndex() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let ids = try (1...5).map {
+            try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", $0)))
+        }
+        try await store.markPendingSampleDeletions([ids[3], ids[1], ids[4], ids[0], ids[2]])
+
+        let first = try await store.pendingSampleDeletionBatch(limit: 2, after: nil)
+        let shortPage = try await store.pendingSampleDeletionBatch(limit: 2)
+        XCTAssertEqual(first, Array(ids.prefix(2)))
+        XCTAssertEqual(shortPage, first)
+        let cursor = try XCTUnwrap(first.last)
+        try await store.confirmSampleDeletions([cursor])
+        let second = try await store.pendingSampleDeletionBatch(limit: 2, after: cursor)
+        XCTAssertEqual(second, Array(ids[2...3]))
+        let final = try await store.pendingSampleDeletionBatch(limit: 2, after: second.last)
+        XCTAssertEqual(final, [ids[4]])
+        let retained = try await store.pendingSampleDeletions()
+        XCTAssertEqual(retained, Set(ids).subtracting([cursor]))
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let plan = try queryPlanDetails(db: db, sql: """
+            EXPLAIN QUERY PLAN SELECT id FROM pending_sample_deletions
+            WHERE id > 'cursor' ORDER BY id ASC LIMIT 2;
+            """)
+        XCTAssertTrue(plan.contains { $0.contains("SEARCH pending_sample_deletions USING COVERING INDEX") }, plan.joined(separator: "\n"))
+        XCTAssertFalse(plan.contains { $0.contains("USE TEMP B-TREE") }, plan.joined(separator: "\n"))
+        try executeHistorySQL("DROP TABLE pending_sample_deletions;", url: url)
+        do {
+            _ = try await store.pendingSampleDeletionBatch(limit: 2, after: cursor)
+            XCTFail("a paged read failure must not look like the end of the outbox")
+        } catch {}
+    }
+
+    func testRemoteInsertChecksTombstonesInItsWriteTransaction() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let hostID = UUID()
+        let deleted = PingResult.success(hostID: hostID, latency: .milliseconds(1))
+        let visible = PingResult.success(hostID: hostID, latency: .milliseconds(2))
+        try await store.markPendingSampleDeletions([deleted.id])
+        try await store.upsertRemoteSamples([deleted, visible])
+        let rows = await store.samples(hostID: hostID, since: .distantPast, limit: 10)
+        XCTAssertEqual(rows.map(\.id), [visible.id])
+    }
+
+    func testSampleDeletionAndTombstoneCommitTogetherAndRollBackTogether() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(1))
+        try await store.appendAndWait([sample])
+        try installFailingHistoryPruneTrigger(url: url)
+        do {
+            try await store.deleteSamplesAndMarkPendingDeletions(ids: [sample.id])
+            XCTFail("delete should fail")
+        } catch {}
+        let failedPending = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        let retained = await store.samples(hostID: sample.hostID, since: .distantPast, limit: 10)
+        XCTAssertTrue(failedPending.isEmpty, "a failed row delete must roll back its tombstone")
+        XCTAssertEqual(retained.map(\.id), [sample.id])
+
+        try removeFailingHistoryPruneTrigger(url: url)
+        try await store.deleteSamplesAndMarkPendingDeletions(ids: [sample.id])
+        let reopened = SQLiteHistoryStore(url: url)
+        let pending = try await reopened.pendingSampleDeletions()
+        let rows = await reopened.samples(hostID: sample.hostID, since: .distantPast, limit: 10)
+        XCTAssertEqual(pending, [sample.id])
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testRejectedHostReceiptKeepsTheFirstValueAndRemovesOnlyOneHost() async throws {
+        let url = temporaryHistoryURL()
+        let store = SQLiteHistoryStore(url: url)
+        let id = UUID(), otherID = UUID()
+        let wire = Date(timeIntervalSince1970: 200_000)
+        let received = Date(timeIntervalSince1970: 100)
+        _ = try await store.rejectedHostVersionReceipt(hostID: id, wireModifiedAt: wire, receivedAtIfNew: received)
+        _ = try await store.rejectedHostVersionReceipt(hostID: otherID, wireModifiedAt: wire, receivedAtIfNew: received)
+        let first = try await SQLiteHistoryStore(url: url).rejectedHostVersionReceipt(
+            hostID: id, wireModifiedAt: wire, receivedAtIfNew: wire
+        )
+        XCTAssertEqual(first, received)
+        try await store.removeRejectedHostVersions(hostID: id)
+        let removed = try await store.rejectedHostVersionReceipt(hostID: id, wireModifiedAt: wire, receivedAtIfNew: nil)
+        let preserved = try await store.rejectedHostVersionReceipt(hostID: otherID, wireModifiedAt: wire, receivedAtIfNew: nil)
+        XCTAssertNil(removed)
+        XCTAssertEqual(preserved, received)
+    }
+
+    func testPendingSampleDeletionsSurviveReopenAndPartialConfirmationWithoutEviction() async throws {
+        let url = temporaryHistoryURL()
+        let ids = (0..<10_001).map { _ in UUID() }
+        let store = SQLiteHistoryStore(url: url)
+        try await store.markPendingSampleDeletions(ids)
+        try await store.markPendingSampleDeletions(Array(ids.prefix(3)))
+
+        let reopened = SQLiteHistoryStore(url: url)
+        let pending = try await reopened.pendingSampleDeletions()
+        XCTAssertEqual(pending, Set(ids))
+        try await reopened.confirmSampleDeletions(Array(ids.prefix(2)))
+        try await reopened.confirmSampleDeletions([ids[0], UUID()])
+
+        let remaining = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        XCTAssertEqual(remaining, Set(ids.dropFirst(2)))
+        try await reopened.confirmSampleDeletions(Array(ids.dropFirst(2)))
+        let empty = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+        XCTAssertTrue(empty.isEmpty)
+    }
+
+    func testWeeklyDigestIgnoresNonFiniteLossWithoutChangingNumericLoss() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let hostID = UUID()
+        let now = Date()
+        let losses: [Double] = [.nan, .infinity, -.infinity, 0, 0.25, 1]
+        let samples = losses.enumerated().map { index, loss in
+            var sample = PingResult.success(
+                hostID: hostID,
+                latency: .milliseconds(10),
+                timestamp: now.addingTimeInterval(Double(index))
+            )
+            var telemetry = StarlinkTelemetry(state: "CONNECTED")
+            telemetry.popPingDropRate = loss
+            sample.metadata = ProbeMetadata(starlink: telemetry)
+            return sample
+        }
+        try await store.appendAndWait(samples)
+
+        let digest = await store.weeklyDigestSamples(
+            hostIDs: [hostID], since: now, through: now.addingTimeInterval(10)
+        )
+        XCTAssertEqual(digest.map(\.lossFractionOverride), [nil, nil, nil, 0, 0.25, 1])
+    }
+
     func testSQLiteHistoryStoreRoundTripsLocatedAndUnlocatedSamples() async throws {
         let url = temporaryHistoryURL()
         let host = HostConfig(displayName: "Example", address: "example.com")
@@ -68,6 +280,39 @@ final class HistoryStoreTests: XCTestCase {
         ]).count, 8)
     }
 
+    func testSQLiteHistoryStoreToleratesConcurrentColumnMigrationDuplicate() async throws {
+        let url = temporaryHistoryURL()
+        let host = HostConfig(displayName: "Legacy", address: "legacy.example.com")
+        let timestamp = Date(timeIntervalSince1970: 950)
+        try createLegacyHistoryDatabase(url: url, host: host, timestamp: timestamp)
+        let barrier = ColumnMigrationBarrier()
+
+        let first = SQLiteHistoryStore(
+            url: url,
+            columnMigrationHookForTesting: { _, _ in barrier.arrive() }
+        )
+        let second = SQLiteHistoryStore(
+            url: url,
+            columnMigrationHookForTesting: { _, _ in barrier.arrive() }
+        )
+
+        let counts = await withTaskGroup(of: Int.self, returning: [Int].self) { group in
+            group.addTask {
+                await first.samples(hostID: host.id, since: timestamp.addingTimeInterval(-1), limit: 10).count
+            }
+            group.addTask {
+                await second.samples(hostID: host.id, since: timestamp.addingTimeInterval(-1), limit: 10).count
+            }
+            var results: [Int] = []
+            for await count in group { results.append(count) }
+            return results
+        }
+
+        XCTAssertFalse(barrier.timedOut, "both stores must reach the migration barrier")
+        XCTAssertEqual(counts, [1, 1], "both concurrent opens must succeed when one loses the ADD COLUMN race")
+        XCTAssertTrue(try historyColumnNames(url: url).contains("latitude"))
+    }
+
     func testSQLiteHistoryStoreKeepsRowsWithPartialOrCorruptCoordinates() async throws {
         let url = temporaryHistoryURL()
         let host = HostConfig(displayName: "Example", address: "example.com")
@@ -81,6 +326,48 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(samples.count, 4)
         XCTAssertTrue(samples.allSatisfy { $0.location == nil })
         XCTAssertTrue(samples.allSatisfy { $0.latency != nil })
+    }
+
+    func testSQLiteHistoryStorePruneWALCheckpointOnlyRunsWhenExpiredRowsExist() async throws {
+        let url = temporaryHistoryURL()
+        let host = HostConfig(displayName: "Example", address: "example.com")
+        let base = Date(timeIntervalSince1970: 2_000)
+        let store = SQLiteHistoryStore(url: url, retention: .days(3650))
+        let expired = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(12),
+            timestamp: base
+        ).withHostMetadata(from: host)
+        let retained = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(15),
+            timestamp: base.addingTimeInterval(2_000)
+        ).withHostMetadata(from: host)
+        try await store.appendAndWait([expired, retained])
+
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        func walSize() -> UInt64 {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: walURL.path),
+                  let size = attributes[.size] as? NSNumber else { return 0 }
+            return size.uint64Value
+        }
+        XCTAssertGreaterThan(walSize(), 0, "the committed rows should be in WAL frames")
+
+        // Cutoff before every row: nothing expired, so the empty prune must not
+        // run a checkpoint. A PASSIVE checkpoint writes WAL frames into the
+        // main DB file; its bytes must stay unchanged on an empty prune.
+        let mainBeforePrune = try Data(contentsOf: url)
+        await store.prune(olderThan: base.addingTimeInterval(-1_000))
+        let mainAfterEmptyPrune = try Data(contentsOf: url)
+        XCTAssertEqual(mainAfterEmptyPrune, mainBeforePrune, "empty prune must not checkpoint WAL frames")
+
+        // Cutoff between the rows: pruning reclaims the expired row and runs a
+        // PASSIVE checkpoint that copies frames into the main DB file.
+        await store.prune(olderThan: base.addingTimeInterval(1_000))
+        let mainAfterExpiredPrune = try Data(contentsOf: url)
+        XCTAssertNotEqual(mainAfterExpiredPrune, mainBeforePrune, "non-empty prune should checkpoint WAL frames")
+        let remaining = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(remaining.map(\.id), [retained.id])
     }
 
     func testSQLiteHistoryStoreRetentionIsConfiguredPerStore() async throws {
@@ -234,6 +521,108 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(samples.map { Int($0.latency?.milliseconds ?? 0) }, [20])
     }
 
+    func testInvalidRetentionUsesSevenDayDefaultWithoutMirroringRecentHistoryDeletion() async throws {
+        for retention: Duration in [.zero, .seconds(-1)] {
+            let store = SQLiteHistoryStore(url: temporaryHistoryURL(), retention: retention)
+            store.setRetentionPruneHandler { _ in }
+            let hostID = UUID()
+            let now = Date()
+            let expired = PingResult.success(hostID: hostID, latency: .milliseconds(1), timestamp: now.addingTimeInterval(-8 * 86_400))
+            let recent = PingResult.success(hostID: hostID, latency: .milliseconds(2), timestamp: now.addingTimeInterval(-3_600))
+            let latest = PingResult.success(hostID: hostID, latency: .milliseconds(3), timestamp: now)
+            try await store.appendAndWait([expired, recent])
+            try await store.appendAndWait([latest])
+
+            let rows = await store.samples(hostID: hostID, since: .distantPast, limit: 10)
+            let pending = try await store.pendingSampleDeletions()
+            XCTAssertEqual(Set(rows.map(\.id)), [recent.id, latest.id])
+            XCTAssertEqual(pending, [expired.id])
+        }
+    }
+
+    func testSQLiteHistoryStoreSampleIDsOlderThanReturnsOldestFirstWithLimit() async throws {
+        let url = temporaryHistoryURL()
+        let hostID = UUID()
+        let host = HostConfig(id: hostID, displayName: "Example", address: "example.com")
+        let base = Date(timeIntervalSince1970: 2_000)
+        let store = SQLiteHistoryStore(url: url, retention: .days(3650))
+        let old1 = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: base).withHostMetadata(from: host)
+        let old2 = PingResult.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(10)).withHostMetadata(from: host)
+        let recent = PingResult.success(hostID: hostID, latency: .milliseconds(30), timestamp: base.addingTimeInterval(100)).withHostMetadata(from: host)
+        await store.append([old1, old2, recent])
+
+        let cutoff = base.addingTimeInterval(50)
+        let allOlder = try await store.sampleIDs(olderThan: cutoff, limit: 10)
+        XCTAssertEqual(allOlder, [old1.id, old2.id])
+        let firstOnly = try await store.sampleIDs(olderThan: cutoff, limit: 1)
+        XCTAssertEqual(firstOnly, [old1.id])
+        let none = try await store.sampleIDs(olderThan: cutoff, limit: 0)
+        XCTAssertEqual(none, [])
+    }
+
+    func testRetentionPruneHandlerFiresWithPrunedIDsAfterAppend() async throws {
+        final class IDRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ids: [UUID] = []
+            func record(_ newIDs: [UUID]) { lock.withLock { ids.append(contentsOf: newIDs) } }
+            var recorded: [UUID] { lock.withLock { ids } }
+        }
+        for shouldMirror in [true, false] {
+            let url = temporaryHistoryURL()
+            let hostID = UUID()
+            let host = HostConfig(id: hostID, displayName: "Example", address: "example.com")
+            let base = Date(timeIntervalSince1970: 2_000)
+            let store = SQLiteHistoryStore(url: url, retention: .seconds(60))
+            let recorder = IDRecorder()
+            let callback = expectation(description: "Append retention reports pruned IDs, mirroring=\(shouldMirror)")
+            store.setRetentionPruneHandler(shouldMirrorDeletions: { shouldMirror }) { ids in
+                recorder.record(ids)
+                callback.fulfill()
+            }
+
+            let old = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: base).withHostMetadata(from: host)
+            await store.append(old)
+            await store.append(.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120)).withHostMetadata(from: host))
+
+            let pending = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+            XCTAssertEqual(pending, shouldMirror ? [old.id] : [], "only enabled mirroring persists a tombstone")
+
+            await fulfillment(of: [callback], timeout: 2)
+            XCTAssertEqual(recorder.recorded, [old.id], "append callbacks retain IDs even when mirroring is disabled")
+        }
+    }
+
+    func testExplicitRetentionPrunePreservesMirroringPolicyAndTransactionRollback() async throws {
+        for shouldMirror in [false, true] {
+            let url = temporaryHistoryURL()
+            let host = HostConfig(displayName: "Example", address: "example.com")
+            let base = Date(timeIntervalSince1970: 2_000)
+            let expired = PingResult.success(hostID: host.id, latency: .milliseconds(10), timestamp: base)
+                .withHostMetadata(from: host)
+            let retained = PingResult.success(hostID: host.id, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120))
+                .withHostMetadata(from: host)
+            let store = SQLiteHistoryStore(url: url)
+            store.setRetentionPruneHandler(shouldMirrorDeletions: { shouldMirror }) { _ in }
+            try await store.upsertRemoteSamples([expired, retained])
+            try installFailingHistoryPruneTrigger(url: url)
+
+            await store.prune(olderThan: base.addingTimeInterval(60))
+
+            let afterFailure = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+            let pendingAfterFailure = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+            XCTAssertEqual(Set(afterFailure.map(\.id)), [expired.id, retained.id])
+            XCTAssertTrue(pendingAfterFailure.isEmpty, "a failed delete must roll back its mirroring tombstone")
+
+            try removeFailingHistoryPruneTrigger(url: url)
+            await store.prune(olderThan: base.addingTimeInterval(60))
+
+            let afterSuccess = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+            let pendingAfterSuccess = try await SQLiteHistoryStore(url: url).pendingSampleDeletions()
+            XCTAssertEqual(afterSuccess.map(\.id), [retained.id])
+            XCTAssertEqual(pendingAfterSuccess, shouldMirror ? [expired.id] : [])
+        }
+    }
+
     func testLocalBatchRetentionPrunePreservesBackfilledRowsInsertedInSameBatch() async throws {
         let url = temporaryHistoryURL()
         let host = HostConfig(displayName: "Backfill", address: "backfill.example.com")
@@ -384,6 +773,158 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(starlinkInput.networkInterface, "wifi")
         XCTAssertEqual(starlinkInput.networkName, "Office")
         XCTAssertFalse(try XCTUnwrap(inputs.first { $0.id == rows[0].id }).isSuccess)
+    }
+
+    func testInvalidRetentionFallsBackToDefaultInsteadOfWipingHistory() async throws {
+        for invalidRetention in [Duration.zero, .seconds(-60)] {
+            let url = temporaryHistoryURL()
+            let host = HostConfig(displayName: "Retained", address: "example.com")
+            let now = Date(timeIntervalSince1970: 52_000)
+            let expired = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(8),
+                timestamp: now.addingTimeInterval(-8 * 86_400)
+            ).withHostMetadata(from: host)
+            let sixDaysOld = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(9),
+                timestamp: now.addingTimeInterval(-6 * 86_400)
+            ).withHostMetadata(from: host)
+            let old = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(10),
+                timestamp: now.addingTimeInterval(-120)
+            ).withHostMetadata(from: host)
+            let fresh = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(12),
+                timestamp: now
+            ).withHostMetadata(from: host)
+            do {
+                let seedingStore = SQLiteHistoryStore(url: url, retention: .days(30))
+                try await seedingStore.appendAndWait([expired])
+            }
+            let store = SQLiteHistoryStore(url: url, retention: invalidRetention)
+            try await store.appendAndWait([sixDaysOld, old])
+            try await store.appendAndWait([fresh])
+
+            let samples = await store.samples(
+                hostID: host.id,
+                since: now.addingTimeInterval(-6.5 * 86_400),
+                limit: 10
+            )
+            XCTAssertEqual(
+                Set(samples.map(\.id)),
+                Set([sixDaysOld.id, old.id, fresh.id]),
+                "invalid retention \(invalidRetention) must use the 7-day default, not wipe recent history"
+            )
+            let all = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+            XCTAssertFalse(
+                all.contains { $0.id == expired.id },
+                "the 7-day fallback must still prune an 8-day-old row for invalid retention \(invalidRetention)"
+            )
+        }
+    }
+
+    func testSQLiteHistoryStoreAppendRetentionPruneCheckpointsReclaimedWALFrames() async throws {
+        let url = temporaryHistoryURL()
+        let host = HostConfig(displayName: "Retention", address: "example.com")
+        let base = Date(timeIntervalSince1970: 64_000)
+        let old = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(9),
+            timestamp: base
+        ).withHostMetadata(from: host)
+        let fresh = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(11),
+            timestamp: base.addingTimeInterval(61)
+        ).withHostMetadata(from: host)
+        let store = SQLiteHistoryStore(url: url, retention: .seconds(1))
+
+        try await store.appendAndWait([old])
+        let mainBeforePrune = try Data(contentsOf: url)
+        try await store.appendAndWait([fresh])
+        let mainAfterPrune = try Data(contentsOf: url)
+        XCTAssertNotEqual(
+            mainAfterPrune,
+            mainBeforePrune,
+            "append-driven retention pruning should checkpoint reclaimed WAL frames into the main database"
+        )
+        let remaining = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+        XCTAssertEqual(remaining.map(\.id), [fresh.id])
+    }
+
+    func testSQLiteHistoryStorePreservesNewFailureReasonAndMapsUnknownToUnknown() async throws {
+        let url = temporaryHistoryURL()
+        let host = HostConfig(displayName: "HTTPS", address: "example.com", method: .https, port: 443)
+        let base = Date(timeIntervalSince1970: 53_000)
+        let sample = PingResult.failure(
+            hostID: host.id,
+            reason: .httpError,
+            timestamp: base,
+            metadata: ProbeMetadata(note: "HTTP 500 response")
+        ).withHostMetadata(from: host)
+        let store = SQLiteHistoryStore(url: url)
+
+        try await store.appendAndWait([sample])
+
+        let stored = await store.samples(hostID: host.id, since: base.addingTimeInterval(-1), limit: 10)
+        XCTAssertEqual(stored.first?.failureReason, .httpError)
+        XCTAssertEqual(stored.first?.metadata.note, "HTTP 500 response")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        var statement: OpaquePointer?
+        XCTAssertEqual(
+            sqlite3_prepare_v2(db, "SELECT failure_reason FROM ping_samples WHERE id = ?;", -1, &statement, nil),
+            SQLITE_OK
+        )
+        sqlite3_bind_text(statement, 1, sample.id.uuidString, -1, sqliteTransientForTests)
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_text(statement, 0).map { String(cString: $0) }, "httpError")
+        sqlite3_finalize(statement)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE ping_samples SET failure_reason = 'futureCase';", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        let futureRow = await store.samples(hostID: host.id, since: base.addingTimeInterval(-1), limit: 10)
+        XCTAssertEqual(futureRow.first?.failureReason, .unknown)
+    }
+
+    func testSQLiteHistoryStoreWeeklyDigestIgnoresNonFiniteStarlinkDropRate() async throws {
+        let url = temporaryHistoryURL()
+        let host = HostConfig.defaultStarlinkDish
+        let endingAt = Date(timeIntervalSince1970: 51_000)
+        let store = SQLiteHistoryStore(url: url, retention: .days(30))
+        var telemetry = StarlinkTelemetry(state: "CONNECTED")
+        telemetry.popPingDropRate = .nan
+        let nanSample = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(20),
+            timestamp: endingAt.addingTimeInterval(-5),
+            metadata: ProbeMetadata(starlink: telemetry)
+        ).withHostMetadata(from: host)
+        try await store.appendAndWait([nanSample])
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let storedJSON = try XCTUnwrap(metadataJSON(hostID: host.id, db: db))
+        XCTAssertTrue(
+            storedJSON.contains("\"NaN\""),
+            "the non-finite drop rate must actually be persisted as text, not sanitized away"
+        )
+
+        let inputs = await store.weeklyDigestSamples(
+            hostIDs: [host.id],
+            since: endingAt.addingTimeInterval(-100),
+            through: endingAt
+        )
+
+        let input = try XCTUnwrap(inputs.first { $0.id == nanSample.id })
+        XCTAssertNil(
+            input.lossFractionOverride,
+            "a non-finite drop rate stored as text must read as unknown loss, not 0.0"
+        )
     }
 
     func testSQLiteHistoryStoreChunksWeeklyHostBindsAtConnectionVariableLimit() async throws {
@@ -993,6 +1534,27 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(decoded.droppedCount, 0)
     }
 
+    func testTextExportKeepsUnicodeLineSeparatorsAndLiteralEscapesOnOneLine() {
+        let host = HostConfig(
+            displayName: "a\\nb\u{0085}c\u{2028}d\u{2029}e\u{000B}f\u{000C}g\r\nh\ri",
+            address: "example.com"
+        )
+        let text = HistoryExporter.text(samples: [], host: host)
+        XCTAssertEqual(text.split(whereSeparator: \.isNewline)[1], "Host: a\\\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ri")
+    }
+
+    func testHistoryExporterHandlesLatencyOutsideIntegerMillisecondRange() {
+        let host = HostConfig.defaultInternet
+        for seconds in [Int64.min, Int64.max] {
+            let sample = PingResult.success(hostID: host.id, latency: .seconds(seconds))
+            let csv = HistoryExporter.csv(samples: [sample], host: host)
+            let text = HistoryExporter.text(samples: [sample], host: host)
+            let expected = String(format: "%.0f", Double(seconds) * 1_000)
+            XCTAssertTrue(csv.contains(",OK,\(expected),"))
+            XCTAssertTrue(text.contains("  \(expected)ms  OK"))
+        }
+    }
+
     func testHistoryExporterFormatsCSVJSONAndText() throws {
         let host = HostConfig(displayName: "Comma, Host", address: "example.com")
         let samples = [
@@ -1043,6 +1605,379 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(text.contains("Timed out  Failed"))
     }
 
+    func testStreamingTextExportReportsActualRowsForEmptyAndFilteredRanges() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let host = HostConfig.defaultInternet
+        let now = Date()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await store.appendAndWait([
+            .success(hostID: host.id, latency: .milliseconds(1), timestamp: now),
+            .failure(hostID: host.id, reason: .timeout, timestamp: now.addingTimeInterval(-10)),
+            .failure(hostID: UUID(), reason: .timeout, timestamp: now)
+        ])
+        for limit in [0, 1, 3] {
+            let count = try await store.exportSamples(
+                host: host, since: now.addingTimeInterval(-11), format: .text, to: url, limit: limit
+            )
+            let text = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertEqual(count, min(limit, 2))
+            let header = try XCTUnwrap(text.components(separatedBy: "\n\n").first)
+            XCTAssertEqual(header.components(separatedBy: "\n").last?.trimmingCharacters(in: .whitespaces), "Samples: \(count)")
+        }
+        for (offset, expected) in [(1, 0), (-1, 1), (-11, 2)] {
+            let count = try await store.exportSamples(
+                host: host, since: now.addingTimeInterval(Double(offset)), format: .text, to: url
+            )
+            let text = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertEqual(count, expected)
+            let header = try XCTUnwrap(text.components(separatedBy: "\n\n").first)
+            XCTAssertEqual(header.components(separatedBy: "\n").last?.trimmingCharacters(in: .whitespaces), "Samples: \(expected)")
+            XCTAssertFalse(text.contains("Samples: Unknown"))
+        }
+    }
+
+    func testSQLiteJSONExportKeepsTelemetryWhenStoredFloatsAreNonFinite() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let host = HostConfig(displayName: "Starlink", address: "dish.example")
+        let now = Date()
+        let samples = [Double.nan, .infinity, -.infinity].enumerated().map { index, loss in
+            var telemetry = StarlinkTelemetry(state: "CONNECTED", downlinkThroughputBps: 80_000_000)
+            telemetry.popPingDropRate = loss
+            return PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(20),
+                timestamp: now.addingTimeInterval(Double(index)),
+                metadata: ProbeMetadata(starlink: telemetry)
+            )
+        }
+        try await store.appendAndWait(samples)
+        let readback = await store.samples(hostID: host.id, since: now, limit: 10)
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("telemetry-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: destination) }
+        let count = try await store.exportSamples(host: host, since: now, format: .json, to: destination)
+        XCTAssertEqual(count, samples.count)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for data in [
+            try Data(contentsOf: destination),
+            try HistoryExporter.data(samples: readback, host: host, format: .json)
+        ] {
+            let exported = try decoder.decode(HistoryExportDocumentProbe.self, from: data)
+            XCTAssertEqual(exported.samples.map(\.id), samples.map(\.id))
+            for sample in exported.samples {
+                let telemetry = try XCTUnwrap(sample.metadata.starlink)
+                XCTAssertNil(telemetry.popPingDropRate)
+                XCTAssertEqual(telemetry.downlinkThroughputBps, 80_000_000)
+                XCTAssertEqual(telemetry.state, "CONNECTED")
+            }
+        }
+    }
+
+    func testHistoryExporterJSONPreservesLegacyInterfaceAcrossAllWriters() async throws {
+        let host = HostConfig(displayName: "Legacy history", address: "example.com")
+        let since = Date(timeIntervalSince1970: 2_000)
+        let cases: [(top: String?, legacy: String?, expected: String?)] = [
+            (nil, "wifi", "wifi"),
+            ("cellular", "wifi", "cellular"),
+            (nil, nil, nil),
+            (nil, "en0", "other")
+        ]
+        let samples = try cases.enumerated().map { index, fixture in
+            let location = try XCTUnwrap(SampleLocation(
+                latitude: 37.7749,
+                longitude: -122.4194,
+                networkName: "Legacy network",
+                networkInterface: fixture.legacy
+            ))
+            return PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(12),
+                timestamp: since.addingTimeInterval(Double(index)),
+                location: location,
+                networkInterface: fixture.top,
+                networkName: "Current network",
+                isVPN: index == 0
+            ).withHostMetadata(from: host)
+        }
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        try await store.appendAndWait(samples)
+        let readback = await store.samples(hostID: host.id, since: since, limit: 10)
+        XCTAssertEqual(readback.map(\.networkInterface), cases.map(\.top))
+        XCTAssertEqual(readback.first?.location?.networkInterface, "wifi")
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("array.json")
+        let streamingURL = directory.appendingPathComponent("sqlite.json")
+        try HistoryExporter.write(samples: readback, host: host, format: .json, to: fileURL)
+        let count = try await store.exportSamples(host: host, since: since, format: .json, to: streamingURL)
+        XCTAssertEqual(count, samples.count)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let exports = [
+            ("memory", try HistoryExporter.data(samples: readback, host: host, format: .json)),
+            ("file", try Data(contentsOf: fileURL)),
+            ("sqlite", try Data(contentsOf: streamingURL))
+        ]
+        for (writer, data) in exports {
+            let exported = try decoder.decode(HistoryExportDocumentProbe.self, from: data)
+            XCTAssertEqual(exported.samples.map(\.id), samples.map(\.id), writer)
+            XCTAssertEqual(exported.samples.map(\.networkInterface), cases.map(\.expected), writer)
+            XCTAssertEqual(exported.samples.map(\.isVPN), samples.map(\.isVPN), writer)
+            XCTAssertTrue(exported.samples.allSatisfy { $0.location == nil && $0.networkName == nil }, writer)
+            let json = String(decoding: data, as: UTF8.self)
+            XCTAssertFalse(json.contains("\"location\""), writer)
+            XCTAssertFalse(json.contains("Legacy network"), writer)
+            XCTAssertFalse(json.contains("Current network"), writer)
+        }
+    }
+
+    func testHistoryExporterJSONStripsLocationAndSSIDButKeepsNormalizedInterfaceAndVPN() throws {
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        let location = SampleLocation(latitude: 37.7749, longitude: -122.4194, horizontalAccuracy: 10, networkName: "HomeWiFi", networkInterface: "en0")
+        let sample = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(12),
+            timestamp: Date(timeIntervalSince1970: 2_000),
+            location: location,
+            networkInterface: "wifi",
+            networkName: "HomeWiFi",
+            isVPN: true
+        ).withHostMetadata(from: host)
+
+        let assertRedacted: (String) -> Void = { json in
+            XCTAssertFalse(json.contains("37.7749"), "JSON export must not leak precise latitude")
+            XCTAssertFalse(json.contains("-122.4194"), "JSON export must not leak precise longitude")
+            XCTAssertFalse(json.contains("HomeWiFi"), "JSON export must not leak SSID")
+            // By design the normalized interface category and VPN flag are
+            // kept: they are coarse labels, not raw interface names.
+            XCTAssertTrue(json.contains("\"networkInterface\" : \"wifi\""))
+            XCTAssertTrue(json.contains("\"isVPN\" : true"))
+            XCTAssertTrue(json.contains("\"latency\""))
+        }
+
+        let jsonData = try HistoryExporter.data(samples: [sample], host: host, format: .json)
+        assertRedacted(try XCTUnwrap(String(data: jsonData, encoding: .utf8)))
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let regularURL = directory.appendingPathComponent("regular.json")
+        try HistoryExporter.write(samples: [sample], host: host, format: .json, to: regularURL)
+        assertRedacted(try XCTUnwrap(String(data: Data(contentsOf: regularURL), encoding: .utf8)))
+
+        let streamingURL = directory.appendingPathComponent("streaming.json")
+        let count = try HistoryExporter.writeStreaming(
+            host: host,
+            format: .json,
+            sampleCount: 1,
+            to: streamingURL
+        ) { writer in
+            try writer.write(sample)
+            return 1
+        }
+        XCTAssertEqual(count, 1)
+        assertRedacted(try XCTUnwrap(String(data: Data(contentsOf: streamingURL), encoding: .utf8)))
+    }
+
+    func testHistoryExporterEscapesCSVFormulaCellsWithLeadingWhitespaceAndKeepsNumbers() {
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        let samples = [
+            PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(-12),
+                timestamp: Date(timeIntervalSince1970: 1_000),
+                metadata: ProbeMetadata(note: " =cmd")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_001),
+                metadata: ProbeMetadata(note: "\u{FEFF}@x")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_002),
+                metadata: ProbeMetadata(note: "\tfoo")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_003),
+                metadata: ProbeMetadata(note: "\rbar")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_004),
+                metadata: ProbeMetadata(note: "-inf")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_005),
+                metadata: ProbeMetadata(note: "-0x1p3")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_006),
+                metadata: ProbeMetadata(note: "\n=cmd")
+            ).withHostMetadata(from: host),
+            PingResult.failure(
+                hostID: host.id,
+                reason: .timeout,
+                timestamp: Date(timeIntervalSince1970: 1_007),
+                metadata: ProbeMetadata(note: "peer\r\nerror")
+            ).withHostMetadata(from: host)
+        ]
+
+        let csv = HistoryExporter.csv(samples: samples, host: host)
+
+        // Leading space before a formula must still be neutralized; negative
+        // numbers must stay plain numbers (no leading apostrophe).
+        XCTAssertTrue(csv.contains(",' =cmd,"))
+        XCTAssertTrue(csv.contains(",'\u{FEFF}@x,"))
+        XCTAssertTrue(csv.contains("'\tfoo"), "a cell starting with tab must be formula-escaped")
+        XCTAssertTrue(csv.contains("\"'\rbar\""), "a cell starting with CR must be formula-escaped and quoted")
+        XCTAssertTrue(csv.contains("'-inf,"), "Double-accepted non-decimal spellings must still be escaped")
+        XCTAssertTrue(csv.contains("'-0x1p3,"), "hex-float spellings must still be escaped")
+        XCTAssertTrue(csv.contains("\"'\n=cmd\""), "a leading newline before a formula must be escaped and quoted")
+        XCTAssertTrue(
+            csv.contains(",\"peer\r\nerror\","),
+            "an embedded CRLF pair must be quoted as one CSV field"
+        )
+        XCTAssertTrue(csv.contains(",-12,"))
+        XCTAssertFalse(csv.contains("'-12"))
+    }
+
+    func testCSVQuotesCommaFollowedByCombiningMark() {
+        let host = HostConfig(displayName: "Future", address: "future.example")
+        let sample = PingResult(
+            id: UUID(),
+            hostID: host.id,
+            address: host.address,
+            method: .tcp,
+            port: 443,
+            timestamp: Date(timeIntervalSince1970: 1_480),
+            latency: .milliseconds(5),
+            failureReason: nil,
+            preservedForeignMethodRawValue: "next,\u{0301}mode"
+        )
+        let csv = HistoryExporter.csv(samples: [sample], host: host)
+        XCTAssertTrue(
+            csv.contains("\"next,\u{0301}mode\""),
+            "a comma followed by a combining mark is still a field separator and must be quoted: \(csv)"
+        )
+    }
+
+    func testSQLiteAndExportsPreserveRemoteUnknownMethodRawValue() async throws {
+        let url = temporaryHistoryURL()
+        let host = HostConfig(displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        let sample = PingResult(
+            id: UUID(),
+            hostID: host.id,
+            address: host.address,
+            method: .tcp,
+            port: 443,
+            timestamp: Date(timeIntervalSince1970: 1_500),
+            latency: nil,
+            failureReason: .unknown,
+            preservedForeignMethodRawValue: "quicProbe",
+            preservedForeignFailureReasonRawValue: "exploded"
+        )
+        let store = SQLiteHistoryStore(url: url, retention: .days(30))
+        try await store.upsertRemoteSamples([sample])
+
+        let loadedSamples = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+        let loaded = try XCTUnwrap(loadedSamples.first)
+        XCTAssertEqual(loaded.method, .tcp)
+        XCTAssertEqual(loaded.preservedForeignMethodRawValue, "quicProbe")
+        XCTAssertEqual(loaded.methodRawValue, "quicProbe")
+        XCTAssertEqual(loaded.failureReason, .unknown)
+        XCTAssertEqual(loaded.preservedForeignFailureReasonRawValue, "exploded")
+        XCTAssertEqual(loaded.failureReasonRawValue, "exploded")
+
+        let csv = HistoryExporter.csv(samples: [loaded], host: host)
+        XCTAssertTrue(csv.contains(",quicProbe,"), csv)
+        XCTAssertTrue(csv.contains(",exploded,"), csv)
+        var futureHostObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any]
+        )
+        futureHostObject["method"] = "quicProbe"
+        let foreignHost = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: futureHostObject)
+        )
+        let text = HistoryExporter.text(samples: [loaded], host: foreignHost)
+        XCTAssertTrue(
+            text.contains("Method: quicProbe\n"),
+            "text export header must preserve the newer build's raw method spelling: \(text)"
+        )
+        var multilineMethodObject = futureHostObject
+        multilineMethodObject["method"] = "quic\nProbe"
+        let multilineHost = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: multilineMethodObject)
+        )
+        let multilineText = HistoryExporter.text(samples: [loaded], host: multilineHost)
+        XCTAssertTrue(multilineText.contains("Method: quic\\nProbe\n"), multilineText)
+        XCTAssertFalse(multilineText.contains("Method: quic\nProbe\n"), "embedded method line breaks must stay on the header line")
+        let json = try XCTUnwrap(
+            String(data: HistoryExporter.data(samples: [loaded], host: host, format: .json), encoding: .utf8)
+        )
+        XCTAssertTrue(json.contains("\"quicProbe\""), json)
+        XCTAssertTrue(json.contains("\"exploded\""), json)
+    }
+
+    func testSQLitePreservesEmbeddedNULsInRawMethodAndFailureReason() async throws {
+        let url = temporaryHistoryURL()
+        let host = HostConfig(displayName: "Future", address: "future.example")
+        let sample = PingResult(
+            id: UUID(),
+            hostID: host.id,
+            address: host.address,
+            method: .tcp,
+            port: 443,
+            timestamp: Date(timeIntervalSince1970: 1_550),
+            latency: nil,
+            failureReason: .unknown,
+            preservedForeignMethodRawValue: "quic\u{0}v2",
+            preservedForeignFailureReasonRawValue: "err\u{0}or"
+        )
+        let store = SQLiteHistoryStore(url: url, retention: .days(30))
+        try await store.upsertRemoteSamples([sample])
+
+        let loadedSamples = await store.samples(hostID: host.id, since: .distantPast, limit: 10)
+        let loaded = try XCTUnwrap(loadedSamples.first)
+        XCTAssertEqual(loaded.methodRawValue, "quic\u{0}v2")
+        XCTAssertEqual(loaded.failureReasonRawValue, "err\u{0}or")
+    }
+
+    func testHistoryExporterPreservesFailureReasonForCSVAndJSON() throws {
+        let host = HostConfig(displayName: "HTTPS", address: "example.com", method: .https, port: 443)
+        let sample = PingResult.failure(
+            hostID: host.id,
+            reason: .httpError,
+            timestamp: Date(timeIntervalSince1970: 1_400),
+            metadata: ProbeMetadata(note: "HTTP 500 response")
+        ).withHostMetadata(from: host)
+
+        let csv = HistoryExporter.csv(samples: [sample], host: host)
+        XCTAssertTrue(csv.contains(",Failed,,httpError,HTTP 500 response,"))
+        XCTAssertFalse(csv.contains(",unknown,"))
+
+        let jsonData = try HistoryExporter.data(samples: [sample], host: host, format: .json)
+        let json = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+        XCTAssertTrue(json.contains("\"failureReason\" : \"httpError\""))
+        XCTAssertTrue(json.contains("HTTP 500 response"))
+        XCTAssertFalse(json.contains("\"unknown\""))
+    }
+
     func testHistoryExporterEscapesCSVFormulaCells() {
         let host = HostConfig(displayName: "=HYPERLINK(\"https://example.com\")", address: "example.com")
         let sample = PingResult.success(
@@ -1056,6 +1991,134 @@ final class HistoryStoreTests: XCTestCase {
 
         XCTAssertTrue(csv.contains("\"'=HYPERLINK(\"\"https://example.com\"\")\""))
         XCTAssertTrue(csv.contains(",'@cmd,"))
+    }
+
+    func testHistoryExporterPreservesEscapingForLeadingTabAndCarriageReturn() {
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        for note in ["\tordinary text", "\rordinary text", "\r\nordinary text", "\t", "\r"] {
+            let sample = PingResult.success(
+                hostID: host.id, latency: .milliseconds(1), metadata: ProbeMetadata(note: note)
+            ).withHostMetadata(from: host)
+            XCTAssertTrue(HistoryExporter.csv(samples: [sample], host: host).contains("'\(note)"))
+        }
+    }
+
+    func testHistoryExporterEscapesFormulaCellsAfterNewlinesAndUnicodeWhitespace() {
+        let fixtures: [(text: String, cell: String)] = [
+            ("\n=1", "\"'\n=1\""),
+            ("\n+1", "\"'\n+1\""),
+            ("\n-1", "\"'\n-1\""),
+            ("\n@text", "\"'\n@text\""),
+            (" \u{FEFF}\n\t=1", "\"' \u{FEFF}\n\t=1\""),
+            ("\u{200B}=1", "'\u{200B}=1"),
+            ("\u{2060} +1", "'\u{2060} +1"),
+            ("\u{200E}-1", "'\u{200E}-1"),
+            ("\u{202E}\u{FEFF}@text", "'\u{202E}\u{FEFF}@text"),
+            ("\u{00A0}=1", "'\u{00A0}=1"),
+            ("\u{000B}+1", "'\u{000B}+1"),
+            ("\u{000C}-1", "'\u{000C}-1"),
+            ("\u{0085}@text", "'\u{0085}@text"),
+            ("\u{2028}=1", "'\u{2028}=1"),
+            ("\u{2029}+1", "'\u{2029}+1")
+        ]
+        for fixture in fixtures {
+            let host = HostConfig(displayName: fixture.text, address: "example.com")
+            let sample = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(12),
+                metadata: ProbeMetadata(note: fixture.text)
+            ).withHostMetadata(from: host)
+
+            let csv = HistoryExporter.csv(samples: [sample], host: host)
+
+            // Check complete adjacent cells without splitting a quoted newline.
+            XCTAssertTrue(csv.contains(
+                ",\(fixture.cell),example.com,TCP,443,OK,12,,\(fixture.cell),"
+            ), fixture.text.debugDescription)
+        }
+    }
+
+    func testHistoryExporterPreservesNonFormulaWhitespaceAndEmbeddedNewlines() {
+        let host = HostConfig(displayName: "-00123", address: "example.com")
+        let fixtures: [(note: String, cell: String)] = [
+            ("\nordinary text", "\"\nordinary text\""),
+            ("ordinary\n=1", "\"ordinary\n=1\""),
+            ("\u{00A0}ordinary text", "\u{00A0}ordinary text"),
+            (" \n\u{FEFF}", "\" \n\u{FEFF}\""),
+            ("line,\n\"quoted\"", "\"line,\n\"\"quoted\"\"\""),
+            ("\u{FEFF}ordinary text", "\u{FEFF}ordinary text"),
+            ("\u{2060}ordinary text", "\u{2060}ordinary text")
+        ]
+        for fixture in fixtures {
+            let sample = PingResult.success(
+                hostID: host.id,
+                latency: .milliseconds(-12),
+                metadata: ProbeMetadata(note: fixture.note)
+            ).withHostMetadata(from: host)
+
+            let csv = HistoryExporter.csv(samples: [sample], host: host)
+
+            XCTAssertTrue(csv.contains(
+                ",'\(host.displayName),example.com,TCP,443,OK,-12,,\(fixture.cell),"
+            ), fixture.note.debugDescription)
+        }
+    }
+
+    func testSQLiteCSVExportEscapesStoredLeadingNewlineNotesAcrossWriters() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteHistoryStore(url: directory.appendingPathComponent("History.sqlite"))
+        let host = HostConfig(displayName: "Host", address: "example.com")
+        let sample = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(12),
+            metadata: ProbeMetadata(note: " \u{FEFF}\n=1")
+        ).withHostMetadata(from: host)
+        try await store.appendAndWait([sample])
+        let readback = await store.samples(hostID: host.id, since: sample.timestamp, limit: 10)
+        XCTAssertEqual(readback.map(\.metadata.note), [sample.metadata.note])
+        let arrayURL = directory.appendingPathComponent("array.csv")
+        let streamingURL = directory.appendingPathComponent("streaming.csv")
+
+        try HistoryExporter.write(samples: [sample], host: host, format: .csv, to: arrayURL)
+        let count = try await store.exportSamples(host: host, since: sample.timestamp, format: .csv, to: streamingURL)
+
+        XCTAssertEqual(count, 1)
+        let memory = HistoryExporter.csv(samples: [sample], host: host)
+        let arrayFile = try String(contentsOf: arrayURL, encoding: .utf8)
+        let streamingFile = try String(contentsOf: streamingURL, encoding: .utf8)
+        XCTAssertEqual(arrayFile, memory)
+        XCTAssertEqual(streamingFile, memory)
+        for (writer, csv) in [("memory", memory), ("array", arrayFile), ("SQLite", streamingFile)] {
+            XCTAssertTrue(csv.contains(",OK,12,,\"' \u{FEFF}\n=1\","), writer)
+        }
+    }
+
+    func testHistoryExporterJSONEncodesNonFiniteStarlinkMetadata() throws {
+        let host = HostConfig(displayName: "Starlink", address: "192.168.100.1", method: .starlink, port: 9200)
+        // The sanitizing init clears non-finite rates, but the properties are
+        // mutable (and persisted/cloud payloads can hold them), so a stored
+        // sample can carry one.
+        var telemetry = StarlinkTelemetry(state: "CONNECTED")
+        telemetry.popPingDropRate = .nan
+        let sample = PingResult.success(
+            hostID: host.id,
+            latency: .milliseconds(22),
+            timestamp: Date(timeIntervalSince1970: 1_500),
+            metadata: ProbeMetadata(starlink: telemetry)
+        ).withHostMetadata(from: host)
+
+        let data = try HistoryExporter.data(samples: [sample], host: host, format: .json)
+        XCTAssertTrue(try XCTUnwrap(String(data: data, encoding: .utf8)).contains("\"NaN\""))
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("history.json")
+        _ = try HistoryExporter.write(samples: [sample], host: host, format: .json, to: url)
+        let written = try XCTUnwrap(String(data: Data(contentsOf: url), encoding: .utf8))
+        XCTAssertTrue(written.contains("\"NaN\""))
     }
 
     func testHistoryExporterWriteMatchesInMemoryFormats() throws {
@@ -1089,7 +2152,20 @@ final class HistoryStoreTests: XCTestCase {
         let jsonURL = directory.appendingPathComponent("history.json")
         try HistoryExporter.write(samples: samples, host: host, format: .json, to: jsonURL)
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let text = try container.decode(String.self)
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: text) { return date }
+            let wholeSeconds = ISO8601DateFormatter()
+            wholeSeconds.formatOptions = [.withInternetDateTime]
+            if let date = wholeSeconds.date(from: text) { return date }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unexpected export timestamp: \(text)"
+            )
+        }
         let writtenJSON = try decoder.decode(HistoryExportDocumentProbe.self, from: Data(contentsOf: jsonURL))
         let memoryJSON = try decoder.decode(
             HistoryExportDocumentProbe.self,
@@ -1098,6 +2174,21 @@ final class HistoryStoreTests: XCTestCase {
 
         XCTAssertEqual(writtenJSON.host, memoryJSON.host)
         XCTAssertEqual(writtenJSON.samples, memoryJSON.samples)
+        // JSON exports must remain decodable with Foundation's standard
+        // whole-second .iso8601 strategy (not only the custom fractional test
+        // decoder above).
+        let standardDecoder = JSONDecoder()
+        standardDecoder.dateDecodingStrategy = .iso8601
+        let standardWritten = try standardDecoder.decode(
+            HistoryExportDocumentProbe.self,
+            from: Data(contentsOf: jsonURL)
+        )
+        let standardMemory = try standardDecoder.decode(
+            HistoryExportDocumentProbe.self,
+            from: HistoryExporter.data(samples: samples, host: host, format: .json)
+        )
+        XCTAssertEqual(standardWritten.host, standardMemory.host)
+        XCTAssertEqual(standardWritten.samples, standardMemory.samples)
     }
 
     func testWidgetSnapshotSummarizesRuntimeState() {
@@ -1204,6 +2295,86 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(snapshot.hosts.count, 6, "transport must not apply the five-host presentation cap")
         XCTAssertEqual(snapshot.primaryHostID, enabledHosts.first?.id)
         XCTAssertEqual(snapshot.hosts.filter(\.isPrimary).map(\.id), [enabledHosts[0].id])
+    }
+
+    func testWidgetSnapshotExcludesForeignMethodsFromPrimaryHealthAndSamples() throws {
+        let foreign = try widgetHostWithForeignMethod()
+        let measured = HostConfig(displayName: "Measured", address: "measured.example")
+        let unmeasured = HostConfig(displayName: "Unmeasured", address: "unmeasured.example")
+        let foreignResult = PingResult.success(
+            hostID: foreign.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 10)
+        ).withHostMetadata(from: foreign)
+        let measuredResult = PingResult.success(
+            hostID: measured.id, latency: .milliseconds(20), timestamp: Date(timeIntervalSince1970: 20)
+        ).withHostMetadata(from: measured)
+        var healthByHost: [UUID: HostHealth] = [:]
+        var samplesByHost: [UUID: SampleSeries] = [:]
+        for result in [foreignResult, measuredResult] {
+            var health = HostHealth(hostID: result.hostID)
+            health.ingest(result)
+            healthByHost[result.hostID] = health
+            var series = SampleSeries(hostID: result.hostID)
+            series.append(result)
+            samplesByHost[result.hostID] = series
+        }
+        let primaryPreferences: [UUID?] = [foreign.id, nil]
+
+        for primaryHostID in primaryPreferences {
+            let snapshot = WidgetSnapshot.make(from: RuntimeSnapshot(
+                hosts: [foreign, measured, unmeasured],
+                primaryHostID: primaryHostID,
+                healthByHost: healthByHost,
+                samplesByHost: samplesByHost
+            ))
+
+            XCTAssertEqual(snapshot.hosts.map(\.id), [measured.id, unmeasured.id])
+            XCTAssertEqual(snapshot.primaryHostID, measured.id)
+            XCTAssertEqual(snapshot.hosts.filter(\.isPrimary).map(\.id), [measured.id])
+            XCTAssertEqual(snapshot.health.map(\.hostID), [measured.id, unmeasured.id])
+            XCTAssertEqual(snapshot.health.first { $0.hostID == measured.id }?.status, .healthy)
+            XCTAssertEqual(snapshot.health.first { $0.hostID == unmeasured.id }?.status, .noData)
+            XCTAssertEqual(snapshot.recentSamples.map(\.id), [measuredResult.id])
+        }
+    }
+
+    func testWidgetSnapshotWithOnlyForeignMethodsEncodesEmptyHostsAndPreservesNetworkStatus() throws {
+        let foreign = try widgetHostWithForeignMethod()
+        let result = PingResult.success(
+            hostID: foreign.id, latency: .milliseconds(10), timestamp: Date(timeIntervalSince1970: 10)
+        ).withHostMetadata(from: foreign)
+        var health = HostHealth(hostID: foreign.id)
+        health.ingest(result)
+        var series = SampleSeries(hostID: foreign.id)
+        series.append(result)
+        let generatedAt = Date(timeIntervalSince1970: 100)
+
+        let snapshot = WidgetSnapshot.make(
+            from: RuntimeSnapshot(
+                hosts: [foreign], primaryHostID: foreign.id,
+                healthByHost: [foreign.id: health], samplesByHost: [foreign.id: series]
+            ),
+            networkStatus: .noInternet,
+            generatedAt: generatedAt
+        )
+
+        XCTAssertNil(snapshot.primaryHostID)
+        XCTAssertTrue(snapshot.hosts.isEmpty)
+        XCTAssertTrue(snapshot.health.isEmpty)
+        XCTAssertTrue(snapshot.recentSamples.isEmpty)
+        XCTAssertEqual(snapshot.networkStatus, .noInternet)
+        XCTAssertEqual(snapshot.generatedAt, generatedAt)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        XCTAssertEqual(try decoder.decode(WidgetSnapshot.self, from: encoder.encode(snapshot)), snapshot)
+    }
+
+    private func widgetHostWithForeignMethod() throws -> HostConfig {
+        let host = HostConfig(displayName: "Future", address: "future.example")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "future-transport"
+        return try JSONDecoder().decode(HostConfig.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
     func testWidgetSnapshotDecodesHostsWithoutDisplayColor() throws {
@@ -1506,6 +2677,22 @@ final class HistoryStoreTests: XCTestCase {
     /// its only reader (the widget's fallback path) must decode with `.iso8601`.
     /// The default strategy always throws on the Date fields, which silently
     /// killed the widget's legacy fallback branch.
+    func testLegacyWidgetKeepsUnmeasuredHostWithoutInventingAFailure() async throws {
+        let suiteName = "pingscope-widget-no-sample-\(UUID())"
+        let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let host = WidgetHost(id: UUID(), displayName: "H", address: "1.1.1.1", method: .tcp, port: 443, isPrimary: true)
+        await store.save(WidgetSnapshot(
+            primaryHostID: host.id, hosts: [host], health: [], recentSamples: [],
+            networkStatus: .connected, generatedAt: Date()
+        ))
+        let raw = try XCTUnwrap(defaults.data(forKey: WidgetSnapshotStore.legacyKey))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        XCTAssertEqual((object["hosts"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((object["results"] as? [[String: Any]])?.count, 0)
+    }
+
     func testLegacyWidgetBlobRoundTripsWithISO8601Decoder() async throws {
         let suiteName = "pingscope-widget-legacy-tests-\(UUID().uuidString)"
         let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")
@@ -1545,7 +2732,43 @@ final class HistoryStoreTests: XCTestCase {
         )
     }
 
-    func testWidgetSnapshotStoreDoesNotRewriteExistingLegacyBlob() async throws {
+    func testLegacyWidgetBlobSelectsNewestHealthOrSampleWithoutStaleLatency() async throws {
+        let suiteName = "pingscope-widget-legacy-order-\(UUID().uuidString)"
+        let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let hostID = UUID()
+        let healthDate = Date(timeIntervalSince1970: 6_000)
+        struct LegacyMirror: Decodable {
+            struct Result: Decodable {
+                let latencyMS: Double?
+                let isSuccess: Bool
+                let timestamp: Date
+            }
+            let results: [Result]
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        for offset in [-1.0, 0.0, 2.0] {
+            let sampleDate = healthDate.addingTimeInterval(offset)
+            await store.save(WidgetSnapshot(
+                primaryHostID: hostID,
+                hosts: [WidgetHost(id: hostID, displayName: "H", address: "1.1.1.1", method: .tcp, port: 443, isPrimary: true)],
+                health: [WidgetHostHealth(hostID: hostID, status: .healthy, latencyMilliseconds: 7, consecutiveFailureCount: 0, failureReason: nil, latestResultAt: healthDate)],
+                recentSamples: [WidgetSample(result: PingResult.failure(hostID: hostID, reason: .timeout, timestamp: sampleDate))],
+                networkStatus: .connected,
+                generatedAt: healthDate.addingTimeInterval(3)
+            ))
+            let raw = try XCTUnwrap(defaults.data(forKey: WidgetSnapshotStore.legacyKey))
+            let result = try XCTUnwrap(decoder.decode(LegacyMirror.self, from: raw).results.first)
+            XCTAssertEqual(result.timestamp, max(healthDate, sampleDate))
+            XCTAssertEqual(result.isSuccess, offset <= 0)
+            XCTAssertEqual(result.latencyMS, offset <= 0 ? 7 : nil)
+        }
+    }
+
+    func testWidgetSnapshotStoreRefreshesLegacyBlobOnEverySave() async throws {
         let suiteName = "pingscope-widget-legacy-once-tests-\(UUID().uuidString)"
         let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")
         let inspectionDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1571,7 +2794,20 @@ final class HistoryStoreTests: XCTestCase {
             generatedAt: Date(timeIntervalSince1970: 7_001)
         ))
 
-        XCTAssertEqual(inspectionDefaults.data(forKey: WidgetSnapshotStore.legacyKey), firstLegacyBlob)
+        // The legacy blob is the widget's fallback when the primary snapshot
+        // fails to decode: it must track the latest save, not freeze at the
+        // first-ever write.
+        let refreshedLegacyBlob = try XCTUnwrap(inspectionDefaults.data(forKey: WidgetSnapshotStore.legacyKey))
+        XCTAssertNotEqual(refreshedLegacyBlob, firstLegacyBlob)
+        struct LegacyMirror: Decodable {
+            var lastUpdate: Date
+        }
+        let widgetDecoder = JSONDecoder()
+        widgetDecoder.dateDecodingStrategy = .iso8601
+        XCTAssertEqual(
+            try widgetDecoder.decode(LegacyMirror.self, from: refreshedLegacyBlob).lastUpdate,
+            Date(timeIntervalSince1970: 7_001)
+        )
     }
 
     private func temporaryHistoryURL() -> URL {
@@ -1871,6 +3107,33 @@ private actor BatchRecordingHistoryStore: PingHistoryStore {
     func deleteAll() async {}
 
     func recordedBatches() -> [[PingResult]] { batches }
+}
+
+private final class ColumnMigrationBarrier: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var arrivals = 0
+    private(set) var timedOut = false
+
+    /// Holds the first two migrators until both have observed the missing
+    /// column, forcing the concurrent ADD COLUMN race deterministically.
+    /// Bounded so a missing second migrant fails the assertion instead of
+    /// hanging the test run.
+    func arrive(timeout: TimeInterval = 2) {
+        let deadline = Date().addingTimeInterval(timeout)
+        condition.lock()
+        defer { condition.unlock() }
+        arrivals += 1
+        if arrivals == 2 {
+            condition.broadcast()
+        } else if arrivals < 2 {
+            while arrivals < 2 {
+                if !condition.wait(until: deadline) {
+                    timedOut = true
+                    break
+                }
+            }
+        }
+    }
 }
 
 private final class SQLiteTransactionObservation: @unchecked Sendable {

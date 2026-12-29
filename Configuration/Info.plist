@@ -41,7 +41,7 @@
     <key>SUFeedURL</key>
     <string>https://keithah.github.io/pingscope/appcast.xml</string>
     <key>SUPublicEDKey</key>
-    <string>CbaSZPtMeR++QDlRlLXLRk8sFsKmP6QwgsiSQCnw6EM=</string>
+    <string>cVrHZ4neUMrGnCiFNOV/07B680lKzjnxEt4pRfOVFG8=</string>
 
     <!-- Privacy Usage Descriptions (Required for App Store) -->
     <key>NSNetworkVolumesUsageDescription</key>

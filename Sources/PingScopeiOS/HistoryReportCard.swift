@@ -49,7 +49,7 @@ public struct HistoryReportCard: View {
                             .minimumScaleFactor(0.7)
                     }
                     Spacer()
-                    Text("\(presentation.sampleCount) samples")
+                    Text(presentation.sampleCountText)
                         .font(.system(.subheadline, design: .monospaced).weight(.medium))
                         .foregroundStyle(.secondary)
                 }

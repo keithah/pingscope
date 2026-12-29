@@ -24,9 +24,11 @@ public enum WidgetTimelineSchedule {
             dates.insert(next)
             next = next.addingTimeInterval(refreshInterval)
         }
-        if let contentGeneratedAt {
+        // WidgetKit can defer a reload past the regular timeline. Include the
+        // expiry even beyond the horizon so the last live entry cannot stick.
+        if let contentGeneratedAt, contentGeneratedAt <= end {
             let staleDate = contentGeneratedAt.addingTimeInterval(staleInterval)
-            if staleDate > now, staleDate <= end {
+            if staleDate > now {
                 dates.insert(staleDate)
             }
         }
@@ -34,16 +36,24 @@ public enum WidgetTimelineSchedule {
     }
 
     public static func reloadDate(after entryDates: [Date]) -> Date {
-        (entryDates.last ?? Date()).addingTimeInterval(refreshInterval)
+        // A later expiry entry must not postpone the regular reload request.
+        guard let first = entryDates.first, let last = entryDates.last else {
+            return Date().addingTimeInterval(refreshInterval)
+        }
+        return min(last, first.addingTimeInterval(horizon)).addingTimeInterval(refreshInterval)
     }
 }
 
 public enum WidgetContentFreshness {
     public static let staleInterval = WidgetTimelineSchedule.staleInterval
+    private static let clockSkewAllowance: TimeInterval = 60
 
     public static func isStale(contentGeneratedAt: Date?, at date: Date) -> Bool {
-        guard let contentGeneratedAt else { return false }
-        return date.timeIntervalSince(contentGeneratedAt) >= staleInterval
+        // No content at all is stale, not live: first-run widgets must not
+        // render a reassuring "Live" blank state forever.
+        guard let contentGeneratedAt else { return true }
+        let age = date.timeIntervalSince(contentGeneratedAt)
+        return !(-clockSkewAllowance..<staleInterval).contains(age)
     }
 }
 
@@ -62,14 +72,17 @@ public enum WidgetTimelineEntryMapper {
         now: Date,
         contentGeneratedAt: Date?
     ) -> [WidgetTimelineEntryMapping] {
-        WidgetTimelineSchedule.entryDates(
+        // A bad timestamp must not become live as the scheduled entries advance.
+        let timestamp = WidgetContentFreshness.isStale(contentGeneratedAt: contentGeneratedAt, at: now)
+            ? nil : contentGeneratedAt
+        return WidgetTimelineSchedule.entryDates(
             now: now,
-            contentGeneratedAt: contentGeneratedAt
+            contentGeneratedAt: timestamp
         ).map { date in
             WidgetTimelineEntryMapping(
                 date: date,
                 isStale: WidgetContentFreshness.isStale(
-                    contentGeneratedAt: contentGeneratedAt,
+                    contentGeneratedAt: timestamp,
                     at: date
                 )
             )

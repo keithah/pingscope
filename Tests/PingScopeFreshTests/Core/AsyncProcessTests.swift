@@ -5,6 +5,116 @@ import Darwin
 #endif
 
 final class AsyncProcessTests: XCTestCase {
+    func testPipeReaderStopsAtExactCapAndClosesWithoutAnotherRead() async {
+#if os(macOS)
+        let state = PipeChunkTestState(chunks: [Data(repeating: 65, count: 64), Data()])
+        let reader = AsyncProcessPipeReader(
+            maxBytes: 64,
+            operations: AsyncProcessPipeOperations(read: state.read, close: state.close)
+        )
+
+        let result = await reader.readWithTruncation()
+
+        XCTAssertEqual(result.data, Data(repeating: 65, count: 64))
+        XCTAssertTrue(result.truncated)
+        XCTAssertEqual(state.readCount, 1, "Reaching the cap must not wait for another byte or EOF")
+        XCTAssertEqual(state.closeCount, 1)
+#endif
+    }
+
+    func testPipeReaderBelowCapReadsEOFWithoutTruncation() async {
+#if os(macOS)
+        let state = PipeChunkTestState(chunks: [Data(repeating: 65, count: 63), Data()])
+        let reader = AsyncProcessPipeReader(
+            maxBytes: 64,
+            operations: AsyncProcessPipeOperations(read: state.read, close: state.close)
+        )
+
+        let result = await reader.readWithTruncation()
+
+        XCTAssertEqual(result.data.count, 63)
+        XCTAssertFalse(result.truncated)
+        XCTAssertEqual(state.readCount, 2)
+        XCTAssertEqual(state.closeCount, 1)
+#endif
+    }
+
+    func testCancelledPipeReaderDrainsShortBufferedOutputWithoutWaitingForEOF() async throws {
+#if os(macOS)
+        try await assertShortPipeReadCompletesBeforeEOF(cancelBeforeRead: true)
+#endif
+    }
+
+    func testPipeReaderCancellationAfterOrdinaryReadStartsDoesNotWaitForEOF() async throws {
+#if os(macOS)
+        try await assertShortPipeReadCompletesBeforeEOF(cancelBeforeRead: false)
+#endif
+    }
+
+#if os(macOS)
+    private func assertShortPipeReadCompletesBeforeEOF(
+        cancelBeforeRead: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let pipe = Pipe()
+        let writer = pipe.fileHandleForWriting
+        defer { try? writer.close() }
+        let expected = Data([65])
+        try writer.write(contentsOf: expected)
+        let operations = AsyncProcessPipeOperations(handle: pipe.fileHandleForReading)
+        let state = PipeReaderTestState()
+        let firstRead = ContinuationGate()
+        let readEntered = XCTestExpectation(description: "Production pipe read entered")
+        let finished = XCTestExpectation(description: "Reader finished while writer remains open")
+        let reader = AsyncProcessPipeReader(
+            maxBytes: 64,
+            operations: AsyncProcessPipeOperations(
+                read: { byteCount in
+                    state.beginRead()
+                    defer { state.endRead() }
+                    if firstRead.claim() { readEntered.fulfill() }
+                    return operations.read(byteCount)
+                },
+                close: {
+                    state.close()
+                    operations.close()
+                },
+                waitForReadable: operations.waitForReadable
+            ),
+            workerPool: AsyncProcessWorkerPool(maxConcurrentOperations: 1)
+        )
+        if cancelBeforeRead { reader.cancel() }
+        let task = Task {
+            let result = await reader.readWithTruncation()
+            finished.fulfill()
+            return result
+        }
+        addTeardownBlock {
+            reader.cancel()
+            try? writer.close()
+            _ = await task.value
+        }
+
+        let enteredResult = await XCTWaiter.fulfillment(of: [readEntered], timeout: 2)
+        // In the second case the loop entered an ordinary read before
+        // cancellation; changing only the post-cancel read path is insufficient.
+        if !cancelBeforeRead { reader.cancel() }
+        let completedBeforeEOF = await XCTWaiter.fulfillment(of: [finished], timeout: 2)
+        // Release the real writer and join even when completion times out,
+        // so a blocked read cannot escape this test.
+        try? writer.close()
+        let result = await task.value
+
+        XCTAssertEqual(enteredResult, .completed, file: file, line: line)
+        XCTAssertEqual(completedBeforeEOF, .completed, "A buffered byte must not require EOF to finish cancellation", file: file, line: line)
+        XCTAssertEqual(result.data, expected, file: file, line: line)
+        XCTAssertFalse(result.truncated, file: file, line: line)
+        XCTAssertEqual(state.closeCount, 1, file: file, line: line)
+        XCTAssertFalse(state.didCloseDuringRead, file: file, line: line)
+    }
+#endif
+
     func testRunCapturesOutputWithConfiguredCap() async throws {
         let result = try await AsyncProcess.run(
             executablePath: "/bin/sh",
@@ -51,20 +161,91 @@ final class AsyncProcessTests: XCTestCase {
         let pidFileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-async-process-cancel-\(UUID().uuidString).pid")
         defer { try? FileManager.default.removeItem(at: pidFileURL) }
-        let task = Task {
-            try? await AsyncProcess.run(
-                executablePath: "/bin/sh",
-                arguments: ["-c", "echo $$ > \"$1\"; sleep 60", "pingscope-test", pidFileURL.path]
-            )
+        let task = Task { () -> Bool in
+            do {
+                _ = try await AsyncProcess.run(
+                    executablePath: "/bin/sh",
+                    arguments: ["-c", "echo $$ > \"$1\"; sleep 60", "pingscope-test", pidFileURL.path]
+                )
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
         }
 
         let processID = try await waitForProcessID(in: pidFileURL, timeout: .seconds(5))
         XCTAssertTrue(processIsAlive(processID))
         task.cancel()
-        let result = await task.value
+        let threwCancellation = await task.value
 
-        XCTAssertNotNil(result)
+        XCTAssertTrue(threwCancellation, "cancellation after launch must throw CancellationError, not return a plausible result")
         XCTAssertFalse(processIsAlive(processID), "cancellation must reap the launched process before returning")
+#endif
+    }
+
+    func testCancellationWinsAfterTimeoutWhileOutputDrainIsStillPending() async throws {
+#if os(macOS)
+        let resources = AsyncProcessExecutionResources(maxConcurrentRuns: 1)
+        let readersBlocked = expectation(description: "Both reader workers are held")
+        readersBlocked.expectedFulfillmentCount = 2
+        let workersFinished = XCTestExpectation(description: "Reader workers released")
+        workersFinished.expectedFulfillmentCount = 2
+        let release = DispatchSemaphore(value: 0)
+        let workers = (0..<2).map { _ in
+            Task {
+                await resources.readerWorkerPool.run {
+                    readersBlocked.fulfill()
+                    release.wait()
+                }
+                workersFinished.fulfill()
+            }
+        }
+        addTeardownBlock {
+            release.signal()
+            release.signal()
+            let result = await XCTWaiter.fulfillment(of: [workersFinished], timeout: 5)
+            XCTAssertEqual(result, .completed)
+            workers.forEach { $0.cancel() }
+        }
+        await fulfillment(of: [readersBlocked], timeout: 5)
+        let pidFileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pingscope-timeout-cancel-\(UUID().uuidString).pid")
+        defer { try? FileManager.default.removeItem(at: pidFileURL) }
+        let finished = expectation(description: "Cancelled process result finishes")
+        let task = Task {
+            defer { finished.fulfill() }
+            do {
+                _ = try await AsyncProcess.run(
+                    executablePath: "/usr/bin/perl",
+                    arguments: [
+                        "-e",
+                        "$SIG{TERM} = 'IGNORE'; open(my $fh, '>', $ARGV[0]) or die $!; print $fh $$; close($fh); while (1) { select(undef, undef, undef, 60); }",
+                        pidFileURL.path,
+                    ],
+                    timeout: .seconds(1),
+                    executionResources: resources
+                )
+                XCTFail("a cancelled run must not return a process result")
+            } catch is CancellationError {
+            } catch {
+                XCTFail("cancellation must take precedence over the completed timeout: \(error)")
+            }
+        }
+        defer { task.cancel() }
+        let pid = try await waitForProcessID(in: pidFileURL, timeout: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while processIsAlive(pid), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(processIsAlive(pid), "the timeout must finish process cleanup before cancellation")
+        // Timeout already owns the wait result. Holding both pipe workers
+        // keeps final delivery pending without relying on a cancellation race.
+        task.cancel()
+        release.signal()
+        release.signal()
+        await fulfillment(of: [finished], timeout: 5)
 #endif
     }
 
@@ -233,14 +414,14 @@ final class AsyncProcessTests: XCTestCase {
         XCTAssertEqual(resources.maximumConcurrentReaderOperations, 4)
 
         let entered = DispatchSemaphore(value: 0)
-        let release = AsyncFirstResult<Void>()
+        let release = AsyncTestGate()
         let state = WorkerConcurrencyTestState()
         let activeRuns = (0..<2).map { _ in
             Task {
                 try await resources.withRunPermit {
                     state.begin()
                     entered.signal()
-                    await release.value()
+                    await release.wait()
                     state.end()
                 }
             }
@@ -270,7 +451,7 @@ final class AsyncProcessTests: XCTestCase {
             "a cancelled queued run must never reach Process.run"
         )
 
-        await release.finish(())
+        await release.open()
         for activeRun in activeRuns {
             try await activeRun.value
         }
@@ -330,6 +511,37 @@ final class AsyncProcessTests: XCTestCase {
         })
 
         XCTAssertEqual(signals.processIDs, [42])
+#endif
+    }
+
+    func testRootCleanupRejectsPIDReusedBeforeInitialTreeCapture() {
+#if os(macOS)
+        let original = AsyncProcessInstanceIdentity(processID: 42, startSeconds: 100, startMicroseconds: 200)
+        let replacement = AsyncProcessInstanceIdentity(processID: 42, startSeconds: 101, startMicroseconds: 300)
+        let state = ProcessIdentityTestState(current: original)
+        let lifetime = AsyncProcessLifetimeState()
+        lifetime.markLaunched(processID: 42, identity: original)
+        XCTAssertEqual(lifetime.captureUnreapedProcess(currentIdentity: state.identity)?.identity, original)
+
+        // Foundation can reap the root before its termination callback updates
+        // the lifetime flag. A reused PID must not authorize another tree.
+        state.setCurrent(replacement)
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
+        state.setCurrent(nil)
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
+        state.setCurrent(original)
+        lifetime.markReaped()
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
+#endif
+    }
+
+    func testRootCleanupRequiresIdentityCapturedAtLaunch() {
+#if os(macOS)
+        let identity = AsyncProcessInstanceIdentity(processID: 42, startSeconds: 100, startMicroseconds: 200)
+        let state = ProcessIdentityTestState(current: identity)
+        let lifetime = AsyncProcessLifetimeState()
+        lifetime.markLaunched(processID: 42, identity: nil)
+        XCTAssertNil(lifetime.captureUnreapedProcess(currentIdentity: state.identity))
 #endif
     }
 
@@ -466,7 +678,9 @@ final class AsyncProcessTests: XCTestCase {
                 _ = try await AsyncProcess.run(
                     executablePath: "/usr/bin/perl",
                     arguments: ["-e", script, pidFileURL.path],
-                    timeout: .milliseconds(100)
+                    // Give a cold Perl launch time to fork and publish the PID.
+                    // Both processes sleep for 60 seconds if cleanup fails.
+                    timeout: .seconds(1)
                 )
                 return false
             } catch AsyncProcessError.timedOut {
@@ -489,19 +703,19 @@ final class AsyncProcessTests: XCTestCase {
     }
 
     func testRunDoesNotLaunchProcessWhenTaskIsAlreadyCancelled() async {
-        let gate = AsyncFirstResult<Void>()
+        let gate = AsyncTestGate()
         let launchMarkerURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-already-cancelled-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: launchMarkerURL) }
         let task = Task {
-            await gate.value()
+            await gate.wait()
             return try? await AsyncProcess.run(
                 executablePath: "/usr/bin/touch",
                 arguments: [launchMarkerURL.path]
             )
         }
         task.cancel()
-        await gate.finish(())
+        await gate.open()
 
         let result = await task.value
 
@@ -553,6 +767,7 @@ final class AsyncProcessTests: XCTestCase {
         )
 
         XCTAssertEqual(result.standardOutput.count, 16)
+        XCTAssertTrue(result.outputWasTruncated)
     }
 }
 
@@ -578,6 +793,27 @@ private func processIsAlive(_ processID: pid_t) -> Bool {
 }
 
 private struct AsyncProcessTestTimeout: Error {}
+
+private final class PipeChunkTestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [Data]
+    private var storedReadCount = 0
+    private var storedCloseCount = 0
+
+    init(chunks: [Data]) { self.chunks = chunks }
+
+    var readCount: Int { lock.withLock { storedReadCount } }
+    var closeCount: Int { lock.withLock { storedCloseCount } }
+
+    func read(_ byteCount: Int) -> Data? {
+        lock.withLock {
+            storedReadCount += 1
+            return chunks.isEmpty ? Data() : chunks.removeFirst()
+        }
+    }
+
+    func close() { lock.withLock { storedCloseCount += 1 } }
+}
 
 private final class PipeReaderTestState: @unchecked Sendable {
     private let lock = NSLock()
@@ -711,3 +947,21 @@ private final class PipeReaderPoolTestState: @unchecked Sendable {
     }
 }
 #endif
+
+
+private actor AsyncTestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+}

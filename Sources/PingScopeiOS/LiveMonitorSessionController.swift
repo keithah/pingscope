@@ -46,7 +46,15 @@ public enum PingScopeIOSWidgetCheapPublishGate {
 
 public enum PingScopeIOSRefreshCadence {
     public static let maximumCountdownRefreshInterval: Duration = .seconds(2)
-    public static let inFlightProbePollInterval: Duration = .milliseconds(250)
+    // The next-probe deadline only advances when a probe completes, so while
+    // a probe is in flight this poll runs for its whole duration (up to the
+    // host timeout). 250ms meant a full snapshot fan-out + presentation +
+    // widget-candidate build at 4Hz on the main actor for that entire
+    // window; 1s keeps the UI responsive without the burn.
+    public static let inFlightProbePollInterval: Duration = .seconds(1)
+    /// Keeps the widget/control snapshot heartbeat fresh even when a host's
+    /// probe interval is longer than the widget staleness window.
+    public static let maximumContinuousRefreshInterval: Duration = .seconds(300)
 
     public static func interval(
         nextProbeDeadline: Date,
@@ -57,7 +65,9 @@ public enum PingScopeIOSRefreshCadence {
         let probeAlignedInterval = remainingSeconds > 0
             ? Duration.seconds(remainingSeconds)
             : inFlightProbePollInterval
-        guard duration != .continuous else { return probeAlignedInterval }
+        guard duration != .continuous else {
+            return min(probeAlignedInterval, maximumContinuousRefreshInterval)
+        }
         return min(probeAlignedInterval, maximumCountdownRefreshInterval)
     }
 }
@@ -184,6 +194,33 @@ public actor LiveMonitorSessionController {
         self.currentNextProbeDeadline = now().addingTimeInterval(policy.probeInterval.seconds)
     }
 
+    /// Replaces focused monitoring while sharing the predecessor's pending
+    /// history and destination. Call after stopping the predecessor; accepted
+    /// samples (including a late observer completion) keep their original
+    /// metadata and remain covered by the replacement's flush deadline.
+    public init(
+        replacing predecessor: LiveMonitorSessionController,
+        host: HostConfig,
+        policy: MonitorSessionPolicy = MonitorSessionPolicy(),
+        cadenceInputs: CadenceInputs = .default
+    ) {
+        self.host = BuildFlavor.appStore.normalizedHost(host)
+        self.probeFactory = predecessor.probeFactory
+        self.policy = policy
+        self.backgroundRuntimeLimit = predecessor.backgroundRuntimeLimit
+        self.historyStore = predecessor.historyStore
+        self.historyWriter = predecessor.historyWriter
+        self.clock = predecessor.clock
+        self.now = predecessor.now
+        self.cadenceInputs = cadenceInputs
+        self.historySampleEnricher = predecessor.historySampleEnricher
+        self.measurementObserver = predecessor.measurementObserver
+        self.health = HostHealth(hostID: self.host.id, thresholds: self.host.thresholds)
+        self.series = SampleSeries(hostID: self.host.id)
+        self.currentNextProbeInterval = policy.probeInterval
+        self.currentNextProbeDeadline = predecessor.now().addingTimeInterval(policy.probeInterval.seconds)
+    }
+
     public func start(duration: MonitorSessionDuration) async {
         await start(duration: duration, at: now())
     }
@@ -194,7 +231,12 @@ public actor LiveMonitorSessionController {
 
     public func start(duration: MonitorSessionDuration, at date: Date) async {
         cancelLoop()
+        // Capture before the flush: a stop() landing during it bumps the
+        // generation, and installing afterward would resurrect the session
+        // the user just stopped.
+        let generation = loopGeneration
         await historyWriter?.flushNow()
+        guard generation == loopGeneration else { return }
         let newSession = MonitorSessionState(
             hostID: host.id,
             duration: duration,
@@ -206,7 +248,6 @@ public actor LiveMonitorSessionController {
         series = SampleSeries(hostID: host.id)
         currentNextProbeInterval = policy.probeInterval
         currentNextProbeDeadline = date
-        let generation = loopGeneration
         startProbeLoop(startedAt: date, generation: generation)
     }
 
@@ -218,6 +259,14 @@ public actor LiveMonitorSessionController {
         cancelLoop()
         finish(reason: reason, at: date)
         await historyWriter?.flushNow()
+    }
+
+    /// Drains buffered history without ending or resetting the live session.
+    /// A failed write, deadline, or accepted sample still crossing its observer
+    /// leaves completion unconfirmed so a later call can retry.
+    @discardableResult
+    public func flushHistory() async -> Bool {
+        await historyWriter?.flushNow() ?? true
     }
 
     public func snapshot() -> LiveMonitorSessionSnapshot {
@@ -261,7 +310,10 @@ public actor LiveMonitorSessionController {
               host.hasSameProbeConfiguration(as: updatedHost) else {
             return false
         }
-        host = host.applyingPresentationMetadata(from: updatedHost)
+        // The caller supplies the complete accepted host, so equal fallback
+        // values must also replace older foreign presentation metadata.
+        host = updatedHost
+        host.displayColor = updatedHost.displayColor?.validatedComponents
         return true
     }
 
@@ -275,7 +327,8 @@ public actor LiveMonitorSessionController {
 
     func historyWriterDiagnosticsForTesting() async -> (
         pendingCount: Int,
-        consecutiveFailureCount: Int
+        consecutiveFailureCount: Int,
+        activeForcedFlushWaiterCount: Int
     )? {
         await historyWriter?.diagnosticsForTesting()
     }
@@ -334,6 +387,24 @@ public actor LiveMonitorSessionController {
         idleBackoff: ProbeIdleBackoffTracker
     ) async -> ProbeLoopStep? {
         guard generation == loopGeneration else { return nil }
+        guard host.isEnabled else {
+            finish(reason: .completed, at: self.now())
+            return nil
+        }
+        guard host.hasSupportedMethod else {
+            // Never probe a foreign method with the TCP fallback. Surface the
+            // unsupported reason in the UI and session rather than ending as
+            // a normal timed completion with no explanation.
+            let unsupportedResult = PingResult.failure(
+                hostID: host.id,
+                reason: .unsupportedMethod,
+                timestamp: self.now()
+            ).withHostMetadata(from: host)
+            health.latestResult = unsupportedResult
+            session = session?.updating(with: unsupportedResult)
+            finish(reason: .unsupportedMethod, at: self.now())
+            return nil
+        }
         let now = now()
         if shouldEndForSelectedDuration(at: now) {
             finish(reason: .completed, at: now)
@@ -373,12 +444,20 @@ public actor LiveMonitorSessionController {
     }
 
     private func ingest(_ result: PingResult) async -> (previous: HealthStatus, current: HealthStatus) {
+        // Register synchronously before live acceptance can cross an await.
+        // Focused replacements share this writer and must see the same work.
+        historyWriter?.beginAcceptedIngest()
+        defer { historyWriter?.endAcceptedIngest() }
         let previousStatus = health.status
         health.ingest(result)
         let currentStatus = health.status
         series.append(result)
         session = session?.updating(with: result)
         await measurementObserver(result, previousStatus, currentStatus)
+        // The measurement was already accepted into live health/series
+        // above; preserve it in history even if a stop landed during the
+        // observer (the buffer's delayed flush still persists it). The
+        // generation guard in runProbeLoopStep prevents further probes.
         await historyWriter?.append(historySampleEnricher(result))
         return (previousStatus, currentStatus)
     }
@@ -388,25 +467,57 @@ public actor LiveMonitorSessionController {
     }
 }
 
-private actor LiveHistoryWriteBuffer {
+private final class LiveHistoryAcceptedIngests: @unchecked Sendable {
+    struct Snapshot: Equatable, Sendable {
+        var count = 0
+        var revision: UInt64 = 0
+    }
+
+    private let lock = NSLock()
+    private var value = Snapshot()
+
+    func begin() {
+        lock.withLock {
+            value.count += 1
+            value.revision &+= 1
+        }
+    }
+
+    func end() {
+        lock.withLock { value.count -= 1 }
+    }
+
+    func snapshot() -> Snapshot {
+        lock.withLock { value }
+    }
+}
+
+actor LiveHistoryWriteBuffer {
     private let store: any PingHistoryStore
     private let maxBatchSize: Int
     private let flushDelay: Duration
+    private let flushDeadline: Duration
     private var pending: BoundedBuffer<PingResult>
     private var flushTask: Task<Void, Never>?
+    private var forcedDrain: AsyncFirstResult<Bool>?
     private var consecutiveFailureCount = 0
     private var lastFailureLogAt: Date?
+    private var activeForcedFlushWaiterCount = 0
+    private nonisolated let acceptedIngests = LiveHistoryAcceptedIngests()
+    private var flushWaitObserverForTesting: (@Sendable () async -> Void)?
 
     init(
         store: any PingHistoryStore,
         maxBatchSize: Int = 16,
         maxPendingResults: Int = 512,
-        flushDelay: Duration = .seconds(2)
+        flushDelay: Duration = .seconds(2),
+        flushDeadline: Duration = .seconds(2)
     ) {
         self.store = store
         self.maxBatchSize = max(1, maxBatchSize)
         self.pending = BoundedBuffer(capacity: max(self.maxBatchSize, maxPendingResults))
         self.flushDelay = flushDelay
+        self.flushDeadline = flushDeadline
     }
 
     func append(_ result: PingResult) {
@@ -418,21 +529,77 @@ private actor LiveHistoryWriteBuffer {
         }
     }
 
-    func flushNow() async {
-        await cancelFlushTask()
-        let pendingBeforeFlush = pending.count
-        let completed = await drainAll()
-        if !completed, pendingBeforeFlush > 0 {
-            NSLog("PingScope iOS history forced flush incomplete pending=\(pending.count)")
-        }
+    nonisolated func beginAcceptedIngest() {
+        acceptedIngests.begin()
     }
 
-    func diagnosticsForTesting() -> (pendingCount: Int, consecutiveFailureCount: Int) {
-        (pending.count, consecutiveFailureCount)
+    nonisolated func endAcceptedIngest() {
+        acceptedIngests.end()
+    }
+
+    @discardableResult
+    func flushNow() async -> Bool {
+        let acceptanceBeforeFlush = acceptedIngests.snapshot()
+        // Bound the entire drain (default 2s) so a failing store
+        // (retry backoff up to 8s, or a stuck append) cannot wedge flush
+        // callers. Retain the same drain across deadlines, including any
+        // scheduled write already in flight, so later flushes join it.
+        // Only the completion observer and deadline are cancelled; the
+        // durable write continues and is never duplicated.
+        let completion = startForcedDrain()
+        activeForcedFlushWaiterCount += 1
+        defer { activeForcedFlushWaiterCount -= 1 }
+        // Stop can run from an already-cancelled lifecycle task. Shield the
+        // bounded wait from cancellation while leaving the durable drain
+        // independent of any caller's deadline.
+        let completed = await Task.detached { [flushDeadline, flushWaitObserverForTesting] in
+            let outcome = await TimeoutRace.run(flushDeadline, joinTimeout: .zero) {
+                await flushWaitObserverForTesting?()
+                return try await completion.value()
+            }
+            guard case let .success(drained) = outcome else { return false }
+            return drained
+        }.value
+        let acceptanceAfterFlush = acceptedIngests.snapshot()
+        // A stable, empty acceptance set proves no live sample is still
+        // waiting to enter this writer. Changes during the attempt return
+        // false conservatively, even if that new sample has already landed.
+        let fullyDrained = completed
+            && acceptanceBeforeFlush.count == 0
+            && acceptanceBeforeFlush == acceptanceAfterFlush
+        if !fullyDrained {
+            NSLog("PingScope iOS history forced flush incomplete pending=\(pending.count)")
+        }
+        return fullyDrained
+    }
+
+    private func startForcedDrain() -> AsyncFirstResult<Bool> {
+        if let forcedDrain { return forcedDrain }
+        let completion = AsyncFirstResult<Bool>()
+        forcedDrain = completion
+        let scheduled = flushTask
+        flushTask = nil
+        scheduled?.cancel()
+        Task {
+            await scheduled?.value
+            let completed = await drainAll()
+            forcedDrain = nil
+            if !pending.isEmpty { scheduleDelayedFlush() }
+            await completion.finish(completed)
+        }
+        return completion
+    }
+
+    func diagnosticsForTesting() -> (pendingCount: Int, consecutiveFailureCount: Int, activeForcedFlushWaiterCount: Int) {
+        (pending.count, consecutiveFailureCount, activeForcedFlushWaiterCount)
+    }
+
+    func setFlushWaitObserverForTesting(_ observer: (@Sendable () async -> Void)?) {
+        flushWaitObserverForTesting = observer
     }
 
     private func scheduleDelayedFlush() {
-        guard flushTask == nil else { return }
+        guard flushTask == nil, forcedDrain == nil else { return }
         flushTask = Task { [flushDelay] in
             do {
                 try await Task.sleep(for: flushDelay)
@@ -445,7 +612,7 @@ private actor LiveHistoryWriteBuffer {
     }
 
     private func scheduleImmediateFlush() {
-        guard flushTask == nil else { return }
+        guard flushTask == nil, forcedDrain == nil else { return }
         flushTask = Task {
             guard !Task.isCancelled else { return }
             await flushScheduled()
@@ -508,11 +675,4 @@ private actor LiveHistoryWriteBuffer {
         try? await Task.sleep(for: .milliseconds(Double(milliseconds)))
     }
 
-    private func cancelFlushTask() async {
-        while let task = flushTask {
-            flushTask = nil
-            task.cancel()
-            await task.value
-        }
-    }
 }

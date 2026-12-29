@@ -60,12 +60,55 @@ final class StarlinkHTTP2SessionTests: XCTestCase {
         XCTAssertEqual(received, response)
     }
 
+    func testRemovesPaddingFromEachDataFrameBeforeAssemblingGRPC() async throws {
+        let response = grpcFrame(message: Data("dish status".utf8))
+        var wire = HTTP2Frame(
+            type: .data, flags: 0x08, streamID: 1,
+            payload: Data([2]) + response.prefix(3) + Data([0, 0])
+        ).encoded()
+        wire.append(HTTP2Frame(
+            type: .data, flags: 0x08 | HTTP2FrameFlags.endStream, streamID: 1,
+            payload: Data([0]) + response.dropFirst(3)
+        ).encoded())
+        let server = try XCTUnwrap(ScriptedHTTP2Server(behavior: .respond(wire)))
+        defer { server.shutdown() }
+        let received = try await StarlinkHTTP2Transport().unary(
+            path: "/test", requestFrame: grpcFrame(message: Data()),
+            host: host(port: server.port, timeout: .milliseconds(250))
+        )
+        XCTAssertEqual(received, response)
+    }
+
+    func testInvalidOrTruncatedResponseFailsWithoutWaitingForConnectionClose() async throws {
+        let cases: [(HTTP2Frame, StarlinkStatusFetchError)] = [
+            (.init(type: .rstStream, flags: 0, streamID: 1, payload: Data(count: 4)), .unavailable),
+            (.init(type: .data, flags: 0x08, streamID: 1, payload: Data([2, 0])), .invalidStatus),
+            (.init(type: .data, flags: HTTP2FrameFlags.endStream, streamID: 1, payload: Data([0, 0])), .invalidStatus),
+            (.init(type: .headers, flags: HTTP2FrameFlags.endStream, streamID: 1, payload: Data()), .invalidStatus),
+            (.init(type: .data, flags: 0, streamID: 1, payload: Data([0, 0, 4, 0, 0])), .responseTooLarge)
+        ]
+        for (frame, expected) in cases {
+            let server = try XCTUnwrap(ScriptedHTTP2Server(behavior: .respond(frame.encoded())))
+            defer { server.shutdown() }
+            do {
+                _ = try await StarlinkHTTP2Transport().unary(
+                    path: "/test", requestFrame: grpcFrame(message: Data()),
+                    host: host(port: server.port, timeout: .milliseconds(250))
+                )
+                XCTFail("Expected a response error for \(frame)")
+            } catch let error as StarlinkStatusFetchError {
+                XCTAssertEqual(error, expected, "\(frame)")
+            }
+        }
+    }
+
     func testIgnoresDataFramesForOtherStreams() async throws {
         let message = Data("mine".utf8)
         let response = grpcFrame(message: message)
         var wire = Data()
         // A complete gRPC frame on the wrong stream must not satisfy stream 1.
         wire.append(HTTP2Frame(type: .data, flags: 0, streamID: 3, payload: grpcFrame(message: Data("other".utf8))).encoded())
+        wire.append(HTTP2Frame(type: .rstStream, flags: 0, streamID: 3, payload: Data(count: 4)).encoded())
         wire.append(HTTP2Frame(type: .data, flags: HTTP2FrameFlags.endStream, streamID: 1, payload: response).encoded())
         let server = try XCTUnwrap(ScriptedHTTP2Server(behavior: .respond(wire)))
         defer { server.shutdown() }
@@ -77,6 +120,22 @@ final class StarlinkHTTP2SessionTests: XCTestCase {
         )
 
         XCTAssertEqual(received, response)
+    }
+
+    func testGracefulGoawayAllowsAlreadyAcceptedResponseToFinish() async throws {
+        let response = grpcFrame(message: Data("status".utf8))
+        for lastStream in [UInt32(1), 0x7fff_ffff, 0x8000_0001] {
+            var last = lastStream.bigEndian
+            let payload = withUnsafeBytes(of: &last) { Data($0) } + Data(count: 4)
+            var wire = HTTP2Frame(type: .goaway, flags: 0, streamID: 0, payload: payload).encoded()
+            wire.append(HTTP2Frame(type: .data, flags: HTTP2FrameFlags.endStream, streamID: 1, payload: response).encoded())
+            let server = try XCTUnwrap(ScriptedHTTP2Server(behavior: .respond(wire)))
+            defer { server.shutdown() }
+            let received = try await StarlinkHTTP2Transport().unary(
+                path: "/test", requestFrame: grpcFrame(message: Data()), host: host(port: server.port)
+            )
+            XCTAssertEqual(received, response)
+        }
     }
 
     func testGoawayFrameFailsAsUnavailable() async throws {
@@ -113,11 +172,10 @@ final class StarlinkHTTP2SessionTests: XCTestCase {
     }
 
     func testOversizedResponseFailsAsResponseTooLarge() async throws {
-        // Declares a gRPC payload far beyond the 256KB cap, so the session can
-        // never assemble a complete frame and must bail once the buffered data
-        // crosses the cap instead of growing without bound.
+        // Declare a legal maximum-sized frame. The final DATA chunk crosses
+        // the cap, so only the accumulated-size check can reject it.
         var oversized = Data([0])
-        var declaredLength = UInt32(1_000_000).bigEndian
+        var declaredLength = UInt32(256 * 1024 - 5).bigEndian
         withUnsafeBytes(of: &declaredLength) { oversized.append(contentsOf: $0) }
         var wire = Data()
         var remaining = 300 * 1024
@@ -258,6 +316,13 @@ private final class ScriptedHTTP2Server: @unchecked Sendable {
     private func serve() {
         let client = accept(listenFD, nil, nil)
         guard client >= 0 else { return }
+        // The client can reject an oversized frame before the server finishes
+        // writing. Return EPIPE to writeAll instead of terminating XCTest.
+        var enabled: Int32 = 1
+        guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            close(client)
+            return
+        }
         var buffer = [UInt8](repeating: 0, count: 65_536)
         // Consume the client's request bytes before acting so behaviors are
         // ordered after the request, not racing it.

@@ -148,7 +148,7 @@ public struct NetworkProbe: PingProbe {
         }
 
         let nwParameters: NWParameters = parameters == .tcp ? .tcp : .udp
-        let connection = NWConnection(host: NWEndpoint.Host(host.address), port: nwPort, using: nwParameters)
+        let connection = NWConnection(host: NWEndpoint.Host(HostAddress(host.address).networkHost), port: nwPort, using: nwParameters)
         // Cancellation can be delivered before `connection.start()` runs (the
         // onCancel handler fires immediately, ahead of the operation block, when
         // the task is already cancelled). A never-started connection never emits
@@ -279,11 +279,82 @@ public protocol HTTPSRoundTripFetching: Sendable {
     func fetch(_ request: URLRequest) async throws
 }
 
+public enum HTTPSRoundTripError: Error, Equatable, Sendable {
+    case httpStatus(Int)
+    case nonHTTPResponse
+}
+
+extension HTTPSRoundTripError: LocalizedError {
+    /// The probe records `localizedDescription` as the sample note, so the
+    /// status code adds detail to the generic HTTP error description.
+    public var errorDescription: String? {
+        switch self {
+        case .httpStatus(let code): "HTTP \(code) response"
+        case .nonHTTPResponse: "Non-HTTP response"
+        }
+    }
+}
+
 public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
-    public init() {}
+    private let session: URLSession
+
+    public init() {
+        self.session = Self.session
+    }
+
+    init(session: URLSession) {
+        self.session = session
+    }
+
+    static func makeSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return configuration
+    }
+
+    /// Ephemeral session: no shared cookies/cache (a probed host must not
+    /// set state for other targets), and redirects are refused outright so
+    /// a hostile/broken origin cannot bounce probes at internal URLs.
+    static let session: URLSession = URLSession(
+        configuration: makeSessionConfiguration(),
+        delegate: RedirectRefusingDelegate.shared,
+        delegateQueue: nil
+    )
+
+    class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        static let shared = RedirectRefusingDelegate()
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
 
     public func fetch(_ request: URLRequest) async throws {
-        _ = try await URLSession.shared.data(for: request)
+        let (_, response) = try await session.data(for: request)
+        try Self.validate(response)
+    }
+
+    /// Status classification separated from transport so the health rules
+    /// (2xx-4xx healthy answer, 5xx failed, non-HTTP failed) are testable
+    /// without a live endpoint.
+    static func validate(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw HTTPSRoundTripError.nonHTTPResponse
+        }
+        // Many reachable origins answer a bare HEAD / with 403/404/405;
+        // those still prove the round trip and real latency. Status-blind
+        // success masked outages (500 counted healthy), so 5xx alone counts
+        // as a failed response; 3xx redirects are healthy too.
+        guard http.statusCode < 500 else {
+            throw HTTPSRoundTripError.httpStatus(http.statusCode)
+        }
     }
 }
 
@@ -322,7 +393,7 @@ public struct HTTPSRoundTripProbe: PingProbe {
         guard let port = host.port ?? host.method.defaultPort else { return nil }
         var components = URLComponents()
         components.scheme = "https"
-        components.host = host.address
+        components.host = HostAddress(host.address).urlHost
         components.port = Int(port)
         components.path = "/"
         components.queryItems = [URLQueryItem(name: "pingscope", value: "1")]
@@ -345,65 +416,19 @@ public struct TimeoutProbe: PingProbe {
     }
 
     public func measure(_ host: HostConfig) async -> PingResult {
-        let race = SynchronousFirstResult<PingResult>()
-        let measurementTask = BoundedTaskLifetime {
-            race.finish(await wrapped.measure(host))
+        guard host.hasSupportedMethod else {
+            return .unsupportedMethod(for: host)
         }
-        let timeoutTask = BoundedTaskLifetime {
-            do {
-                try await Task.sleep(for: host.timeout)
-                race.finish(.failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host))
-            } catch {
-                race.finish(.failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host))
-            }
-        }
-
-        let result = await withTaskCancellationHandler {
-            await race.value()
-        } onCancel: {
-            // Claim cancellation before propagating it to either child. A
-            // wrapped probe may synchronously return from its own cancellation
-            // handler, but it must not publish success for a cancelled owner.
-            race.finish(.failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host))
-            measurementTask.task.cancel()
-            timeoutTask.task.cancel()
-        }
-        await BoundedTaskLifetime.cancelAndJoin([measurementTask, timeoutTask])
-        return result
-    }
-}
-
-/// A first-result cell whose winner can be claimed synchronously from a task
-/// cancellation handler. Actor hops are deliberately avoided so cancellation
-/// ordering cannot be inverted by executor scheduling.
-private final class SynchronousFirstResult<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Value?
-    private var continuations: [CheckedContinuation<Value, Never>] = []
-
-    func finish(_ value: Value) {
-        let waiting = lock.withLock { () -> [CheckedContinuation<Value, Never>] in
-            guard result == nil else { return [] }
-            result = value
-            let waiting = continuations
-            continuations.removeAll()
-            return waiting
-        }
-        waiting.forEach { $0.resume(returning: value) }
-    }
-
-    func value() async -> Value {
-        await withCheckedContinuation { continuation in
-            let completed = lock.withLock { () -> Value? in
-                if let result {
-                    return result
-                }
-                continuations.append(continuation)
-                return nil
-            }
-            if let completed {
-                continuation.resume(returning: completed)
-            }
+        // TimeoutRace claims cancellation before signalling the wrapped
+        // probe and bounds cleanup even if the probe ignores cancellation.
+        switch await TimeoutRace.run(host.timeout, operation: { await wrapped.measure(host) }) {
+        case .success(let result):
+            return result
+        case .timeout:
+            return .failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host)
+        case .cancelled, .failure:
+            // PingProbe.measure cannot throw.
+            return .failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host)
         }
     }
 }
@@ -424,12 +449,41 @@ struct BoundedTaskLifetime: Sendable {
         await task.value
     }
 
-    static func cancelAndJoin(_ lifetimes: [BoundedTaskLifetime]) async {
+    /// Cancels everything, then waits at most `timeout` for
+    /// the whole group to finish. A task that ignores cancellation must not
+    /// wedge its caller forever (scheduler stop, timeout-probe return); on
+    /// expiry the stragglers are abandoned — their handles stay alive in the
+    /// detached joiner until they eventually finish — and the abandonment is
+    /// logged instead of blocking silently.
+    static func cancelAndJoin(
+        _ lifetimes: [BoundedTaskLifetime],
+        within timeout: Duration,
+        log: @Sendable (String) -> Void = { _ in },
+        timeoutSleeper: @escaping @Sendable (Duration) async -> Void = { duration in
+            try? await Task.sleep(for: duration)
+        }
+    ) async {
         lifetimes.forEach { $0.task.cancel() }
-        for lifetime in lifetimes {
-            await lifetime.waitForCompletion()
+        guard !lifetimes.isEmpty else { return }
+        let gate = SynchronousFirstResult<Bool>()
+        let timeoutTask = Task.detached { [gate] in
+            await timeoutSleeper(timeout)
+            gate.finish(false)
+        }
+        // Don't leave the sleeper parked for the full timeout after a fast join.
+        gate.onFinish { timeoutTask.cancel() }
+        Task.detached { [gate] in
+            for lifetime in lifetimes {
+                await lifetime.waitForCompletion()
+            }
+            gate.finish(true)
+        }
+        let finished = await gate.value()
+        if !finished, timeout > .zero {
+            log("cancelAndJoin abandoning \(lifetimes.count) task(s) after \(timeout)")
         }
     }
+
 }
 
 public struct StarlinkStatus: Equatable, Sendable {
@@ -553,14 +607,24 @@ public struct ProcessICMPProbe: PingProbe {
         #if APPSTORE || !os(macOS)
         return .failure(hostID: host.id, reason: .icmpUnavailable).withHostMetadata(from: host)
         #else
-        let start = ContinuousClock.now
+        // Clamp the (public-API) timeout so Duration arithmetic and Int
+        // conversion below can never trap on absurd values.
+        let effectiveTimeout = min(max(host.timeout, .milliseconds(250)), .seconds(60))
         do {
             let result = try await AsyncProcess.run(
                 executablePath: "/sbin/ping",
                 // macOS `ping -W` is milliseconds, not seconds.
-                arguments: ["-c", "1", "-W", "\(max(1, Int(host.timeout.milliseconds.rounded())))", "--", host.address],
-                timeout: host.timeout + .seconds(1)
+                arguments: ["-c", "1", "-W", "\(Int(effectiveTimeout.milliseconds.rounded()))", "--", HostAddress(host.address).networkHost],
+                timeout: effectiveTimeout + .seconds(1)
             )
+            if result.outputWasTruncated {
+                // Truncated output cannot be parsed safely as a complete reply.
+                return .failure(
+                    hostID: host.id,
+                    reason: .unknown,
+                    metadata: ProbeMetadata(note: "ICMP output truncated")
+                ).withHostMetadata(from: host)
+            }
             if result.terminationStatus == 0 {
                 let output = String(data: result.standardOutput, encoding: .utf8) ?? ""
                 if let milliseconds = Self.parseRoundTripMilliseconds(from: output) {
@@ -570,15 +634,33 @@ public struct ProcessICMPProbe: PingProbe {
                         metadata: ProbeMetadata(note: "ICMP echo reply")
                     ).withHostMetadata(from: host)
                 }
-                // ping exited 0 but the reply line was unparseable; the process
-                // lifetime is the only (over-)estimate left.
-                return .success(hostID: host.id, latency: start.duration(to: .now)).withHostMetadata(from: host)
+                // ping exited 0 but the reply line was unparseable (locale or
+                // format drift): report unknown rather than faking a latency
+                // from the process lifetime (fork/exec + DNS included).
+                return .failure(
+                    hostID: host.id,
+                    reason: .unknown,
+                    metadata: ProbeMetadata(note: "ICMP reply unparseable")
+                ).withHostMetadata(from: host)
             }
-            return .failure(hostID: host.id, reason: .unknown).withHostMetadata(from: host)
+            return .failure(
+                hostID: host.id,
+                reason: Self.failureReason(forTerminationStatus: result.terminationStatus)
+            ).withHostMetadata(from: host)
+        } catch is CancellationError {
+            return .failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host)
+        } catch AsyncProcessError.timedOut {
+            return .failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host)
         } catch {
             return .failure(hostID: host.id, reason: .icmpUnavailable).withHostMetadata(from: host)
         }
         #endif
+    }
+
+    /// macOS `ping` exits with status 2 when no echo reply arrives (`-W`
+    /// elapsed); other non-zero statuses indicate an execution or argument error.
+    static func failureReason(forTerminationStatus status: Int32) -> FailureReason {
+        status == 2 ? .timeout : .unknown
     }
 
     /// Extracts the reply RTT from `ping` stdout (`... time=12.345 ms`).
@@ -626,6 +708,12 @@ private extension NWError {
 
 private extension Error {
     var failureReason: FailureReason {
+        if let httpsError = self as? HTTPSRoundTripError {
+            switch httpsError {
+            case .httpStatus: return .httpError
+            case .nonHTTPResponse: return .nonHTTPResponse
+            }
+        }
         if let urlError = self as? URLError {
             switch urlError.code {
             case .timedOut:

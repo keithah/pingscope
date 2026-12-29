@@ -61,16 +61,12 @@ public struct HistoryMapFileLifecycle {
         hostName: String,
         write: (URL) throws -> Void
     ) throws -> HistorySharePayload {
-        try fileManager.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
-        let destination = temporaryDirectory.appendingPathComponent(
-            "pingscope-\(slug(hostName))-map-\(UUID().uuidString).png",
-            isDirectory: false
-        )
+        let destination = try prepareDestination(hostName: hostName)
         do {
             try write(destination)
             return HistorySharePayload(files: [destination])
         } catch {
-            try? fileManager.removeItem(at: destination)
+            removeFailedDestination(destination)
             throw error
         }
     }
@@ -79,26 +75,25 @@ public struct HistoryMapFileLifecycle {
         hostName: String,
         write: @escaping @Sendable (URL) async throws -> Void
     ) async throws -> HistorySharePayload {
-        try fileManager.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
-        let destination = temporaryDirectory.appendingPathComponent(
-            "pingscope-\(slug(hostName))-map-\(UUID().uuidString).png",
-            isDirectory: false
-        )
+        let destination = try prepareDestination(hostName: hostName)
         do {
             try await write(destination)
             return HistorySharePayload(files: [destination])
         } catch {
-            try? fileManager.removeItem(at: destination)
+            removeFailedDestination(destination)
             throw error
         }
     }
 
-    private func slug(_ value: String) -> String {
-        let slug = value.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }
-            .reduce(into: "") { result, character in
-                if character != "-" || result.last != "-" { result.append(character) }
-            }
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return slug.isEmpty ? "history" : slug
+    private func prepareDestination(hostName: String) throws -> URL {
+        try fileManager.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+        return temporaryDirectory.appendingPathComponent(
+            "pingscope-\(HistoryExportSlug.slug(hostName))-map-\(UUID().uuidString).png",
+            isDirectory: false
+        )
+    }
+
+    private func removeFailedDestination(_ destination: URL) {
+        try? fileManager.removeItem(at: destination)
     }
 }

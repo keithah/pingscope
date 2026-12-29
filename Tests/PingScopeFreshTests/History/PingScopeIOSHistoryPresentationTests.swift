@@ -110,6 +110,53 @@ final class PingScopeIOSHistoryPresentationTests: XCTestCase {
         XCTAssertEqual(session.status, .down)
     }
 
+    func testSessionAndNetworkSparklinesPreserveRecordedEndpointsAndInteriorEvents() throws {
+        for includesFailures in [false, true] {
+            let samples = (0..<1_200).map { index -> PingResult in
+                switch index % 60 {
+                case 1: success(at: Double(index), latency: 1)
+                case 2: success(at: Double(index), latency: 900)
+                case 3 where includesFailures: failure(at: Double(index))
+                default: success(at: Double(index), latency: 50)
+                }
+            }
+            let session = try XCTUnwrap(HistorySession.sessionize(samples, sparklineLimit: 60).first)
+            let card = try XCTUnwrap(HistoryNetworkPresentation(samples: samples).cards.first)
+
+            for (path, sparkline) in [("session", session.sparklineSamples), ("network", card.sparklineSamples)] {
+                XCTAssertEqual(sparkline.first?.id, samples.first?.id, "\(path) must start at the recorded boundary")
+                XCTAssertEqual(sparkline.last?.id, samples.last?.id, "\(path) must reach the newest recorded sample")
+                XCTAssertLessThanOrEqual(sparkline.count, 60, path)
+                XCTAssertEqual(Set(sparkline.map(\.id)).count, sparkline.count, path)
+                XCTAssertEqual(sparkline.map(\.timestamp), sparkline.map(\.timestamp).sorted(), path)
+                XCTAssertTrue(sparkline.contains { $0.latency?.milliseconds == 1 }, path)
+                XCTAssertTrue(sparkline.contains { $0.latency?.milliseconds == 900 }, path)
+                XCTAssertEqual(sparkline.contains { !$0.isSuccess }, includesFailures, path)
+            }
+        }
+    }
+
+    func testSparklineEndpointReservationHonorsSmallAndRemainderLimits() throws {
+        var samples = (0..<100).map { success(at: Double($0), latency: 50) }
+        samples[1] = success(at: 1, latency: 1)
+        samples[2] = success(at: 2, latency: 900)
+        samples[3] = failure(at: 3)
+        for limit in 0...8 {
+            let session = try XCTUnwrap(HistorySession.sessionize(samples, sparklineLimit: limit).first)
+            let sparkline = session.sparklineSamples
+            XCTAssertLessThanOrEqual(sparkline.count, limit, "limit \(limit)")
+            XCTAssertEqual(Set(sparkline.map(\.id)).count, sparkline.count, "limit \(limit)")
+            if limit == 0 {
+                XCTAssertTrue(sparkline.isEmpty)
+            } else {
+                XCTAssertEqual(sparkline.first?.id, samples.first?.id, "limit \(limit)")
+                if limit >= 2 {
+                    XCTAssertEqual(sparkline.last?.id, samples.last?.id, "limit \(limit)")
+                }
+            }
+        }
+    }
+
     func testHistorySessionIdentityComesFromFirstChronologicalSample() throws {
         let firstID = UUID(uuidString: "10000000-0000-0000-0000-000000000001")!
         let first = PingResult(
@@ -313,6 +360,118 @@ final class PingScopeIOSHistoryPresentationTests: XCTestCase {
 
         XCTAssertEqual(graph.averageLineSegments.map(\.count), [1, 1])
         XCTAssertEqual(graph.failureMarkers.count, 1)
+    }
+
+    func testSparklineSamplerKeepsRequestedResolutionAndFailureExtremes() {
+        let successes = (0..<60).map { index in
+            success(at: Double(index), latency: Double(index % 7 + 1))
+        }
+        let downsampled = minMaxBoundedSamples(successes, limit: 20)
+        XCTAssertEqual(downsampled.count, 20, "all-success buckets must not waste a third of the requested points")
+        XCTAssertEqual(downsampled.map(\.timestamp), downsampled.map(\.timestamp).sorted())
+        XCTAssertEqual(Set(downsampled.map(\.id)).count, downsampled.count)
+        XCTAssertEqual(downsampled.map(\.latency).compactMap { $0?.milliseconds }.min(), 1)
+        XCTAssertEqual(downsampled.map(\.latency).compactMap { $0?.milliseconds }.max(), 7)
+
+        let failureSample = failure(at: 35)
+        var mixed = successes
+        mixed[35] = failureSample
+        let mixedDownsampled = minMaxBoundedSamples(mixed, limit: 20)
+        XCTAssertLessThanOrEqual(mixedDownsampled.count, 20)
+        XCTAssertTrue(mixedDownsampled.contains { $0.id == failureSample.id }, "a failure pick must survive downsampling")
+
+        // Repeated failure/success/failure... pattern: every bucket needs
+        // three picks, so scaling must keep ~limit points instead of
+        // collapsing the bucket count to one.
+        var repeated: [PingResult] = []
+        for index in 0..<600 {
+            switch index % 3 {
+            case 0:
+                repeated.append(failure(at: Double(index)))
+            case 1:
+                repeated.append(success(at: Double(index), latency: 10))
+            default:
+                repeated.append(success(at: Double(index), latency: 100))
+            }
+        }
+        let repeatedDownsampled = minMaxBoundedSamples(repeated, limit: 60)
+        XCTAssertLessThanOrEqual(repeatedDownsampled.count, 60)
+        XCTAssertGreaterThanOrEqual(repeatedDownsampled.count, 50)
+        XCTAssertGreaterThanOrEqual(repeatedDownsampled.filter { !$0.isSuccess }.count, 10)
+    }
+
+    func testSparklineSamplerPreservesFirstAndLastSamplesWithinLimit() {
+        let samples = (0..<3_600).map { index in
+            success(at: Double(index), latency: Double(index % 11 + 1))
+        }
+
+        let downsampled = minMaxBoundedSamples(samples, limit: 60)
+
+        XCTAssertLessThanOrEqual(downsampled.count, 60)
+        XCTAssertEqual(downsampled.first?.id, samples.first?.id)
+        XCTAssertEqual(downsampled.last?.id, samples.last?.id)
+        XCTAssertEqual(downsampled.map(\.timestamp), downsampled.map(\.timestamp).sorted())
+    }
+
+    func testTwoBucketChartKeeps150SecondCadenceConnectedLikeSessionization() {
+        let samples = [success(at: 0, latency: 20), success(at: 150, latency: 20)]
+        let graph = PingScopeIOSHistoryGraphPresentation(
+            reduction: HistoryChartReduction(samples: samples, maximumBucketCount: 2)
+        )
+
+        XCTAssertEqual(HistorySession.sessionize(samples).count, 1)
+        XCTAssertEqual(graph.averageLineSegments.map(\.count), [2])
+    }
+
+    func testHistoryGraphPresentationKeepsContinuousSlowerCadenceBucketsConnected() {
+        // 800 one-second samples followed by 200 five-second samples, reduced
+        // to 10 buckets of 100. The slower buckets span ~495s (over the 300s
+        // gap threshold) but contain no internal pause: every sample gap is
+        // 5s, so the line must stay one connected segment.
+        var samples = (0..<800).map { success(at: Double($0), latency: 20) }
+        samples += (0..<200).map { success(at: 800 + Double($0) * 5, latency: 20) }
+        let graph = PingScopeIOSHistoryGraphPresentation(
+            reduction: HistoryChartReduction(samples: samples, maximumBucketCount: 10)
+        )
+
+        XCTAssertEqual(graph.averageLineSegments.map(\.count), [10])
+        XCTAssertEqual(graph.extremaBandSegments.map(\.count), [10])
+    }
+
+    func testHistoryGraphPresentationUsesLowerMedianForOutlierPauseThreshold() {
+        let samples = [
+            success(at: 0, latency: 20),
+            success(at: 1, latency: 20),
+            success(at: 3_600, latency: 20),
+        ]
+        let graph = PingScopeIOSHistoryGraphPresentation(
+            reduction: HistoryChartReduction(samples: samples, maximumBucketCount: 3)
+        )
+
+        XCTAssertEqual(HistorySession.sessionize(samples).count, 2)
+        XCTAssertEqual(graph.averageLineSegments.map(\.count), [2, 1])
+    }
+
+    func testHistoryGraphPresentationBreaksLineForPauseInsideDownsampledBucket() {
+        // 20 samples in 10 buckets (2 per bucket): a 15-minute pause falls
+        // between the two samples of bucket 5. The pause is inside a bucket,
+        // so the inter-bucket gap check alone would draw straight through it.
+        let times: [TimeInterval] = [
+            0, 10, 20, 30, 40, 50, 60, 70, 80, 90,
+            100, 1_000,
+            1_010, 1_020, 1_030, 1_040, 1_050, 1_060, 1_070, 1_080,
+        ]
+        let samples = times.map { success(at: $0, latency: 20) }
+        let reduction = HistoryChartReduction(samples: samples, maximumBucketCount: 10)
+        let graph = PingScopeIOSHistoryGraphPresentation(reduction: reduction)
+
+        XCTAssertEqual(graph.averageLineSegments.map(\.count), [5, 1, 4])
+        XCTAssertEqual(graph.extremaBandSegments.map(\.count), [5, 1, 4])
+        XCTAssertEqual(
+            graph.averageLineSegments.flatMap { $0 }.count,
+            10,
+            "the gap-spanning bucket's own value must stay in the graph"
+        )
     }
 
     func testHistorySessionStatusUsesInjectedHostThresholds() throws {

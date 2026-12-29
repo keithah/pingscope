@@ -12,6 +12,7 @@ final class HistoryLocationService {
     private var controller: HistoryLocationController?
     private var stateMachine: PingScopeIOSHistoryLocationStateMachine
     private var activationTask: Task<Void, Never>?
+    private var fixRefreshTask: Task<Void, Never>?
     private var keepAliveEnabled = false
     private var taggingEnabled = false
     private var monitoringActive = false
@@ -25,16 +26,27 @@ final class HistoryLocationService {
         handle(.authorizationChanged(authorization))
     }
 
+    deinit {
+        activationTask?.cancel()
+        fixRefreshTask?.cancel()
+    }
+
     func activate() {
         guard activationTask == nil, controller == nil else { return }
         activationTask = Task { [weak self] in
             // Core Location may synchronously wait on locationd here. Keep that
             // XPC wait off the main actor so scene creation cannot hit the watchdog.
             let status = await Task.detached {
-                CLLocationManager.authorizationStatus()
+                // This manager only reads the initial status. The controller
+                // owns the main-thread manager that receives delegate events.
+                CLLocationManager().authorizationStatus
             }.value
-            guard !Task.isCancelled else { return }
-            self?.applyDiscoveredAuthorization(status)
+            guard let self else { return }
+            activationTask = nil
+            // An explicit permission request may have installed a controller
+            // while discovery was pending. Its delegate owns subsequent updates.
+            guard !Task.isCancelled, controller == nil else { return }
+            applyDiscoveredAuthorization(status)
         }
     }
 
@@ -109,17 +121,52 @@ final class HistoryLocationService {
     private func handle(_ event: PingScopeIOSHistoryLocationEvent) {
         let previousAuthorization = authorization
         let commands = stateMachine.handle(event)
+        // An empty freshness tick changes no policy or authorization.
+        // Avoid republishing the same tagging and status state every minute.
+        if case .refreshFixIfNeeded = event, commands.isEmpty {
+            return
+        }
         let authorization = stateMachine.authorization
         self.authorization = authorization
         snapshotStore.updateTagging(
             enabled: taggingEnabled,
             authorized: authorization == .whenInUse || authorization == .always
         )
-        controller?.perform(commands)
+        let updatesActive = stateMachine.policy.updatesActive
+        controller?.perform(commands, clearsFixOnStop: !updatesActive)
+        snapshotStore.updateLocationUpdatesActive(updatesActive)
+        updateFixRefreshTask()
         onStatusChange?(statusText())
         if authorization != previousAuthorization {
             onAuthorizationChange?(authorization)
         }
+    }
+
+    private func updateFixRefreshTask() {
+        guard stateMachine.policy.updatesActive,
+              stateMachine.policy.accuracy == .tagging else {
+            fixRefreshTask?.cancel()
+            fixRefreshTask = nil
+            return
+        }
+        guard fixRefreshTask == nil else { return }
+        fixRefreshTask = Task { [weak self] in
+            // This checks cached age, not GPS, once per minute. The state
+            // machine bounds reacquisition and leaves stale fixes excluded.
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.refreshFixIfNeeded()
+            }
+        }
+    }
+
+    private func refreshFixIfNeeded() {
+        handle(.refreshFixIfNeeded(lastFixAt: snapshotStore.snapshot().fixTimestamp, now: Date()))
     }
 }
 
@@ -132,6 +179,8 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
 
     private let manager = CLLocationManager()
     private let snapshotStore: PingScopeIOSHistoryLocationSnapshotStore
+    private var configuredDistanceFilter: CLLocationDistance = kCLDistanceFilterNone
+    private var restoreDistanceFilterAfterFreshFix = false
 
     init(snapshotStore: PingScopeIOSHistoryLocationSnapshotStore) {
         self.snapshotStore = snapshotStore
@@ -152,7 +201,8 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
         }
     }
 
-    func perform(_ commands: [PingScopeIOSHistoryLocationCommand]) {
+    func perform(_ commands: [PingScopeIOSHistoryLocationCommand], clearsFixOnStop: Bool) {
+        var endedUpdatesSession = false
         for command in commands {
             switch command {
             case .requestWhenInUseAuthorization:
@@ -163,26 +213,62 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
                 switch accuracy {
                 case .tagging:
                     manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-                    manager.distanceFilter = 50
+                    applyConfiguredDistanceFilter(50)
                 case .keepAlive:
                     manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-                    manager.distanceFilter = 1_000
+                    applyConfiguredDistanceFilter(1_000)
                 }
             case let .setBackgroundUpdates(isEnabled):
                 manager.allowsBackgroundLocationUpdates = isEnabled
                 manager.showsBackgroundLocationIndicator = isEnabled
             case .startUpdatingLocation:
+                // Refreshes retain the last fix, but only a new callback may
+                // restore distance filtering after the restart.
+                snapshotStore.markLocationUpdatesSessionStarted(Date())
+                prepareFreshFix()
                 isRunning = true
                 manager.startUpdatingLocation()
             case .startMonitoringSignificantLocationChanges:
+                let startsNewSession = snapshotStore.currentLocationUpdatesSessionStarted() == nil || endedUpdatesSession
+                if startsNewSession {
+                    snapshotStore.markLocationUpdatesSessionStarted(Date())
+                    prepareFreshFix()
+                }
                 isRunning = true
                 manager.startMonitoringSignificantLocationChanges()
             case .stopUpdatingLocation:
                 isRunning = false
                 manager.stopUpdatingLocation()
                 manager.stopMonitoringSignificantLocationChanges()
+                if clearsFixOnStop {
+                    // A fix from a stopped stream may be from another place by
+                    // the next session; drop it so it cannot tag new samples.
+                    // Accuracy reconfiguration stops+restarts while updates
+                    // remain active and keeps the last confirmed fix.
+                    snapshotStore.endLocationUpdatesSession()
+                    restoreDistanceFilterAfterFreshFix = false
+                    manager.distanceFilter = configuredDistanceFilter
+                    endedUpdatesSession = true
+                }
             }
         }
+    }
+
+    private func applyConfiguredDistanceFilter(_ distance: CLLocationDistance) {
+        configuredDistanceFilter = distance
+        // While a new session is waiting for its first fix, keep the manager
+        // at kCLDistanceFilterNone; the restore path applies this configured
+        // value once that fix arrives.
+        if !restoreDistanceFilterAfterFreshFix {
+            manager.distanceFilter = distance
+        }
+    }
+
+    private func prepareFreshFix() {
+        // A stationary device may not cross the distance threshold. Keep
+        // waiting for a valid fix even if another refresh restarts the stream.
+        manager.distanceFilter = kCLDistanceFilterNone
+        restoreDistanceFilterAfterFreshFix = configuredDistanceFilter != kCLDistanceFilterNone
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -195,25 +281,40 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        let candidates = locations.map { location in
+        guard let sessionStart = snapshotStore.currentLocationUpdatesSessionStarted() else { return }
+        let rawCandidates = locations.map { location in
             PingScopeIOSHistoryLocationFixCandidate(
                 latitude: location.coordinate.latitude,
                 longitude: location.coordinate.longitude,
-                horizontalAccuracy: location.horizontalAccuracy
+                horizontalAccuracy: location.horizontalAccuracy,
+                timestamp: location.timestamp
             )
         }
-        let previous = snapshotStore.snapshot().fix
-        let fix = PingScopeIOSHistoryLocationFixReducer.latestValidFix(
-            from: candidates,
-            preserving: previous
-        )
-        snapshotStore.updateFix(fix)
+        guard snapshotStore.acceptLocationCandidates(rawCandidates, sessionStartedAt: sessionStart) else { return }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.restoreDistanceFilterAfterFreshFix,
+                  self.snapshotStore.currentLocationUpdatesSessionStarted() == sessionStart else {
+                return
+            }
+            self.restoreDistanceFilterAfterFreshFix = false
+            self.manager.distanceFilter = self.configuredDistanceFilter
+        }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         let message = error.localizedDescription
+        let transient = (error as? CLError)?.code == .locationUnknown
+        let errorRevision = snapshotStore.currentFixUpdateRevision()
         Task { @MainActor [weak self] in
-            self?.onError?("Location keep alive error: \(message)")
+            guard let self else { return }
+            // Compare delivery revisions, not CoreLocation measurement times:
+            // a valid fix delivered after this error callback must survive it.
+            if self.snapshotStore.recordLocationFailure(ifRevision: errorRevision, transient: transient),
+               self.isRunning, !self.restoreDistanceFilterAfterFreshFix {
+                self.prepareFreshFix()
+            }
+            self.onError?("Location keep alive error: \(message)")
         }
     }
 }

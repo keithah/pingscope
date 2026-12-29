@@ -66,7 +66,7 @@ final class AsyncPrimitiveTests: XCTestCase {
         _ = try? await second.value
     }
 
-    func testAsyncFirstResultResumesAllWaitersAndIgnoresLaterFinishes() async {
+    func testAsyncFirstResultResumesAllWaitersAndIgnoresLaterFinishes() async throws {
         let firstResult = AsyncFirstResult<Int>()
         async let firstValue = firstResult.value()
         async let secondValue = firstResult.value()
@@ -74,8 +74,41 @@ final class AsyncPrimitiveTests: XCTestCase {
         await firstResult.finish(7)
         await firstResult.finish(9)
 
-        let values = await [firstValue, secondValue, firstResult.value()]
+        let values = try await [firstValue, secondValue, firstResult.value()]
         XCTAssertEqual(values, [7, 7, 7])
+    }
+
+    func testAsyncFirstResultCancelledWaiterThrowsInsteadOfSuspending() async {
+        let firstResult = AsyncFirstResult<Int>()
+        let cancelled = expectation(description: "Registered waiter observes cancellation")
+        let finished = expectation(description: "Waiter finishes after cleanup")
+        let waiter = Task {
+            defer { finished.fulfill() }
+            do {
+                _ = try await firstResult.value()
+                XCTFail("Expected CancellationError")
+            } catch is CancellationError {
+                cancelled.fulfill()
+            } catch {
+                XCTFail("Expected CancellationError, got \(error)")
+            }
+        }
+        defer { waiter.cancel() }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(1))
+        while await firstResult.pendingWaiterCount == 0, clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let registeredWaiters = await firstResult.pendingWaiterCount
+        XCTAssertEqual(registeredWaiters, 1, "Cancellation must target a suspended, registered waiter")
+        waiter.cancel()
+        await fulfillment(of: [cancelled], timeout: 1)
+
+        // A broken cancellation handler must fail the observation without
+        // leaving the test's continuation or task suspended indefinitely.
+        await firstResult.finish(0)
+        await fulfillment(of: [finished], timeout: 1)
     }
 }
 

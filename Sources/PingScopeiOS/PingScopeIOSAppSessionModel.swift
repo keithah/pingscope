@@ -57,6 +57,41 @@ public final class PingScopeIOSAppSessionModel {
         self.coordinator = coordinator
     }
 
+    /// Editing a disabled peer must not redirect a running focused session.
+    public static func selectionAfterSave(
+        _ host: HostConfig, scope: PingScopeIOSHostScope, currentHostID: UUID
+    ) -> UUID {
+        scope == .focused && host.isEnabled ? host.id : currentHostID
+    }
+
+    /// Resolve against the current list after the outgoing controller stops.
+    public static func pendingSelection(
+        requestedID: UUID, previousID: UUID, in hosts: [HostConfig]
+    ) -> HostConfig? {
+        hosts.first { $0.id == requestedID } ?? hosts.first { $0.id == previousID } ?? hosts.first
+    }
+
+    public static func selectionAfterDeletion(
+        in hosts: [HostConfig], currentHostID: UUID, pendingHostID: UUID? = nil
+    ) -> UUID? {
+        if let pendingHostID, hosts.contains(where: { $0.id == pendingHostID }) { return pendingHostID }
+        return hosts.contains { $0.id == currentHostID } ? currentHostID : hosts.first?.id
+    }
+
+    public static func canReuseFocusedActivity(
+        previous: HostConfig, requested: HostConfig, pendingHosts: [HostConfig]?
+    ) -> Bool {
+        let target: HostConfig
+        if let pendingHosts {
+            guard let current = pendingHosts.first(where: { $0.id == requested.id }) else { return false }
+            target = current
+        } else {
+            target = requested
+        }
+        return previous.id == target.id && previous.displayName == target.displayName
+            && previous.hasSameProbeConfiguration(as: target)
+    }
+
     /// Decides the persisted host-list mutation for a gateway detection while
     /// retaining the saved host identity, settings, order, and selection.
     public func gatewayHostUpdate(
@@ -291,6 +326,7 @@ public final class PingScopeIOSAppSessionModel {
         newFocusedHostID: UUID,
         hasLiveActivity: Bool,
         prepareScopeSwitch: @MainActor () async -> Bool,
+        canReuseActivity: @MainActor () -> Bool = { true },
         endActivity: @MainActor () async -> Void,
         completeScopeSwitch: @MainActor () async -> Bool,
         resumeActivity: @MainActor () async -> Void
@@ -303,7 +339,9 @@ public final class PingScopeIOSAppSessionModel {
             newFocusedHostID: newFocusedHostID
         )
         guard await prepareScopeSwitch() else { return false }
-        if decision != .update, hasLiveActivity {
+        // A same-host request can become a fallback during preparation.
+        // ActivityKit binds the host identity to immutable attributes.
+        if hasLiveActivity, decision != .update || !canReuseActivity() {
             await endActivity()
         }
         guard await completeScopeSwitch() else { return false }

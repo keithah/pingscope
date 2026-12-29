@@ -39,30 +39,35 @@ public struct NetworkPerspectiveDiagnosis: Equatable, Sendable {
         public var healthyCount: Int
         public var degradedCount: Int
         public var downCount: Int
+        public var serviceErrorCount: Int
 
         public init(
             tier: NetworkTier,
             totalCount: Int,
             healthyCount: Int,
             degradedCount: Int,
-            downCount: Int
+            downCount: Int,
+            serviceErrorCount: Int = 0
         ) {
             self.tier = tier
             self.totalCount = totalCount
             self.healthyCount = healthyCount
             self.degradedCount = degradedCount
             self.downCount = downCount
+            self.serviceErrorCount = serviceErrorCount
         }
 
         public var status: HealthStatus {
             if downCount > 0 { return .down }
-            if degradedCount > 0 { return .degraded }
+            if degradedCount > 0 || serviceErrorCount > 0 { return .degraded }
             if healthyCount > 0 { return .healthy }
             return .noData
         }
 
         public var summary: String {
-            "\(healthyCount) ok, \(degradedCount) slow, \(downCount) down"
+            let counts = "\(healthyCount) ok, \(degradedCount) slow, \(downCount) down"
+            guard serviceErrorCount > 0 else { return counts }
+            return counts + ", \(serviceErrorCount) service error\(serviceErrorCount == 1 ? "" : "s")"
         }
     }
 
@@ -123,6 +128,7 @@ public struct NetworkPerspectiveDiagnoser: Sendable {
         var down: [ObservedHost]
         var degraded: [ObservedHost]
         var healthy: [ObservedHost]
+        var serviceErrorCount = 0
         var downRatio: Double
         var degradedRatio: Double
 
@@ -136,6 +142,16 @@ public struct NetworkPerspectiveDiagnoser: Sendable {
             degraded.reserveCapacity(observed.count)
             healthy.reserveCapacity(observed.count)
             for host in observed {
+                // HTTP 5xx responses prove the network path is reachable;
+                // they are service failures, not connectivity-path failures.
+                // Exclude HTTP 5xx and non-HTTP responses at any status
+                // (.degraded before the down threshold as well as .down); they
+                // prove the network path is reachable.
+                let failureReason = host.health.latestResult?.failureReason
+                if failureReason == .httpError || failureReason == .nonHTTPResponse {
+                    serviceErrorCount += 1
+                    continue
+                }
                 switch host.health.status {
                 case .down:
                     down.append(host)
@@ -237,16 +253,18 @@ public struct NetworkPerspectiveDiagnoser: Sendable {
         if downSummaries.isEmpty {
             let degradedSummaries = summaries.filter(\.hasDegraded)
             if degradedSummaries.isEmpty {
-                let healthyCount = observed.reduce(0) { count, host in
-                    count + (host.health.status == .healthy ? 1 : 0)
-                }
+                let serviceErrors = summaries.reduce(0) { $0 + $1.serviceErrorCount }
+                let reachable = summaries.reduce(serviceErrors) { $0 + $1.healthy.count }
+                let evidence = serviceErrors == 0
+                    ? "\(reachable)/\(observed.count) monitored hosts healthy"
+                    : "\(reachable)/\(observed.count) hosts reachable, \(serviceErrors) service error\(serviceErrors == 1 ? "" : "s")"
                 return NetworkPerspectiveDiagnosis(
                     scope: .allReachable,
                     title: "Everything reachable",
-                    detail: "\(healthyCount) monitored host\(healthyCount == 1 ? "" : "s") responding.",
+                    detail: "\(reachable) monitored host\(reachable == 1 ? "" : "s") responding.",
                     verdict: .allReachable,
                     confidence: .high,
-                    evidenceNote: "\(healthyCount)/\(observed.count) monitored hosts healthy",
+                    evidenceNote: evidence,
                     tierEvidence: tierEvidence
                 )
             }
@@ -390,7 +408,8 @@ public struct NetworkPerspectiveDiagnoser: Sendable {
                 totalCount: summary.observed.count,
                 healthyCount: summary.healthy.count,
                 degradedCount: summary.degraded.count,
-                downCount: summary.down.count
+                downCount: summary.down.count,
+                serviceErrorCount: summary.serviceErrorCount
             )
         }
     }

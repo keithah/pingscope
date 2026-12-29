@@ -26,10 +26,11 @@ struct AllHostStatusRow: View {
                 Text(summary.name)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                Text(summary.endpoint)
+                Text.endpointCaption(summary.endpoint, underliningAddress: hostAddress)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .copyableAddress(hostAddress, label: summary.endpoint)
             }
             Spacer(minLength: 8)
             LatencySparkline(graphData: graphData, color: sparklineColor)
@@ -49,6 +50,10 @@ struct AllHostStatusRow: View {
         .accessibilityLabel(summary.accessibilityLabel)
         .help(summary.accessibilityLabel)
     }
+
+    // Formatted endpoints can include a port or an IPv6 literal. Disabled
+    // hosts have no graph series but still carry the original address.
+    var hostAddress: String { graphSeries?.host.address ?? summary.address }
 
     private var sparklineColor: Color {
         identityColor

@@ -3,7 +3,6 @@ import SwiftUI
 
 struct OverlayView: View {
     @ObservedObject var viewModel: OverlayPresentationViewModel
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         let presentation = viewModel.presentation
@@ -16,30 +15,8 @@ struct OverlayView: View {
             }
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .contextMenu {
-            Button(presentation.compactMode ? "Expanded Overlay" : "Compact Overlay") {
-                AppDelegate.shared?.toggleOverlayCompactMode()
-            }
-            if presentation.hostOptions.count > 1 {
-                Button(presentation.showsAllHosts ? "Show Primary Host" : "Show All Hosts") {
-                    viewModel.toggleAllHosts()
-                }
-                Button(presentation.showsLegend ? "Hide Legend" : "Show Legend") {
-                    viewModel.toggleLegend()
-                }
-                .disabled(!presentation.showsAllHosts)
-            }
-            Button("Open Popover") {
-                viewModel.openDetails()
-            }
-            Button("Settings...") {
-                AppDelegate.shared?.openSettings()
-            }
-            Divider()
-            Button("Close Overlay") {
-                AppDelegate.shared?.hideOverlay()
-            }
-        }
+        // OverlayContainerView routes pointer and keyboard context-menu
+        // requests through the single AppKit menu for this window.
     }
 
     private var signalExpanded: some View {
@@ -80,24 +57,55 @@ struct OverlayView: View {
             }
     }
 
-    private var ringCompact: some View {
+    @ViewBuilder
+    private func focusedRingReading(size: CGFloat) -> some View {
         let presentation = viewModel.presentation
-        return HStack(spacing: 10) {
-            PulseHealthRing(progress: ringProgress, color: focusedRingColor, lineWidth: 6)
-                .frame(width: 58, height: 58)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(latencyNumberText)
-                        .font(.system(size: 24, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(focusedRingColor)
+        if !presentation.showsAllHosts {
+            Text(presentation.menuBarState.text)
+                .font(.system(size: size, weight: .semibold, design: .monospaced))
+                .foregroundStyle(focusedRingColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+                .padding(.horizontal, 7)
+        }
+    }
+
+    @ViewBuilder
+    private func ringLabels(compact: Bool) -> some View {
+        let presentation = viewModel.presentation
+        if presentation.showsAllHosts {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(latencyNumberText)
+                    .font(.system(size: compact ? 24 : 28, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(focusedRingColor)
+                if presentation.menuBarState.text.hasSuffix("ms") {
                     Text("ms")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .font(.system(size: compact ? 11 : 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
-                Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
-                    .lineLimit(1)
+            }
+        } else {
+            Text(presentation.primaryHostAddress)
+                .underline()
+                .font(.system(size: compact ? 13 : 15, weight: .semibold, design: .monospaced))
+                .foregroundStyle(focusedRingColor)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .copyableAddress(presentation.primaryHostAddress)
+        }
+        Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
+            .font(.system(size: compact ? 11 : 12, weight: .medium))
+            .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
+            .lineLimit(1)
+    }
+
+    private var ringCompact: some View {
+        HStack(spacing: 10) {
+            PulseHealthRing(progress: ringProgress, color: focusedRingColor, lineWidth: 6)
+                .frame(width: 58, height: 58)
+                .overlay { focusedRingReading(size: 14) }
+            VStack(alignment: .leading, spacing: 2) {
+                ringLabels(compact: true)
             }
             Spacer(minLength: 0)
         }
@@ -115,21 +123,9 @@ struct OverlayView: View {
         return HStack(spacing: 12) {
             PulseHealthRing(progress: ringProgress, color: focusedRingColor, lineWidth: 8)
                 .frame(width: 76, height: 76)
+                .overlay { focusedRingReading(size: 18) }
             VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(latencyNumberText)
-                        .font(.system(size: 28, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(focusedRingColor)
-                    if presentation.menuBarState.text.hasSuffix("ms") {
-                        Text("ms")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
-                    .lineLimit(1)
+                ringLabels(compact: false)
                 HStack(spacing: 10) {
                     Text("avg \(presentation.displayPresentation.primaryStats.averageMilliseconds.map { "\(Int($0.rounded()))ms" } ?? "--")")
                     Text("loss \(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%")
@@ -185,33 +181,45 @@ struct OverlayView: View {
     @ViewBuilder
     private var overlayHostSelector: some View {
         let presentation = viewModel.presentation
-        if presentation.hostOptions.count > 1 {
-            PopUpMenuButton {
-                StatusPopoverMenus.hosts(
-                    viewModel.presentation.hostOptions.map { (id: $0.id, name: $0.name) },
-                    selectAllHosts: { viewModel.selectAllHosts() },
-                    selectHost: { viewModel.selectHost($0) }
-                )
-            } label: {
-                HStack(spacing: 3) {
-                    Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+        HStack(spacing: 6) {
+            if presentation.hostOptions.count > 1 {
+                PopUpMenuButton {
+                    StatusPopoverMenus.hosts(
+                        viewModel.presentation.hostOptions.map { (id: $0.id, name: $0.name) },
+                        selectAllHosts: { viewModel.selectAllHosts() },
+                        selectHost: { viewModel.selectHost($0) }
+                    )
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(presentation.showsAllHosts ? "All Hosts" : presentation.primaryHostName)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
+                    .contentShape(Rectangle())
                 }
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
-                .contentShape(Rectangle())
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(presentation.primaryHostName)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(focusedIdentityColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .fixedSize(horizontal: false, vertical: true)
-        } else {
-            Text(presentation.primaryHostName)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(focusedIdentityColor)
-                .lineLimit(1)
-                .truncationMode(.tail)
+
+            if !presentation.showsAllHosts {
+                Text(presentation.primaryHostAddress)
+                    .underline()
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .copyableAddress(presentation.primaryHostAddress)
+            }
         }
     }
 

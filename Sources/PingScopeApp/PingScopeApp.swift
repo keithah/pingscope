@@ -145,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 defer: false
             )
             window.title = "PingScope Settings"
+            window.minSize = NSSize(width: 680, height: 500)
             PingScopePrimaryWindowConfiguration.apply(to: window)
             window.delegate = self
             window.contentView = NSHostingView(rootView: view)
@@ -174,6 +175,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.center()
             historyWindowController = NSWindowController(window: window)
         }
+        // The window/controller is reused across closes and AppKit may order
+        // it out without removing the SwiftUI view, so onAppear does not fire
+        // on reopen. Refresh every time instead of showing the old chart.
+        model.prepareHistorySurface()
         historyWindowController?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         historyWindowController?.window?.makeKeyAndOrderFront(nil)
@@ -183,33 +188,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func showOverlay() {
         DebugLog.write("AppDelegate.showOverlay called overlayControllerNil=\(overlayController == nil)")
         if overlayController == nil {
-            let view = OverlayView(viewModel: overlayViewModel)
             let window = OverlayWindow(contentRect: model.overlayFrame)
-            window.contentView = OverlayContainerView(
-                rootView: view,
-                isCompact: { [weak self] in self?.overlayViewModel.presentation.compactMode ?? false },
-                hostOptions: { [weak self] in self?.overlayHostOptions() ?? [] },
-                onToggleCompact: { [weak self] in self?.toggleOverlayCompactMode() },
-                onDetails: { [weak self] in self?.openPopoverFromOverlay() },
-                onSettings: { [weak self] in self?.openSettings() },
-                onClose: { [weak self] in self?.hideOverlay() },
-                onSelectHost: { [weak self] id in
-                    self?.overlayViewModel.selectHost(id)
-                },
-                onSelectAllHosts: { [weak self] in self?.overlayViewModel.selectAllHosts() },
-                showsAllHosts: { [weak self] in self?.overlayViewModel.presentation.showsAllHosts ?? false },
-                showsLegend: { [weak self] in self?.overlayViewModel.presentation.showsLegend ?? false },
-                onToggleLegend: { [weak self] in
-                    self?.overlayViewModel.toggleLegend()
-                }
-            )
+            window.contentView = makeOverlayContent()
             window.delegate = model
             overlayController = NSWindowController(window: window)
         }
         model.overlayVisible = true
+        // Refresh before showing: tick-driven refreshes skip the hidden
+        // overlay, so without this it displays the previous host/latency
+        // until the next probe snapshot lands.
+        overlayViewModel.refresh()
         applyOverlayBehavior()
         constrainOverlayToVisibleScreen()
-        overlayController?.showWindow(nil)
+        // Order without making key: launch restoration must not steal keyboard
+        // focus; the panel remains key-capable for user-initiated clicks/tabs.
+        overlayController?.window?.orderFrontRegardless()
         updatePowerMonitorUIVisibility()
         DebugLog.write("overlay shown frame=\(String(describing: overlayController?.window?.frame))")
     }
@@ -234,6 +227,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             minVisible: CGSize(width: 60, height: 24)
         ) else { return }
         DebugLog.write("overlay frame off-screen; constrained to \(frame)")
+        // Cancel any pending debounced persist of the pre-clamp frame, or it
+        // would fire after this write and restore the off-screen frame.
+        model.cancelPendingOverlayFramePersist()
         window.setFrame(frame, display: true)
         model.overlayFrame = frame
         UITestingEnvironment.defaults.overlayFrame = frame
@@ -247,9 +243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func resetOverlayFrame() {
-        let frame = NSRect(x: 80, y: 620, width: 240, height: 96)
-        model.overlayFrame = frame
-        overlayController?.window?.setFrame(frame, display: true)
+        model.resetOverlayFrame()
+        overlayController?.window?.setFrame(model.overlayFrame, display: true)
     }
 
     func applyOverlayBehavior() {
@@ -330,7 +325,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshOverlayContent() {
-        overlayController?.window?.contentView = OverlayContainerView(
+        overlayController?.window?.contentView = makeOverlayContent()
+        applyOverlayBehavior()
+    }
+
+    private func makeOverlayContent() -> OverlayContainerView {
+        OverlayContainerView(
             rootView: OverlayView(viewModel: overlayViewModel),
             isCompact: { [weak self] in self?.overlayViewModel.presentation.compactMode ?? false },
             hostOptions: { [weak self] in self?.overlayHostOptions() ?? [] },
@@ -346,9 +346,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showsLegend: { [weak self] in self?.overlayViewModel.presentation.showsLegend ?? false },
             onToggleLegend: { [weak self] in
                 self?.overlayViewModel.toggleLegend()
-            }
+            },
+            primaryAddress: { [weak self] in self?.overlayViewModel.presentation.primaryHostAddress ?? "" },
+            capturesGraphClicks: { [weak self] in (self?.overlayViewModel.presentation.displayMode ?? .signal) == .signal }
         )
-        applyOverlayBehavior()
     }
 
     private func overlayHostOptions() -> [(UUID, String, Bool)] {
@@ -500,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             makeContent: { [unowned self] in makeStatusContentController() },
             contentSize: { [unowned self] screen in preferredStatusContentSize(on: screen) }
         )
-        controller.hasOtherVisibleWindow = { [unowned self] in hasVisiblePrimaryWindow }
+        controller.hasOtherVisibleWindow = { [unowned self] in windowState.holdsFocus }
         controller.makeDetachedWindow = { [unowned self] in
             let window = makeDetachedStatusWindow()
             detachedPopoverWindow = window
@@ -597,6 +598,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow,
+           window === settingsWindowController?.window {
+            window.makeFirstResponder(nil)
+        }
         DispatchQueue.main.async { [weak self] in
             self?.updatePowerMonitorUIVisibility()
         }
@@ -625,18 +630,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Windows that can hold keyboard focus; the overlay never becomes key.
-    private var hasVisiblePrimaryWindow: Bool {
-        detachedPopoverWindow?.isVisible == true
-            || settingsWindowController?.window?.isVisible == true
-            || historyWindowController?.window?.isVisible == true
+    private var windowState: MacPowerActivityMonitor.WindowState {
+        .init(
+            detachedVisible: detachedPopoverWindow?.isVisible == true,
+            settingsVisible: settingsWindowController?.window?.isVisible == true,
+            historyVisible: historyWindowController?.window?.isVisible == true,
+            popoverShown: statusPopover.isShown,
+            overlayVisible: overlayController?.window?.isVisible == true,
+            overlayIsKey: overlayController?.window?.isKeyWindow == true
+        )
     }
 
     private func updatePowerMonitorUIVisibility() {
-        let isVisible = overlayController?.window?.isVisible == true
-            || statusPopover.isShown
-            || hasVisiblePrimaryWindow
-        powerMonitor?.setUIVisible(isVisible)
+        powerMonitor?.updateWindows(windowState)
     }
 
     @objc private func showContextMenuFromStatusItem() {

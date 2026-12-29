@@ -11,18 +11,18 @@ validate_ios_live_activity_log() {
     return 1
   fi
 
-  if ! rg -q 'PingScope\[[^]]+\].*activityClient.*Requesting an activity:' "${log_path}"; then
+  if ! grep -Eq 'PingScope\[[^]]+\].*activityClient.*Requesting an activity:' "${log_path}"; then
     echo "PingScope did not request a Live Activity during the smoke window." >&2
     return 1
   fi
 
-  if ! rg -q 'liveactivitiesd\[[^]]+\].*dismissParticipant.*Activity did start' "${log_path}"; then
+  if ! grep -Eq 'liveactivitiesd\[[^]]+\].*dismissParticipant.*Activity did start' "${log_path}"; then
     echo "ActivityKit did not report a successfully started PingScope Live Activity." >&2
     return 1
   fi
 
-  update_count="$(rg -c 'PingScope\[[^]]+\].*activityClient.*Updating activity:' "${log_path}" || true)"
-  delivered_count="$(rg -c 'liveactivitiesd\[[^]]+\].*outputParticipant.*Activity updated:' "${log_path}" || true)"
+  update_count="$(grep -Ec 'PingScope\[[^]]+\].*activityClient.*Updating activity:' "${log_path}" || true)"
+  delivered_count="$(grep -Ec 'liveactivitiesd\[[^]]+\].*outputParticipant.*Activity updated:' "${log_path}" || true)"
 
   if (( update_count < minimum_updates )); then
     echo "Expected at least ${minimum_updates} PingScope Live Activity updates; observed ${update_count}." >&2
@@ -34,12 +34,12 @@ validate_ios_live_activity_log() {
     return 1
   fi
 
-  if rg -q 'Activity continues to be chatty' "${log_path}"; then
+  if grep -Eq 'Activity continues to be chatty' "${log_path}"; then
     echo "ActivityKit reported that the PingScope Live Activity continues to be chatty." >&2
     return 1
   fi
 
-  if rg -q 'PingScope\[[^]]+\].*activityClient.*Ending activity:' "${log_path}"; then
+  if grep -Eq 'PingScope\[[^]]+\].*activityClient.*Ending activity:' "${log_path}"; then
     echo "The PingScope Live Activity ended during the smoke observation window." >&2
     return 1
   fi

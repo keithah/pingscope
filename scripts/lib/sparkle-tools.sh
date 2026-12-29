@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 
+# Keep this cutoff on future releases too. Users may skip 0.5.4 entirely.
+# Sparkle compares CFBundleVersion, not the marketing version.
+SPARKLE_KEY_ACCOUNT="${SPARKLE_KEY_ACCOUNT:-pingscope-ed25519-v2}"
+# shellcheck disable=SC2034 # Shared by appcast.sh and validate-sparkle-feed.sh.
+SPARKLE_FIRST_BUILD_WITH_CURRENT_KEY=99
+# shellcheck disable=SC2034 # Shared by appcast.sh and validate-sparkle-feed.sh.
+SPARKLE_DOWNLOAD_PAGE="https://keithah.github.io/pingscope/#download"
+
 find_sparkle_tool() {
   local tool_name="$1"
   local env_name="${2:-SPARKLE_$(printf '%s' "${tool_name}" | tr '[:lower:]' '[:upper:]')}"
@@ -19,8 +27,22 @@ find_sparkle_tool() {
     [[ -x "${tool}" ]] && { printf '%s' "${tool}"; return 0; }
   done
 
-  tool=$(find .build -path "*/SourcePackages/artifacts/sparkle/Sparkle/bin/${tool_name}" -type f -perm -111 -print -quit 2>/dev/null || true)
-  [[ -n "${tool}" && -x "${tool}" ]] && { printf '%s' "${tool}"; return 0; }
+  # Fallback discovery must be unambiguous: picking the first hit in
+  # filesystem order among several Sparkle copies would make the signing
+  # tool nondeterministic on a well-used machine.
+  local candidates
+  candidates=$(find .build -path "*/SourcePackages/artifacts/sparkle/Sparkle/bin/${tool_name}" -type f -perm -111 -print 2>/dev/null | sort -u || true)
+  if [[ -n "${candidates}" ]]; then
+    local count
+    count=$(printf '%s\n' "${candidates}" | wc -l | tr -d ' ')
+    if [[ "${count}" -gt 1 ]]; then
+      echo "Multiple ${tool_name} candidates found; set ${env_name} explicitly:" >&2
+      printf '%s\n' "${candidates}" >&2
+      return 1
+    fi
+    tool="${candidates}"
+    [[ -x "${tool}" ]] && { printf '%s' "${tool}"; return 0; }
+  fi
 
   return 1
 }

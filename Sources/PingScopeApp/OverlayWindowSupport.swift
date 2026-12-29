@@ -2,7 +2,39 @@ import AppKit
 import PingScopeCore
 import SwiftUI
 
-final class OverlayWindow: NSWindow {
+/// Expose the SwiftUI legend button's actual bounds to the AppKit overlay.
+/// The marker does not handle clicks or affect the legend's layout.
+struct OverlayLegendAddress: NSViewRepresentable {
+    let address: String
+
+    final class Marker: NSView {
+        var address = ""
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            (window as? OverlayWindow)?.legendMarkers.add(self)
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+
+    func updateNSView(_ view: Marker, context: Context) {
+        view.address = address
+    }
+}
+
+final class OverlayWindow: NSPanel {
+    fileprivate let legendMarkers = NSHashTable<OverlayLegendAddress.Marker>.weakObjects()
+
+    func legendAddress(at point: NSPoint) -> String? {
+        legendMarkers.allObjects.first { marker in
+            marker.window === self && !marker.isHiddenOrHasHiddenAncestor && !marker.address.isEmpty
+                && marker.bounds.intersection(marker.visibleRect).contains(marker.convert(point, from: nil))
+        }?.address
+    }
+
     /// Pointer travel before a press becomes a drag rather than a click.
     static let dragThreshold: CGFloat = 4
 
@@ -15,7 +47,7 @@ final class OverlayWindow: NSWindow {
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.titled, .fullSizeContentView, .resizable],
+            styleMask: [.titled, .fullSizeContentView, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -27,6 +59,9 @@ final class OverlayWindow: NSWindow {
         standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
         level = .normal
+        // NSPanel defaults this to true (NSWindow defaults false); the
+        // persistent overlay must stay visible when PingScope deactivates.
+        hidesOnDeactivate = false
         collectionBehavior = [.fullScreenAuxiliary]
         isMovableByWindowBackground = false
         ignoresMouseEvents = false
@@ -42,7 +77,11 @@ final class OverlayWindow: NSWindow {
         resizeIncrements = NSSize(width: 1, height: 1)
     }
 
-    override var canBecomeKey: Bool { false }
+    // Key-capable so Full Keyboard Access/Tab can reach the host selector
+    // and buttons inside the overlay (mouse-only interaction made them
+    // keyboard-inaccessible). Dragging is intercepted in sendEvent before
+    // AppKit hit-testing, so this does not affect move behavior.
+    override var canBecomeKey: Bool { true }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .rightMouseDown,
@@ -110,8 +149,20 @@ private protocol OverlayContextMenuPresenting: AnyObject {
     func presentOverlayContextMenu(with event: NSEvent)
 }
 
+/// Hosting view that accepts the first mouse click while the window is
+/// inactive, so making the overlay window key-capable (keyboard access)
+/// does not swallow the first click into window activation.
+///
+/// Concrete `AnyView` (not generic over `Content`) because a generic subclass
+/// of `NSHostingView` crashes the Swift 6.2 optimizer in Release builds.
+private final class OverlayHostingView: NSHostingView<AnyView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
 final class OverlayContainerView: NSView {
-    private let hostingView: NSHostingView<AnyView>
+    private let hostingView: OverlayHostingView
     private let isCompact: () -> Bool
     private let hostOptions: () -> [(UUID, String, Bool)]
     private let onToggleCompact: () -> Void
@@ -123,6 +174,7 @@ final class OverlayContainerView: NSView {
     private let showsAllHosts: () -> Bool
     private let showsLegend: () -> Bool
     private let onToggleLegend: () -> Void
+    private let primaryAddress: () -> String
     private let graphClickView: OverlayGraphClickView
     private var compactButton: NSButton?
     private var settingsButton: NSButton?
@@ -140,9 +192,11 @@ final class OverlayContainerView: NSView {
         onSelectAllHosts: @escaping () -> Void,
         showsAllHosts: @escaping () -> Bool,
         showsLegend: @escaping () -> Bool,
-        onToggleLegend: @escaping () -> Void
+        onToggleLegend: @escaping () -> Void,
+        primaryAddress: @escaping () -> String = { "" },
+        capturesGraphClicks: @escaping () -> Bool = { true }
     ) {
-        self.hostingView = NSHostingView(rootView: AnyView(rootView))
+        self.hostingView = OverlayHostingView(rootView: AnyView(rootView))
         self.isCompact = isCompact
         self.hostOptions = hostOptions
         self.onToggleCompact = onToggleCompact
@@ -154,6 +208,7 @@ final class OverlayContainerView: NSView {
         self.showsAllHosts = showsAllHosts
         self.showsLegend = showsLegend
         self.onToggleLegend = onToggleLegend
+        self.primaryAddress = primaryAddress
         self.graphClickView = OverlayGraphClickView(onClick: onDetails)
         super.init(frame: .zero)
 
@@ -179,6 +234,7 @@ final class OverlayContainerView: NSView {
         graphClickView.onRightClick = { [weak self] event in
             self?.presentOverlayContextMenu(with: event)
         }
+        graphClickView.capturesClicks = capturesGraphClicks
 
         if !isCompact() {
             let compactButton = makeButton(
@@ -220,15 +276,25 @@ final class OverlayContainerView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        contextMenu()
+        contextMenu(for: event)
     }
 
     private func showContextMenu(with event: NSEvent) {
-        NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
+        NSMenu.popUpContextMenu(contextMenu(for: event), with: event, for: self)
     }
 
-    private func contextMenu() -> NSMenu {
+    private func contextMenu(for event: NSEvent) -> NSMenu {
         let menu = NSMenu()
+        let legendAddress = (window as? OverlayWindow)?.legendAddress(at: event.locationInWindow)
+        let address = showsAllHosts() ? legendAddress ?? "" : primaryAddress()
+        if !address.isEmpty {
+            // Keep the exact address displayed when the menu was opened.
+            menu.addItem(withTitle: "Copy \(address)", action: #selector(copyAddress(_:)), keyEquivalent: "")
+                .representedObject = address
+            menu.addItem(withTitle: "Open \(address)", action: #selector(openAddress(_:)), keyEquivalent: "")
+                .representedObject = address
+            menu.addItem(.separator())
+        }
         let compactTitle = isCompact() ? "Expanded Overlay" : "Compact Overlay"
         menu.addItem(NSMenuItem(title: compactTitle, action: #selector(toggleCompact), keyEquivalent: ""))
         let hosts = hostOptions()
@@ -287,6 +353,16 @@ final class OverlayContainerView: NSView {
         return button
     }
 
+    @objc private func copyAddress(_ item: NSMenuItem) {
+        guard let address = item.representedObject as? String else { return }
+        PingScopeAddressActions.copyToClipboard(address)
+    }
+
+    @objc private func openAddress(_ item: NSMenuItem) {
+        guard let address = item.representedObject as? String else { return }
+        PingScopeAddressActions.open(address)
+    }
+
     @objc private func toggleCompact() {
         DebugLog.write("overlay context compact fired")
         onToggleCompact()
@@ -327,13 +403,16 @@ final class OverlayContainerView: NSView {
 extension OverlayContainerView: OverlayContextMenuPresenting {
     func presentOverlayContextMenu(with event: NSEvent) {
         DebugLog.write("overlay context menu requested")
-        NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
+        NSMenu.popUpContextMenu(contextMenu(for: event), with: event, for: self)
     }
 }
 
 final class OverlayGraphClickView: NSView {
     private let onClick: () -> Void
     var onRightClick: ((NSEvent) -> Void)?
+    /// Ring mode has no graph under this zone; capturing there would steal
+    /// clicks from the SwiftUI content (e.g. the copyable address button).
+    var capturesClicks: () -> Bool = { true }
     private var mouseDownLocation: NSPoint?
     private var hasHandledMouseUp = false
 
@@ -344,6 +423,15 @@ final class OverlayGraphClickView: NSView {
 
     required init?(coder: NSCoder) {
         nil
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard capturesClicks(), let hit = super.hitTest(point) else { return nil }
+        if let overlay = window as? OverlayWindow, let superview,
+           overlay.legendAddress(at: superview.convert(point, to: nil)) != nil {
+            return nil
+        }
+        return hit
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {

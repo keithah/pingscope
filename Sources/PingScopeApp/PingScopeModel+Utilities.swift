@@ -8,16 +8,7 @@ import Security
 
 extension PingScopeModel {
     nonisolated static func networkStatus(from path: NWPath) -> NetworkConnectivityStatus {
-        switch path.status {
-        case .satisfied:
-            .connected
-        case .requiresConnection:
-            .noInternet
-        case .unsatisfied:
-            path.availableInterfaces.isEmpty ? .notConnected : .noIPAddress
-        @unknown default:
-            .notConnected
-        }
+        NetworkConnectivityStatus(path: path)
     }
 
     nonisolated static func networkPathSignature(from path: NWPath) -> String {
@@ -53,10 +44,58 @@ extension PingScopeModel {
         return names
     }
 
+    @MainActor
+    private final class WiFiLocationAuthorizationDelegate: NSObject, CLLocationManagerDelegate {
+        var onAuthorizationChange: (@Sendable () -> Void)?
+
+        nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+            Task { @MainActor [weak self] in
+                self?.onAuthorizationChange?()
+            }
+        }
+    }
+
+    enum WiFiNameAccessStatus {
+        case unavailable
+        case notDetermined
+        case authorized
+        case denied
+    }
+
+    private static let wifiLocationDelegate = WiFiLocationAuthorizationDelegate()
+    private static let wifiLocationManager: CLLocationManager = {
+        let manager = CLLocationManager()
+        manager.delegate = wifiLocationDelegate
+        return manager
+    }()
+
+    static func installWiFiAuthorizationHandler(_ handler: @escaping @Sendable () -> Void) {
+        wifiLocationDelegate.onAuthorizationChange = handler
+    }
+
+    static func wifiNameAccessStatus() -> WiFiNameAccessStatus {
+        guard hasWiFiInfoEntitlement else { return .unavailable }
+        switch wifiLocationManager.authorizationStatus {
+        case .notDetermined:
+            return .notDetermined
+        case .authorizedAlways:
+            // macOS has no WhenInUse status: a granted request reports as
+            // authorizedAlways here.
+            return .authorized
+        default:
+            return .denied
+        }
+    }
+
+    /// Called only by the explicit Settings action: network-path refreshes
+    /// read an already-granted SSID and never raise a location prompt.
+    static func requestWiFiLocationAuthorization() {
+        guard wifiNameAccessStatus() == .notDetermined else { return }
+        wifiLocationManager.requestWhenInUseAuthorization()
+    }
+
     static func currentWiFiName() -> String? {
-        guard hasWiFiInfoEntitlement,
-              CLLocationManager.locationServicesEnabled() else { return nil }
-        guard CLLocationManager().authorizationStatus == .authorizedAlways else { return nil }
+        guard wifiNameAccessStatus() == .authorized else { return nil }
         return CWWiFiClient.shared().interface()?.ssid()
     }
 

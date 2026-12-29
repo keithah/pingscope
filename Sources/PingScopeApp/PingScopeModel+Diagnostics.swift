@@ -11,9 +11,9 @@ extension PingScopeModel {
         let failures = recentDiagnosticFailures
             .map { result in
                 let time = Self.diagnosticsDateFormatter.string(from: result.timestamp)
-                let reason = result.failureReason?.rawValue ?? "unknown"
+                let reason = result.failureReasonRawValue ?? "unknown"
                 let note = result.metadata.note.map { " note=\($0)" } ?? ""
-                return "- \(time) \(result.method.rawValue.uppercased()) \(result.address)\(result.port.map { ":\($0)" } ?? "") \(reason)\(note)"
+                return "- \(time) \(result.methodRawValue.uppercased()) \(result.address)\(result.port.map { ":\($0)" } ?? "") \(reason)\(note)"
             }
             .joined(separator: "\n")
 
@@ -22,10 +22,10 @@ extension PingScopeModel {
         Build flavor: \(BuildFlavor.current == .appStore ? "App Store" : "Developer ID")
         Primary host: \(host?.displayName ?? "None")
         Address: \(host?.address ?? "None")
-        Method: \(host?.method.rawValue.uppercased() ?? "None")
+        Method: \(host?.methodDisplayName ?? "None")
         Network status: \(currentNetworkStatus.displayName)
         Local network probes: \(allowsLocalNetworkProbes ? "enabled" : "disabled")
-        Latest result: \(latest?.latency.map { "\(Int($0.milliseconds.rounded()))ms" } ?? latest?.failureReason?.rawValue ?? "none")
+        Latest result: \(latest?.latency.map { "\(Int($0.milliseconds.rounded()))ms" } ?? latest?.failureReasonRawValue ?? "none")
         Log path: \(diagnosticsLogURL.path)
 
         Recent failures:

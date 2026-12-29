@@ -34,6 +34,47 @@ final class ProbeBehaviorTests: XCTestCase {
         XCTAssertEqual(request?.query, "pingscope=1")
     }
 
+    func testHTTPSProbeAcceptsBareAndBracketedIPv6WithoutChangingSampleAddress() async {
+        for address in ["2001:db8::1", "[2001:db8::1]"] {
+            let host = HostConfig(displayName: "Service", address: address, method: .https, port: 8443)
+            let fetcher = DelayedHTTPSFetcher(delay: .zero)
+            let result = await HTTPSRoundTripProbe(fetcher: fetcher).measure(host)
+            let url = await fetcher.request
+            XCTAssertEqual(url?.string, "https://[2001:db8::1]:8443/?pingscope=1")
+            XCTAssertTrue(result.isSuccess)
+            XCTAssertEqual(result.address, address)
+        }
+    }
+
+    func testSocketNamesAndBrowserURLsHaveDistinctIPv6Formatting() {
+        for address in ["2001:db8::1", "[2001:db8::1]"] {
+            let parsed = HostAddress(address)
+            XCTAssertEqual(parsed.networkHost, "2001:db8::1")
+            XCTAssertEqual(parsed.httpURL?.absoluteString, "http://[2001:db8::1]")
+        }
+        XCTAssertEqual(HostAddress("fe80::1%en0").httpURL?.absoluteString, "http://[fe80::1%25en0]")
+        XCTAssertEqual(HostAddress("router.local").httpURL?.absoluteString, "http://router.local")
+        for invalid in ["", "host.example@other.example", "host.example/path", "http://host.example"] {
+            XCTAssertNil(HostAddress(invalid).httpURL, invalid)
+        }
+    }
+
+    func testLocalProbeSettingUsesIPAddressesAndLocalNamesInsteadOfPartialMatches() {
+        for address in [
+            "::1", "[0:0:0:0:0:0:0:1]", "[fe80::1%en0]", "febf::1", "fd00::123",
+            "::ffff:192.168.0.1", "127.0.0.2", "10.1.2.3", "172.31.0.2",
+            "router.LOCAL.", "localhost"
+        ] {
+            XCTAssertTrue(HostConfig(displayName: "Local", address: address).requiresLocalNetworkPermission, address)
+        }
+        for address in [
+            "10.1.2.3.example", "10.1.2.999", "172.32.0.1", "fd.example", "router.local.example",
+            "2001:db8::1", "::ffff:8.8.8.8"
+        ] {
+            XCTAssertFalse(HostConfig(displayName: "Remote", address: address).requiresLocalNetworkPermission, address)
+        }
+    }
+
     func testStarlinkProbeMapsConnectedStatusToLatencyResult() async throws {
         let host = HostConfig.defaultStarlinkDish
         let probe = StarlinkProbe(statusClient: StubStarlinkStatusClient(status: StarlinkStatus(
@@ -100,6 +141,25 @@ final class ProbeBehaviorTests: XCTestCase {
         XCTAssertTrue(wasCancelled)
     }
 
+    func testTimeoutProbeReturnsBoundedWhenWrappedProbeIgnoresCancellation() async {
+        struct NeverReturningProbe: PingProbe {
+            func measure(_ host: HostConfig) async -> PingResult {
+                await withCheckedContinuation { (_: CheckedContinuation<PingResult, Never>) in
+                    // Never resumed: simulates a transport wedged ignoring
+                    // cancellation. The timeout must still return.
+                }
+            }
+        }
+        let host = HostConfig(displayName: "Wedged", address: "example.com", timeout: .milliseconds(10))
+        let probe = TimeoutProbe(wrapping: NeverReturningProbe())
+
+        let started = Date()
+        let result = await probe.measure(host)
+
+        XCTAssertEqual(result.failureReason, .timeout)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "TimeoutProbe must abandon a non-cooperative probe instead of joining it forever")
+    }
+
     func testTimeoutProbeCancellationDoesNotReportTimeout() async {
         let host = HostConfig(displayName: "Slow", address: "example.com", timeout: .seconds(60))
         let probe = TimeoutProbe(wrapping: CancellableSlowProbe())
@@ -162,6 +222,9 @@ final class ProbeBehaviorTests: XCTestCase {
             return result
         }
 
+        // Exercise cancellation during a measurement. A pre-cancelled
+        // TimeoutRace never starts the probe, so there is nothing to join.
+        await wrapped.started.wait()
         task.cancel()
         await wrapped.waitUntilCleanupStarts()
         try? await Task.sleep(for: .milliseconds(30))
@@ -192,6 +255,9 @@ final class ProbeBehaviorTests: XCTestCase {
         XCTAssertEqual(ProcessICMPProbe.parseRoundTripMilliseconds(from: "a time=0.081 ms\nb time=9 ms"), 0.081)
         XCTAssertNil(ProcessICMPProbe.parseRoundTripMilliseconds(from: "no reply here"))
         XCTAssertNil(ProcessICMPProbe.parseRoundTripMilliseconds(from: "x time=abc ms"))
+        XCTAssertEqual(ProcessICMPProbe.failureReason(forTerminationStatus: 2), .timeout)
+        XCTAssertEqual(ProcessICMPProbe.failureReason(forTerminationStatus: 1), .unknown)
+        XCTAssertEqual(ProcessICMPProbe.failureReason(forTerminationStatus: 68), .unknown)
     }
 
     func testStarlinkProbeRejectsNonFiniteLatency() async {
@@ -325,6 +391,7 @@ private actor CancellableSlowProbe: PingProbe {
 }
 
 private actor GatedCancellationCleanupProbe: PingProbe {
+    let started = ProbeTestGate()
     private let cleanupGate: ProbeTestGate
     private var cleanupStarted = false
     private var cleanupStartWaiters: [CheckedContinuation<Void, Never>] = []
@@ -335,6 +402,7 @@ private actor GatedCancellationCleanupProbe: PingProbe {
     }
 
     func measure(_ host: HostConfig) async -> PingResult {
+        await started.open()
         do {
             try await Task.sleep(for: .seconds(60))
         } catch {

@@ -22,7 +22,7 @@ validate_output_dir() {
     *) fail "output directory must be under ${tmp_prefix%/}/ or /tmp/: ${path}" ;;
   esac
   case "${path}" in
-    *"/../"*|*".."|../*|/*"/.."|*"/./"*|*"//"*) fail "refusing unsafe output directory: ${path}" ;;
+    *"/../"*|*".."|../*|*"/./"*|*"//"*) fail "refusing unsafe output directory: ${path}" ;;
   esac
 }
 
@@ -43,8 +43,11 @@ IFS='|' read -r host_id address method port <<<"${host_row}"
 # host_id came out of the database and is interpolated into the next query (and
 # into the CLI args), so refuse anything that is not a plain UUID.
 [[ "${host_id}" =~ ^[0-9a-fA-F-]{36}$ ]] || fail "unexpected host_id format: ${host_id}"
-# Count the real rows for the chosen host so the gate and the PASS message are
-# not hardcoded to 1 by the row-selection query.
+[[ "${RANGE_SECONDS}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "RANGE_SECONDS must be a positive number: ${RANGE_SECONDS}"
+if [[ "${RANGE_SECONDS}" =~ ^0+(\.0+)?$ ]]; then
+  fail "RANGE_SECONDS must be a positive number: ${RANGE_SECONDS}"
+fi
+# The CLI caps its result. Count the exported samples in the output itself.
 sample_count="$(sqlite3 "${DB_PATH}" "select count(*) from ping_samples where host_id = '${host_id}';")"
 [[ "${sample_count}" -gt 0 ]] || fail "no samples available for export"
 
@@ -69,6 +72,10 @@ done
 
 grep -q "timestamp,host,address,method,port,result,latency_ms" "${OUTPUT_DIR}/pingscope-export-smoke.csv" || fail "CSV header missing"
 grep -q "PingScope History" "${OUTPUT_DIR}/pingscope-export-smoke.txt" || fail "text export header missing"
-ruby -rjson -e 'JSON.parse(File.read(ARGV.fetch(0)))' "${OUTPUT_DIR}/pingscope-export-smoke.json" || fail "JSON export is invalid"
+exported_count="$(ruby -rjson -e '
+  samples = JSON.parse(File.read(ARGV.fetch(0))).fetch("samples")
+  abort unless samples.is_a?(Array) && !samples.empty?
+  puts samples.length
+' "${OUTPUT_DIR}/pingscope-export-smoke.json")" || fail "JSON export is invalid or empty"
 
-echo "PASS: history export validation passed (${sample_count} available samples, outputs in ${OUTPUT_DIR})"
+echo "PASS: history export validation passed (${exported_count} samples exported from ${RANGE_SECONDS}s range, ${sample_count} total for host, outputs in ${OUTPUT_DIR})"

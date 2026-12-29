@@ -28,15 +28,15 @@ Add a new SwiftPM target **`PingScopeCloudSync`** that depends on `PingScopeCore
 ## §3 CloudKit model
 - **Container:** `iCloud.com.hadm.PingScope` (private database). One custom **record zone** `PingScopeHistory` (custom zone → enables `CKSyncEngine` change tracking + zone-wide operations/deletes).
 - **Record types:**
-  - `PingSample` — recordName = the sample's UUID `id` (string). Fields mirror `ping_samples` columns: `hostID`, `address`, `method`, `port`, `timestamp`, `latencyMs`, `failureReason`, `metadataNote`, `metadataJSON`, `latitude`, `longitude`, `horizontalAccuracy`, `networkName`, `networkInterface`. All optional except `hostID`/`timestamp`.
+  - `PingSample` — recordName = the sample's UUID `id` (string). Fields mirror `ping_samples` columns: `hostID`, `address`, `method`, `port`, `timestamp`, `latencyMs`, `failureReason`, `metadataNote`, `metadataJSON`, `latitude`, `longitude`, `horizontalAccuracy`, `networkName`, `networkInterface`, `networkNameTop`, `networkInterfaceTop`, `isVPN`. Required fields are `hostID` (UUID string), `timestamp` (Date), `address` (String), and `method` (a raw string). The remaining fields are optional. Preserve unknown method and failure reason strings from newer clients when re-encoding samples. Use local fallback values for display. When the compatibility value of `failureReason` differs from the original, store the original in `metadataJSON.failureReasonDetail`. On read, prefer this embedded value, then the legacy standalone `failureReasonDetail` field, then `failureReason`. New records omit the standalone field.
   - `MonitoredHost` — recordName = host UUID `id`. Field `configJSON` = the `HostConfig` Codable blob (plus a `modifiedAt` for last-writer-wins). One record per host keeps updates/deletes granular.
 - **Keying/merge:** recordName = domain UUID, so both devices converge by id (union). Server-record-changed conflicts resolve last-writer-wins by `timestamp`/`modifiedAt`; `PingSample`s are effectively immutable (append-once) so conflicts are rare.
 
 ## §4 Sync engine
 `CKSyncEngine` (one per app process) with a delegate that:
-- **Outgoing:** on local `append`/host-edit, records the changed id in a pending-changes set; `CKSyncEngine` requests the batch and the delegate materializes `CKRecord`s from the store/host list. Deletes: host removals propagate as record deletes (user intent); history prunes do **not** (see §6).
+- **Outgoing:** on local `append`/host-edit, records the changed id in a pending-changes set; `CKSyncEngine` requests the batch and the delegate materializes `CKRecord`s from the store/host list. Deletes: host removals propagate as record deletes (user intent); sample deletions and retention prunes made while sync is on also propagate as record deletes (see §6).
 - **Incoming:** applies fetched `PingSample` records into `SQLiteHistoryStore` via a new idempotent upsert (INSERT OR REPLACE by id, already the insert mode) tagged origin=remote so re-sync loops are avoided; applies `MonitoredHost` records into the platform host store, reconciling by id.
-- **State:** persist `CKSyncEngine.State.Serialization` locally (a small file next to the store, or a `sync_state` table) so change tokens survive launches. Handle `CKSyncEngine.Event` account-change/zone-deleted by resetting state and re-backfilling.
+- **State** persists `CKSyncEngine.State.Serialization` locally so change tokens survive launches. Reset account-specific state on account changes. An app-deleted zone can recover current hosts. An iCloud purge or encrypted-data reset stops sync and requires explicit opt-in before it resumes. Keep local data and do not automatically republish previously synced history.
 
 ## §5 Local-store integration (minimal Core additions)
 - Add to `PingHistoryStore`: `changedSamples(since cursor:)`/a monotonic change cursor **or** a lightweight `dirty` flag + `markSynced`, so the outgoing path can find rows needing upload without diffing the whole table. Smallest viable: a `synced INTEGER DEFAULT 0` column (via `addColumnIfNeeded`) set to 1 after successful upload; incoming remote rows are inserted with `synced = 1`. Add `upsertRemote(_ samples:)` that writes without re-marking dirty.
@@ -44,7 +44,7 @@ Add a new SwiftPM target **`PingScopeCloudSync`** that depends on `PingScopeCore
 
 ## §6 Retention reconciliation (critical for "all 30 days")
 - When sync is enabled, **both stores use `.days(30)` retention** (raise macOS from 7→30 while sync is on) so a device doesn't prune rows the other just sent, causing re-fetch churn.
-- **Local retention prune must NOT emit CloudKit deletes.** Pruning is a local storage bound; deleting the record would wipe it from the peer. Prune locally only; the record stays in CloudKit until it ages out of the 30-day window on the *origin* device's re-evaluation, or is never deleted (accept slow CloudKit growth, bounded by the 30-day producing window). Document this; a future cleanup job can delete records whose `timestamp` is older than 30 days from *all* devices, but that is out of scope now.
+- **Local retention prune and explicit sample deletion propagate while sync is on.** Both queue durable CloudKit sample deletions (drained in bounded batches, retried later if interrupted) so deleted history does not resurrect on peers. While sync is off, local pruning/deletion stays local and queues no cloud tombstones.
 - Host deletes are explicit and DO propagate.
 
 ## §7 Scale & initial backfill ("all raw 30 days")
@@ -58,17 +58,17 @@ Add a new SwiftPM target **`PingScopeCloudSync`** that depends on `PingScopeCore
 - New **opt-in** "iCloud Sync" toggle (default **off**) in macOS Settings and the iOS Monitor settings sheet, with a one-time disclosure that history and coordinates are stored in the user's private iCloud. Enabling triggers backfill; disabling stops the engine (local data retained). Show sync status (idle/syncing/error, last-synced) and an account-unavailable state (not signed into iCloud).
 
 ## §9 Privacy, entitlements & provisioning (some steps are manual)
-- **Docs:** rewrite the `PRIVACY.md`/`README.md` coordinate line — replace "coordinates remain local … unless you explicitly share an export" with an accurate statement: when iCloud Sync is enabled, history (including approximate coordinates) is stored in the user's **private** iCloud and synced to their devices; it is not shared with anyone else and sync is off by default.
-- **Entitlements (I can write these):** add to both app entitlements `com.apple.developer.icloud-container-identifiers = [iCloud.com.hadm.PingScope]`, `com.apple.developer.icloud-services = [CloudKit]`, and `com.apple.developer.ubiquity-kvstore-identifier` only if KVS is used (not planned). Add the `remote-notification` background mode so `CKSyncEngine` push wakes are delivered.
-- **Manual (you, in Xcode / CloudKit dashboard):** create the `iCloud.com.hadm.PingScope` container; enable the iCloud + CloudKit + Push capabilities on the macOS (incl. DeveloperID) and iOS targets with correctly-signed provisioning profiles; define the `PingScopeHistory` zone and record types (or let first run create them), and add the queryable indexes (`timestamp`, `hostID`, `recordName`). CKSyncEngine needs an APS push environment for change notifications.
+- **Privacy documentation** explains that sync is off by default. When enabled, it stores history in the user’s private iCloud database and syncs it to their devices. Samples tagged with location can include precise coordinates, depending on the permission granted.
+- **Entitlements (I can write these):** add to both app entitlements `com.apple.developer.icloud-container-identifiers = [iCloud.com.hadm.PingScope]`, `com.apple.developer.icloud-services = [CloudKit]`, and `com.apple.developer.ubiquity-kvstore-identifier` only if KVS is used (not planned). Request `aps-environment = development` in the iOS source entitlements and `com.apple.developer.aps-environment = production` in the macOS distribution source entitlements. iOS also declares the `remote-notification` background mode required by [CKSyncEngine](https://developer.apple.com/documentation/cloudkit/cksyncengine-5sie5). With explicit opt-in, CloudKit schedules send and fetch work and may run it in the background when the system permits; delivery and timing are not guaranteed. Optional location-backed monitoring runtime remains separate.
+- **Manual (you, in Xcode / CloudKit dashboard):** create the `iCloud.com.hadm.PingScope` container; enable the iCloud + CloudKit + Push capabilities on the macOS (incl. DeveloperID) and iOS targets with correctly-signed provisioning profiles; define the `PingScopeHistory` zone and record types (or let first run create them), and add the queryable indexes (`timestamp`, `hostID`, `recordName`). Xcode-managed signing selects the final APS environment from the provisioning profile; the bundle scripts that invoke `codesign --entitlements` use the supplied value literally, so their profiles must authorize the production request. Verify the effective signed CloudKit/APNs entitlements and account/change delivery on each supported configuration; plist declarations and unsigned builds do not establish working push delivery.
 
 ## §10 Testing (behind a fake-sync seam)
 Introduce a protocol seam over the CloudKit surface (`CloudDatabase`/`SyncScheduler`) so logic is unit-testable without a live account:
 - Record↔row mapping round-trips for `PingSample` (incl. location + nil fields) and `MonitoredHost`.
 - Merge-by-id union; idempotent remote upsert (no dup rows, no re-dirty loop); last-writer-wins on host edits by `modifiedAt`.
 - Backfill batching: chunk sizes ≤ limit, resumable via `synced` cursor, newest-first ordering.
-- Retention reconciliation: local prune does not enqueue CloudKit deletes; host delete does.
-- Account/zone events reset state and re-backfill.
+- Retention reconciliation: local prune and explicit sample deletion enqueue CloudKit deletes when sync is on; host delete does.
+- Verify account changes isolate prior state and an app-deleted zone can recover hosts. Verify purge and encrypted reset preserve local data, stop sync across relaunches and never automatically republish synced history.
 - Sync-state serialization survives a round trip.
 Manual: two-device (or device+simulator, same iCloud account) sync of a seeded store; verify convergence, host add/edit/delete propagation, and no monitoring regression.
 
@@ -82,6 +82,6 @@ Manual: two-device (or device+simulator, same iCloud account) sync of a seeded s
 
 ## §12 Open questions (defaults chosen)
 - **Sync default:** off (opt-in) — safer for a privacy-affecting iCloud feature; flip to on only if you want it enabled out of the box. (Human call.)
-- **CloudKit record cleanup for aged-out samples:** deferred (accept bounded growth within the 30-day producing window).
+- **Independent server-side cleanup of aged-out samples:** deferred. Local retention prunes still propagate CloudKit deletes while sync is on, as required by §6; this deferral applies only to a separate server-side sweep.
 - **DeveloperID macOS CloudKit:** confirm the direct-distribution build can be signed with the iCloud container (App Store build is straightforward; DeveloperID needs the capability on the profile). (Human/provisioning call.)
 - **If "all raw 30 days" proves impractical in testing:** fall back to a bounded window or roll-ups — a separate follow-up, not this change.

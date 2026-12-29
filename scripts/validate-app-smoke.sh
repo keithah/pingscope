@@ -3,6 +3,7 @@ set -euo pipefail
 
 APP_PATH="${1:-/Applications/PingScope.app}"
 LOG_PATH="${HOME}/Library/Caches/PingScope/pingscope-debug.log"
+ROTATED_LOG_PATH="${LOG_PATH%.log}.1.log"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -122,16 +123,29 @@ window_bounds() {
 
 osascript -e 'tell application "System Events" to if not UI elements enabled then error "Accessibility is not enabled for this terminal"'
 
-rm -f "$LOG_PATH"
-pkill -x PingScope 2>/dev/null || true
-for _ in {1..30}; do
-  if ! pgrep -x PingScope >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.1
-done
-killall cfprefsd 2>/dev/null || true
-sleep 0.2
+# Snapshot real defaults + debug log (current and rotated); all are restored
+# on exit, including removing run-created logs when none existed before.
+# shellcheck source=scripts/lib/defaults-snapshot.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+stop_pingscope_for_defaults_restore || fail "PingScope is still running. No settings were changed."
+snapshot_pingscope_defaults
+PINGSCOPE_SMOKE_LOG_BACKUP=""
+PINGSCOPE_SMOKE_LOG_EXISTED=0
+if [[ -f "$LOG_PATH" ]]; then
+  PINGSCOPE_SMOKE_LOG_EXISTED=1
+  PINGSCOPE_SMOKE_LOG_BACKUP="$(mktemp)"
+  cp "$LOG_PATH" "$PINGSCOPE_SMOKE_LOG_BACKUP"
+fi
+PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP=""
+PINGSCOPE_SMOKE_ROTATED_LOG_EXISTED=0
+if [[ -f "$ROTATED_LOG_PATH" ]]; then
+  PINGSCOPE_SMOKE_ROTATED_LOG_EXISTED=1
+  PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP="$(mktemp)"
+  cp "$ROTATED_LOG_PATH" "$PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP"
+fi
+trap 'run_pingscope_exit_cleanup restore_smoke_state' EXIT
+
+rm -f "$LOG_PATH" "$ROTATED_LOG_PATH"
 defaults write com.hadm.PingScope overlayVisible -bool true
 defaults write com.hadm.PingScope overlayCompactMode -bool false
 defaults write com.hadm.PingScope overlayFrame -string '{{240, 620}, {240, 96}}'

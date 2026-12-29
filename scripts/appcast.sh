@@ -9,7 +9,6 @@ RELEASE_DIR=""
 DMG_PATH=""
 DOWNLOAD_URL_PREFIX=""
 RELEASE_NOTES=""
-KEY_ACCOUNT="pingscope-ed25519"
 GENERATE_APPCAST="${SPARKLE_GENERATE_APPCAST:-}"
 
 usage() {
@@ -49,7 +48,7 @@ while [[ $# -gt 0 ]]; do
     --release-notes)
       require_value "$1" "${2-}"; RELEASE_NOTES="$2"; shift 2 ;;
     --key-account)
-      require_value "$1" "${2-}"; KEY_ACCOUNT="$2"; shift 2 ;;
+      require_value "$1" "${2-}"; SPARKLE_KEY_ACCOUNT="$2"; shift 2 ;;
     --generate-appcast)
       require_value "$1" "${2-}"; GENERATE_APPCAST="$2"; shift 2 ;;
     --help|-h)
@@ -82,10 +81,25 @@ if [[ -n "${RELEASE_NOTES}" && ! -f "${RELEASE_NOTES}" ]]; then
   exit 66
 fi
 
-TOOL=$(find_sparkle_tool generate_appcast SPARKLE_GENERATE_APPCAST) || {
-  echo "Sparkle generate_appcast was not found. Resolve Xcode packages or pass --generate-appcast." >&2
-  exit 69
-}
+if [[ -n "${GENERATE_APPCAST}" ]]; then
+  # Explicitly requested via --generate-appcast (or SPARKLE_GENERATE_APPCAST):
+  # honor exactly that binary; bare names follow normal PATH resolution.
+  if [[ "${GENERATE_APPCAST}" == */* ]]; then
+    TOOL="${GENERATE_APPCAST}"
+  else
+    # `type -P` resolves only an executable file on PATH, not a shell function.
+    TOOL=$(type -P "${GENERATE_APPCAST}" 2>/dev/null || true)
+  fi
+  if [[ -z "${TOOL}" || ! -x "${TOOL}" ]]; then
+    echo "generate_appcast tool was not found or is not executable: ${GENERATE_APPCAST}" >&2
+    exit 69
+  fi
+else
+  TOOL=$(find_sparkle_tool generate_appcast SPARKLE_GENERATE_APPCAST) || {
+    echo "Sparkle generate_appcast was not found. Resolve Xcode packages or pass --generate-appcast." >&2
+    exit 69
+  }
+fi
 
 mkdir -p "${RELEASE_DIR}"
 DMG_NAME=$(basename "${DMG_PATH}")
@@ -97,7 +111,9 @@ if [[ -n "${RELEASE_NOTES}" ]]; then
 fi
 
 "${TOOL}" \
-  --account "${KEY_ACCOUNT}" \
+  --account "${SPARKLE_KEY_ACCOUNT}" \
+  --link "${SPARKLE_DOWNLOAD_PAGE}" \
+  --informational-update-versions "<${SPARKLE_FIRST_BUILD_WITH_CURRENT_KEY}" \
   --download-url-prefix "${DOWNLOAD_URL_PREFIX}" \
   "${RELEASE_DIR}"
 

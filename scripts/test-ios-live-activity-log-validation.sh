@@ -20,7 +20,7 @@ printf '%s\n' \
 
 validate_ios_live_activity_log "${HEALTHY_LOG}" 2
 
-rg -v 'Requesting an activity|Activity did start' "${HEALTHY_LOG}" >"${MISSING_START_LOG}"
+grep -Ev 'Requesting an activity|Activity did start' "${HEALTHY_LOG}" >"${MISSING_START_LOG}"
 if validate_ios_live_activity_log "${MISSING_START_LOG}" 2 >/dev/null 2>&1; then
   echo "Expected a log without a successful activity start to fail validation." >&2
   exit 1

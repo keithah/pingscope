@@ -1,35 +1,83 @@
 name: Build and Upload to TestFlight
 
+# Manual only. This workflow previously ran on every push to main with a
+# toolchain (macos-14 / Xcode 15.4 / Swift 5.10) that cannot build this
+# project (swift-tools 6.2, macOS 15 / iOS 18 deployment targets) and no
+# signing identity, so every run was doomed. It now runs the unit tests
+# first and requires App Store Connect API-key secrets
+# (ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY). Store ASC_PRIVATE_KEY as
+# the base64 encoding of the complete .p8 file, including its header and
+# footer. See README.md for the setup command. The primary release path
+# remains Xcode Cloud via ci_scripts/.
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  unit-tests:
+    name: Unit tests
+    uses: ./.github/workflows/unit-tests.yml
+
   build-and-upload:
     name: Build and Upload to TestFlight
-    runs-on: macos-14
-    
+    needs: unit-tests
+    runs-on: macos-26
+    timeout-minutes: 60
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      
-      - name: Select Xcode version
-        run: sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer
-      
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          : "${ASC_KEY_ID:?Missing required secret ASC_KEY_ID}"
+          : "${ASC_ISSUER_ID:?Missing required secret ASC_ISSUER_ID}"
+          : "${ASC_PRIVATE_KEY:?Missing required secret ASC_PRIVATE_KEY}"
+          umask 077
+          key_path="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          if ! printf '%s' "$ASC_PRIVATE_KEY" | base64 -d > "$key_path" ||
+             ! grep -Eq '^-----BEGIN PRIVATE KEY-----[[:space:]]*$' "$key_path" ||
+             ! grep -Eq '^-----END PRIVATE KEY-----[[:space:]]*$' "$key_path"; then
+            echo "::error::ASC_PRIVATE_KEY must contain the base64 encoding of the complete .p8 file, including its header and footer."
+            exit 1
+          fi
+          chmod 600 "$key_path"
+
       - name: Build and Archive
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           xcodebuild archive \
             -scheme PingScope-AppStore \
             -configuration Release \
-            -archivePath $RUNNER_TEMP/PingScope.xcarchive \
+            -archivePath "$RUNNER_TEMP/PingScope.xcarchive" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8" \
             -allowProvisioningUpdates
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_15.4.app/Contents/Developer
-      
+
       - name: Export for App Store
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          cat > $RUNNER_TEMP/ExportOptions.plist << 'EOF'
+          cat > "$RUNNER_TEMP/ExportOptions.plist" << 'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -47,29 +95,30 @@ jobs:
           </dict>
           </plist>
           EOF
-          
+
           xcodebuild -exportArchive \
-            -archivePath $RUNNER_TEMP/PingScope.xcarchive \
-            -exportPath $RUNNER_TEMP/export \
-            -exportOptionsPlist $RUNNER_TEMP/ExportOptions.plist \
+            -archivePath "$RUNNER_TEMP/PingScope.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8" \
             -allowProvisioningUpdates
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_15.4.app/Contents/Developer
-      
+
       - name: Upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          API_PRIVATE_KEYS_DIR: ${{ runner.temp }}
         run: |
-          # Create private keys directory
-          mkdir -p ~/.private_keys
-          
-          # Decode and write the API key
-          echo "${{ secrets.ASC_PRIVATE_KEY }}" | base64 -d > ~/.private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8
-          
-          # Upload to App Store Connect
           xcrun altool --upload-app \
             --type macos \
-            --file $RUNNER_TEMP/export/PingScope.pkg \
-            --apiKey ${{ secrets.ASC_KEY_ID }} \
-            --apiIssuer ${{ secrets.ASC_ISSUER_ID }}
-          
-          # Clean up
-          rm ~/.private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8
+            --file "$RUNNER_TEMP/export/PingScope.pkg" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Remove App Store Connect API key
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: rm -f "$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"

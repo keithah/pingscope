@@ -152,18 +152,27 @@ public struct HistoryWeeklyDigest: Equatable, Sendable {
     public let busiestInterface: String?
     public let busiestInterfaceLabel: String?
 
+    private static func uniqueHosts(_ hosts: [HostConfig]) -> [HostConfig] {
+        var seen = Set<UUID>()
+        return hosts.filter { seen.insert($0.id).inserted }
+    }
+
     public static func make(
         hosts: [HostConfig],
         samplesByHost: [UUID: [PingResult]],
         endingAt: Date
     ) -> HistoryWeeklyDigest? {
         let startDate = endingAt.addingTimeInterval(-windowDuration)
-        let rangedByHost = Dictionary(uniqueKeysWithValues: hosts.map { host in
-            let samples = (samplesByHost[host.id] ?? []).filter {
-                $0.timestamp >= startDate && $0.timestamp <= endingAt
-            }
-            return (host.id, samples)
-        })
+        let hosts = uniqueHosts(hosts)
+        let rangedByHost = Dictionary(
+            hosts.map { host in
+                let samples = (samplesByHost[host.id] ?? []).filter {
+                    $0.timestamp >= startDate && $0.timestamp <= endingAt
+                }
+                return (host.id, samples)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         let allSamples = hosts.flatMap { rangedByHost[$0.id] ?? [] }
         guard !allSamples.isEmpty else { return nil }
 
@@ -215,6 +224,7 @@ public struct HistoryWeeklyDigest: Equatable, Sendable {
         endingAt: Date
     ) -> HistoryWeeklyDigest? {
         let startDate = endingAt.addingTimeInterval(-windowDuration)
+        let hosts = uniqueHosts(hosts)
         let includedHostIDs = Set(hosts.map(\.id))
         var samplesByHost: [UUID: [HistoryWeeklyDigestSample]] = [:]
         for sample in samples where includedHostIDs.contains(sample.hostID)
@@ -551,10 +561,15 @@ public actor HistoryWeeklyDigestLoader {
                 samples: covering.value.samples,
                 endingAt: endingAt
             )
+            let retained = Self.prunedForRetention(
+                samples: covering.value.samples,
+                through: covering.value.coveredThrough,
+                since: covering.value.coveredSince
+            )
             insert(CacheEntry(
                 digest: digest,
-                samples: covering.value.samples,
-                coveredSince: covering.value.coveredSince,
+                samples: retained.samples,
+                coveredSince: retained.since,
                 coveredThrough: covering.value.coveredThrough
             ), for: key)
             releaseReservation(reservationID)
@@ -642,15 +657,23 @@ public actor HistoryWeeklyDigestLoader {
                 await self.finishCancelledFlight(flightID, for: key)
                 return
             }
-            let samples = collector.samples().sorted(by: Self.isSampleOrderedBefore)
+            let allSamples = collector.samples().sorted(by: Self.isSampleOrderedBefore)
+            // Prune retained samples to the covered window: tail-load
+            // entries otherwise accumulate every sample since first load
+            // in RAM for the life of the (stable) mutation revision.
+            let retained = Self.prunedForRetention(
+                samples: allSamples,
+                through: plan.queryThrough,
+                since: plan.coveredSince
+            )
             let result = LoadResult(
                 digest: HistoryWeeklyDigest.make(
                     hosts: plan.hosts,
-                    samples: samples,
+                    samples: allSamples,
                     endingAt: plan.queryThrough
                 ),
-                samples: samples,
-                since: plan.coveredSince,
+                samples: retained.samples,
+                since: retained.since,
                 through: plan.queryThrough
             )
             await self.finishFlight(result, for: key, flightID: flightID)
@@ -743,6 +766,20 @@ public actor HistoryWeeklyDigestLoader {
         }
     }
 
+    /// Drops samples older than the digest window ending at `through` and
+    /// advances `since` to match, so retained entries stay window-sized.
+    /// Covering checks only need `coveredSince <= cutoff`, and any future
+    /// cutoff is >= the pruned bound for a later `through`.
+    private static func prunedForRetention(
+        samples: [HistoryWeeklyDigestSample],
+        through: Date,
+        since: Date
+    ) -> (samples: [HistoryWeeklyDigestSample], since: Date) {
+        let floor = through.addingTimeInterval(-HistoryWeeklyDigest.windowDuration)
+        guard floor > since else { return (samples, since) }
+        return (samples.filter { $0.timestamp >= floor }, floor)
+    }
+
     private static func isSampleOrderedBefore(
         _ lhs: HistoryWeeklyDigestSample,
         _ rhs: HistoryWeeklyDigestSample
@@ -780,7 +817,10 @@ private final class WeeklyDigestSampleCollector: @unchecked Sendable {
     private var samplesByID: [UUID: HistoryWeeklyDigestSample]
 
     init(_ baseSamples: [HistoryWeeklyDigestSample]) {
-        samplesByID = Dictionary(uniqueKeysWithValues: baseSamples.map { ($0.id, $0) })
+        samplesByID = Dictionary(
+            baseSamples.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
     }
 
     func insert(_ sample: HistoryWeeklyDigestSample) {

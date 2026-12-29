@@ -116,6 +116,28 @@ final class HistoryExportServiceTests: XCTestCase {
         XCTAssertEqual(report.uptimePercent, metrics.uptimePercent)
     }
 
+    func testReportDestinationSlugCapsUTF8BytesWithoutSplittingGraphemes() {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let planner = HistoryReportFilePlanner(temporaryDirectory: directory)
+        let combiningHostName = String(repeating: "a\u{0301}\u{0302}\u{0303}", count: 80)
+
+        let destination = planner.destination(hostName: combiningHostName, format: .png)
+
+        let slug = HistoryExportSlug.slug(combiningHostName)
+        XCTAssertLessThanOrEqual(slug.utf8.count, 96)
+        XCTAssertFalse(slug.hasPrefix("-"))
+        XCTAssertFalse(slug.hasSuffix("-"))
+        XCTAssertLessThanOrEqual(destination.lastPathComponent.utf8.count, 255)
+        XCTAssertEqual(HistoryExportSlug.slug("---"), "history")
+        XCTAssertFalse(slug.isEmpty)
+        XCTAssertTrue(
+            slug.allSatisfy { $0.unicodeScalars.count == 4 },
+            "truncation must keep each a+combining-marks grapheme intact"
+        )
+        XCTAssertEqual(slug.unicodeScalars.count, slug.count * 4)
+    }
+
     func testPNGAndPDFPlansUseUniqueFilenamesAndExtensions() {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -163,6 +185,36 @@ final class HistoryExportServiceTests: XCTestCase {
 
         XCTAssertNil(payload)
         XCTAssertFalse(FileManager.default.fileExists(atPath: partialDestination?.path ?? ""))
+    }
+
+    func testStructuredExportServiceScopedTemporaryCleanupRemovesOnlyRegularFilesUnderRoot() throws {
+        let fileManager = FileManager.default
+        let base = temporaryDirectory()
+        defer { try? fileManager.removeItem(at: base) }
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let nestedDirectory = root.appendingPathComponent("nested", isDirectory: true)
+        let outside = base.appendingPathComponent("outside", isDirectory: true)
+        let siblingPrefix = base.appendingPathComponent("root-other", isDirectory: true)
+        for directory in [nestedDirectory, outside, siblingPrefix] {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let insideFile = root.appendingPathComponent("inside.csv")
+        let outsideFile = outside.appendingPathComponent("outside.csv")
+        let siblingPrefixFile = siblingPrefix.appendingPathComponent("sibling.csv")
+        for file in [insideFile, outsideFile, siblingPrefixFile] {
+            try Data("data".utf8).write(to: file)
+        }
+        let service = HistoryStructuredExportService(temporaryDirectory: root)
+
+        service.removeTemporaryFiles([insideFile, nestedDirectory, outsideFile, siblingPrefixFile])
+
+        XCTAssertFalse(fileManager.fileExists(atPath: insideFile.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: nestedDirectory.path), "directories are not deleted")
+        XCTAssertTrue(fileManager.fileExists(atPath: outsideFile.path), "out-of-root files are untouched")
+        XCTAssertTrue(
+            fileManager.fileExists(atPath: siblingPrefixFile.path),
+            "a sibling sharing the root name prefix is not under the root"
+        )
     }
 
     func testSelectedHostAndRangeCutoffReachExportOperation() async throws {
@@ -229,6 +281,101 @@ final class HistoryExportServiceTests: XCTestCase {
 
         XCTAssertTrue(files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
         XCTAssertNil(coordinator.sharePayload)
+    }
+
+    func testDifferentSharePayloadDismissalKeepsUnsharedHistoryExport() async throws {
+        let coordinator = makeCoordinator()
+        await coordinator.requestExport(host: .defaultInternet, range: .h4, format: .text, now: .now)
+        let historyPayload = try XCTUnwrap(coordinator.sharePayload)
+        let diagnosticsPayloadID = UUID()
+
+        coordinator.activityDidFinish(completed: true, payloadID: diagnosticsPayloadID)
+        coordinator.activityDidFinish(completed: false, payloadID: diagnosticsPayloadID)
+
+        XCTAssertEqual(coordinator.sharePayload, historyPayload)
+        XCTAssertTrue(historyPayload.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        coordinator.activityDidFinish(completed: false, payloadID: historyPayload.id)
+        XCTAssertNil(coordinator.sharePayload)
+        XCTAssertTrue(historyPayload.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+    }
+
+    func testLateDismissalForPreviousPayloadKeepsNewHistoryExport() async throws {
+        let coordinator = makeCoordinator()
+        await coordinator.requestExport(host: .defaultInternet, range: .h4, format: .text, now: .now)
+        let previousPayload = try XCTUnwrap(coordinator.sharePayload)
+        coordinator.activityDidFinish(completed: true, payloadID: previousPayload.id)
+        await coordinator.requestExport(host: .defaultInternet, range: .h1, format: .json, now: .now)
+        let currentPayload = try XCTUnwrap(coordinator.sharePayload)
+
+        coordinator.activityDidFinish(completed: false, payloadID: previousPayload.id)
+
+        XCTAssertEqual(coordinator.sharePayload, currentPayload)
+        XCTAssertTrue(currentPayload.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        coordinator.activityDidFinish(completed: true, payloadID: currentPayload.id)
+        XCTAssertNil(coordinator.sharePayload)
+        XCTAssertTrue(currentPayload.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+    }
+
+    func testPresentedHistoryFilesSurviveReplacementUntilTheirOwnDismissal() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = PresentedHistoryExportService(directory: directory)
+        let coordinator = HistoryExportCoordinator(store: HistoryExportRecordingStore(), service: service)
+        await coordinator.requestExport(host: .defaultInternet, range: .h4, format: .text)
+        let presented = try XCTUnwrap(coordinator.sharePayload)
+        coordinator.activityWillPresent(payloadID: presented.id)
+
+        await coordinator.requestExport(host: .defaultInternet, range: .h1, format: .json)
+        let replacement = try XCTUnwrap(coordinator.sharePayload)
+        XCTAssertTrue(presented.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(replacement.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(service.removedFiles.isEmpty)
+
+        coordinator.activityDidFinish(completed: true, payloadID: presented.id)
+        coordinator.activityDidFinish(completed: false, payloadID: presented.id)
+        coordinator.activityDidFinish(completed: false, payloadID: UUID())
+        XCTAssertEqual(service.removedFiles, presented.files, "duplicate/foreign dismissal must not remove the pending export")
+        XCTAssertEqual(coordinator.sharePayload, replacement)
+        XCTAssertTrue(presented.files.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(replacement.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+
+        coordinator.activityWillPresent(payloadID: replacement.id)
+        coordinator.activityDidFinish(completed: false, payloadID: replacement.id)
+        XCTAssertEqual(service.removedFiles, presented.files + replacement.files)
+        XCTAssertNil(coordinator.sharePayload)
+    }
+
+    func testPresentedHistoryDismissalDoesNotCancelReplacementStillExporting() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suspended = XCTestExpectation(description: "replacement export is suspended")
+        let service = PresentedHistoryExportService(directory: directory, replacementSuspended: suspended)
+        defer { service.releaseReplacement() }
+        let coordinator = HistoryExportCoordinator(store: HistoryExportRecordingStore(), service: service)
+        await coordinator.requestExport(host: .defaultInternet, range: .h4, format: .text)
+        let presented = try XCTUnwrap(coordinator.sharePayload)
+        coordinator.activityWillPresent(payloadID: presented.id)
+        let replacementTask = Task { @MainActor in
+            await coordinator.requestExport(host: .defaultInternet, range: .h1, format: .json)
+        }
+        defer { replacementTask.cancel() }
+        let waitResult = await XCTWaiter.fulfillment(of: [suspended], timeout: 2)
+        XCTAssertEqual(waitResult, .completed)
+        XCTAssertNil(coordinator.sharePayload)
+        XCTAssertTrue(presented.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+
+        coordinator.activityDidFinish(completed: false, payloadID: presented.id)
+        coordinator.activityDidFinish(completed: false, payloadID: presented.id)
+        XCTAssertEqual(service.removedFiles, presented.files)
+        service.releaseReplacement()
+        await replacementTask.value
+
+        let replacement = try XCTUnwrap(coordinator.sharePayload)
+        XCTAssertNotEqual(replacement.id, presented.id)
+        XCTAssertTrue(replacement.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertEqual(service.removedFiles, presented.files)
+        coordinator.activityDidFinish(completed: true, payloadID: replacement.id)
+        XCTAssertEqual(service.removedFiles, presented.files + replacement.files)
     }
 
     func testExportErrorIsNonfatalStateAndDoesNotMutateHistorySelectionOrSamples() async {
@@ -304,6 +451,55 @@ final class HistoryExportServiceTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+}
+
+@MainActor
+private final class PresentedHistoryExportService: HistoryExportServicing {
+    private let directory: URL
+    private let replacementSuspended: XCTestExpectation?
+    private var replacementContinuation: CheckedContinuation<Void, Never>?
+    private var replacementReleased = false
+    private var exportCount = 0
+    private(set) var removedFiles: [URL] = []
+
+    init(directory: URL, replacementSuspended: XCTestExpectation? = nil) {
+        self.directory = directory
+        self.replacementSuspended = replacementSuspended
+    }
+
+    func export(
+        store: any PingHistoryStore,
+        host: HostConfig,
+        range: HistoryRange,
+        format: HistoryExportFormat,
+        now: Date
+    ) async throws -> HistorySharePayload {
+        exportCount += 1
+        let file = directory.appendingPathComponent(UUID().uuidString)
+        try Data("export".utf8).write(to: file)
+        if exportCount == 2, let replacementSuspended {
+            replacementSuspended.fulfill()
+            await withCheckedContinuation { continuation in
+                if replacementReleased {
+                    continuation.resume()
+                } else {
+                    replacementContinuation = continuation
+                }
+            }
+        }
+        return HistorySharePayload(files: [file])
+    }
+
+    func releaseReplacement() {
+        replacementReleased = true
+        replacementContinuation?.resume()
+        replacementContinuation = nil
+    }
+
+    func removeTemporaryFiles(_ files: [URL]) {
+        removedFiles.append(contentsOf: files)
+        files.forEach { try? FileManager.default.removeItem(at: $0) }
     }
 }
 

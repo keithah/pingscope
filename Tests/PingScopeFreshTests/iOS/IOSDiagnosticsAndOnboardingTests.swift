@@ -33,11 +33,26 @@ final class IOSDiagnosticsAndOnboardingTests: XCTestCase {
         XCTAssertTrue(first); XCTAssertTrue(changed); XCTAssertTrue(returned); XCTAssertFalse(repeated); XCTAssertTrue(elapsed)
     }
 
+    func testDiagnosticsKeepsNewestUniqueSamplesAcrossHosts() {
+        let now = Date()
+        let failure = PingResult.failure(hostID: UUID(), reason: .timeout, timestamp: now)
+        let peer = UUID()
+        let older = (1...100).map { age in
+            PingResult.success(hostID: peer, latency: .milliseconds(8), timestamp: now.addingTimeInterval(-Double(age)))
+        }
+        let selected = PingScopeIOSDiagnosticsBundle.recentSamples(from: [failure, failure] + older)
+        XCTAssertEqual(selected.count, 100)
+        XCTAssertEqual(selected.last?.id, failure.id)
+        XCTAssertEqual(selected.first?.id, older[98].id)
+        XCTAssertEqual(Set(selected.map(\.id)).count, 100)
+    }
+
     func testDiagnosticsBundleContainsAppMetadataConfigurationAndLog() {
         let bundle = PingScopeIOSDiagnosticsBundle.text(
             metadata: .init(appName: "PingScope", version: "2.0", build: "200", buildFlavor: "App Store"),
             logText: "probe failed: timeout",
-            hosts: [.defaultInternet],
+            hosts: [.defaultInternet, HostConfig(displayName: "Future", address: "future.example")
+                .preservingForeignMethodRawValue("quic")],
             recentSamples: [],
             privacy: .redacted
         )
@@ -47,6 +62,7 @@ final class IOSDiagnosticsAndOnboardingTests: XCTestCase {
         XCTAssertTrue(bundle.contains("Version: 2.0 (200)"))
         XCTAssertTrue(bundle.contains("Build flavor: App Store"))
         XCTAssertTrue(bundle.contains("Cloudflare DNS · ICMP"))
+        XCTAssertTrue(bundle.contains("Future · QUIC (unsupported)"))
         XCTAssertFalse(bundle.contains(HostConfig.defaultInternet.address))
         XCTAssertTrue(bundle.contains("probe failed: timeout"))
     }
@@ -76,6 +92,27 @@ final class IOSDiagnosticsAndOnboardingTests: XCTestCase {
         XCTAssertFalse(bundle.contains("Office Wi-Fi"))
         XCTAssertTrue(bundle.contains("Network name: <redacted>"))
         XCTAssertTrue(bundle.contains("Location: <redacted>"))
+    }
+
+    func testRedactedDiagnosticsCoverNestedNetworkNamesAndStructuredLogFields() {
+        let sample = PingResult.success(
+            hostID: UUID(), latency: .milliseconds(24),
+            location: SampleLocation(latitude: 37, longitude: -122, networkName: "Home, west")
+        )
+        let bundle = PingScopeIOSDiagnosticsBundle.text(
+            metadata: .init(appName: "PingScope", version: "2.0", build: "200", buildFlavor: "App Store"),
+            logText: """
+            last seen on Home, west
+            {"ssid":"Coffee, shop; annex","latitude":3.42e+1}
+            lat=+42.75 lng=-10.99
+            probe failed: timeout
+            """,
+            hosts: [], recentSamples: [sample], privacy: .redacted
+        )
+        for value in ["Home, west", "Coffee", "shop", "annex", "3.42", "42.75", "10.99"] {
+            XCTAssertFalse(bundle.contains(value), value)
+        }
+        XCTAssertTrue(bundle.contains("probe failed: timeout"))
     }
 
     func testDiagnosticsBundleMayIncludeCoordinatesAndNetworkNamesAfterExplicitOptIn() {

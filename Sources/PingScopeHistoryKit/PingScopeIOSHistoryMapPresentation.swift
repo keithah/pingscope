@@ -49,13 +49,15 @@ public struct HistoryMapPoint: Equatable, Identifiable, Sendable {
         latitude = location.latitude
         longitude = location.longitude
         timestamp = sample.timestamp
-        let finiteLatency = sample.latency.map(\.milliseconds).flatMap { $0.isFinite ? $0 : nil }
+        // Imported samples can carry finite values that overflow an integer
+        // when rounded for the map labels. Keep the point and omit those fields.
+        let finiteLatency = sample.latency.map(\.milliseconds).flatMap(Self.displayableMeasurement)
         latencyMilliseconds = finiteLatency
-        isSuccess = sample.isSuccess
-        horizontalAccuracy = location.horizontalAccuracy
+        isSuccess = sample.isSuccess && finiteLatency != nil
+        horizontalAccuracy = location.horizontalAccuracy.flatMap(Self.displayableMeasurement)
         networkName = location.networkName
         networkInterface = location.networkInterface
-        if !sample.isSuccess {
+        if !isSuccess {
             quality = .failure
         } else if let finiteLatency, finiteLatency < 30 {
             quality = .fast
@@ -64,6 +66,11 @@ public struct HistoryMapPoint: Equatable, Identifiable, Sendable {
         } else {
             quality = .slow
         }
+    }
+
+    private static func displayableMeasurement(_ value: Double) -> Double? {
+        guard value >= 0, Int(exactly: value.rounded()) != nil else { return nil }
+        return value
     }
 }
 

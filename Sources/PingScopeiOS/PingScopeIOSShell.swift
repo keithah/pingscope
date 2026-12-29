@@ -3,6 +3,22 @@ import PingScopeCore
 import PingScopeHistoryKit
 import SwiftUI
 
+/// Revisit a visible map when its first tagged reading reaches recent history.
+/// Ordinary probe results should not trigger another full-range history query.
+struct HistoryRefreshID: Equatable {
+    let selection: PingScopeIOSHistorySelection
+    let mapLens: HistoryMapLens?
+    let hasLocatedSamples: Bool
+
+    init(selection: PingScopeIOSHistorySelection, lens: HistoryLens, mapLens: HistoryMapLens, recent: [PingResult]) {
+        self.selection = selection
+        self.mapLens = lens == .map ? mapLens : nil
+        self.hasLocatedSamples = lens == .map && recent.contains {
+            $0.hostID == selection.hostID && $0.location != nil
+        }
+    }
+}
+
 public enum PingScopeIOSRunControlAction: Equatable, Sendable {
     case start(MonitorSessionDuration)
     case stop
@@ -10,6 +26,21 @@ public enum PingScopeIOSRunControlAction: Equatable, Sendable {
     public static func selectionChanged(to duration: MonitorSessionDuration?) -> PingScopeIOSRunControlAction {
         guard let duration else { return .stop }
         return .start(duration)
+    }
+
+    /// Maps a tap on a Run control segment. A repeated tap on an active
+    /// non-Stop segment is a no-op, while Stop must always be deliverable
+    /// even when it is already the selected segment (e.g. an ended/pending
+    /// zero-host session) so the picker can still cancel it.
+    public static func action(
+        selecting duration: MonitorSessionDuration?,
+        currentSessionEnded: Bool,
+        currentDuration: MonitorSessionDuration?
+    ) -> PingScopeIOSRunControlAction? {
+        if !currentSessionEnded, duration != nil, duration == currentDuration {
+            return nil
+        }
+        return selectionChanged(to: duration)
     }
 }
 
@@ -200,6 +231,37 @@ public struct PingScopeIOSAllHostsGraphPresentation: Equatable, Sendable {
     public func graphData(for hostID: UUID) -> PingScopeIOSLatencyGraphData? {
         graphDataByHostID[hostID]
     }
+
+    func graphData(for row: PingScopeIOSHostRowSnapshot, scope: PingScopeIOSHostScope) -> PingScopeIOSLatencyGraphData {
+        if scope == .focused, let first = row.samples.first, let last = row.samples.last {
+            return PingScopeIOSLatencyGraphData(
+                samples: row.samples,
+                startDate: min(first.timestamp, last.timestamp.addingTimeInterval(-1)),
+                endDate: last.timestamp
+            )
+        }
+        return graphData(for: row.hostID) ?? PingScopeIOSLatencyGraphData(
+            samples: row.samples, startDate: startDate, endDate: endDate
+        )
+    }
+}
+
+/// The star tracks the last focus even when the coordinator monitors every host.
+struct HostsTabRow {
+    let showsActiveStar: Bool
+    let usesFocusedSession: Bool
+    let telemetry: PingScopeIOSHostRowSnapshot?
+
+    init(
+        hostID: UUID,
+        selectedHostID: UUID,
+        scope: PingScopeIOSHostScope,
+        cachedRows: [UUID: PingScopeIOSHostRowSnapshot]
+    ) {
+        showsActiveStar = hostID == selectedHostID
+        usesFocusedSession = scope == .focused && showsActiveStar
+        telemetry = usesFocusedSession ? nil : cachedRows[hostID]
+    }
 }
 
 public struct PingScopeIOSAllHostsRowPresentation: Equatable, Sendable {
@@ -235,6 +297,13 @@ public struct PingScopeIOSAllHostsRowPresentation: Equatable, Sendable {
 public enum PingScopeIOSHostRowAction: Equatable, Sendable {
     case focus
     case edit
+
+    func accessibilityHint(for displayName: String) -> String {
+        switch self {
+        case .focus: "Double-tap to focus \(displayName)."
+        case .edit: "Double-tap to edit \(displayName)."
+        }
+    }
 }
 
 public enum PingScopeIOSDisplayMode: String, CaseIterable, Identifiable, Sendable {
@@ -423,17 +492,13 @@ public enum PingScopeIOSAllHostsMonitorPresentation {
         let latencyDescription = isUnavailable
             ? "unavailable"
             : "\(Int((row.latestLatencyMilliseconds ?? 0).rounded())) milliseconds"
-        let actionAccessibilityHint = switch action {
-        case .focus: "Double-tap to focus \(displayName)."
-        case .edit: "Double-tap to edit \(displayName)."
-        }
         return PingScopeIOSAllHostsRowPresentation(
             displayName: displayName,
             displayStatus: displayStatus,
             latencyText: latencyText,
             cacheLabel: row.isCached ? "Cached" : nil,
             accessibilityLabel: "\(displayName), \(row.endpointCaption), \(statusText), \(latencyDescription)",
-            actionAccessibilityHint: actionAccessibilityHint,
+            actionAccessibilityHint: action.accessibilityHint(for: displayName),
             resolvedColor: row.resolvedColor
         )
     }
@@ -1129,24 +1194,55 @@ public struct PingScopeIOSRootView: View {
     }
 
     private var runControl: some View {
-        Picker("Run", selection: Binding(
-            get: { session?.phase() == .ended ? nil : session?.duration },
-            set: { duration in
-                switch PingScopeIOSRunControlAction.selectionChanged(to: duration) {
-                case .start(let duration):
-                    onStart(duration)
-                case .stop:
-                    onStop()
-                }
-            }
-        )) {
-            Text("Live").tag(Optional(MonitorSessionDuration.continuous))
-            Text("30s").tag(Optional(MonitorSessionDuration.thirtySeconds))
-            Text("1m").tag(Optional(MonitorSessionDuration.oneMinute))
-            Text("Stop").tag(Optional<MonitorSessionDuration>.none)
+        let selectedDuration = session?.phase() == .ended ? nil : session?.duration
+        return HStack(spacing: 4) {
+            runControlSegment(label: Text("Live"), duration: .continuous, selectedDuration: selectedDuration)
+            runControlSegment(label: Text("30s"), duration: .thirtySeconds, selectedDuration: selectedDuration)
+            runControlSegment(label: Text("1m"), duration: .oneMinute, selectedDuration: selectedDuration)
+            runControlSegment(label: Text("Stop"), duration: nil, selectedDuration: selectedDuration)
         }
-        .pickerStyle(.segmented)
+        .padding(3)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 9))
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Run duration")
+    }
+
+    private func runControlSegment<Label: View>(
+        label: Label,
+        duration: MonitorSessionDuration?,
+        selectedDuration: MonitorSessionDuration?
+    ) -> some View {
+        let isSelected = selectedDuration == duration
+        let title = duration?.displayName ?? "Stop"
+        return Button {
+            // Evaluate expiry at tap time: a finite session can end between
+            // the body render and the user's tap.
+            guard let action = PingScopeIOSRunControlAction.action(
+                selecting: duration,
+                currentSessionEnded: session?.phase() == .ended,
+                currentDuration: session?.duration
+            ) else { return }
+            switch action {
+            case .start(let duration):
+                onStart(duration)
+            case .stop:
+                onStop()
+            }
+        } label: {
+            label
+                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.18) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func otherHostsCard(
@@ -1163,6 +1259,9 @@ public struct PingScopeIOSRootView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
+                Text("Not currently monitored. Tap a host to switch focus, or switch to All Hosts above.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 ForEach(Array(others)) { host in
                     Button {
                         onSelectHost(host.id)
@@ -1177,7 +1276,7 @@ public struct PingScopeIOSRootView: View {
                                 allHostsGraphPresentation: allHostsGraphPresentation
                             )
                         } else {
-                            hostRow(host, isActive: false, showsSparkline: true)
+                            hostRow(host, action: .focus, isActive: false, showsSparkline: true)
                         }
                     }
                     .buttonStyle(.plain)
@@ -1259,17 +1358,24 @@ public struct PingScopeIOSRootView: View {
                     Button {
                         editingHost = listedHost
                     } label: {
-                        if listedHost.id != host.id, let row = cachedRows[listedHost.id] {
+                        let item = HostsTabRow(
+                            hostID: listedHost.id, selectedHostID: host.id, scope: hostScope, cachedRows: cachedRows
+                        )
+                        if let row = item.telemetry {
                             allHostsRow(
                                 row,
                                 presentation: PingScopeIOSAllHostsMonitorPresentation.rowPresentation(
                                     for: row,
                                     action: .edit
                                 ),
-                                allHostsGraphPresentation: allHostsGraphPresentation
+                                allHostsGraphPresentation: allHostsGraphPresentation,
+                                showsActiveStar: item.showsActiveStar
                             )
                         } else {
-                            hostRow(listedHost, isActive: listedHost.id == host.id, showsSparkline: true)
+                            hostRow(
+                                listedHost, action: .edit, isActive: item.usesFocusedSession,
+                                showsSparkline: true, showsActiveStar: item.showsActiveStar
+                            )
                         }
                     }
                     .buttonStyle(.plain)
@@ -1340,7 +1446,9 @@ public struct PingScopeIOSRootView: View {
             onShare: onShareHistory,
             onShareReport: onShareHistoryReport
         )
-        .task(id: selection) {
+        .task(id: HistoryRefreshID(
+            selection: selection, lens: decision.effectiveLens, mapLens: historyMapLens, recent: historySamples
+        )) {
             await onRefreshHistory(selection.hostID, selection.range)
         }
     }
@@ -1555,13 +1663,16 @@ public struct PingScopeIOSRootView: View {
         .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
     }
 
-    private func hostRow(_ listedHost: HostConfig, isActive: Bool, showsSparkline: Bool) -> some View {
+    private func hostRow(
+        _ listedHost: HostConfig, action: PingScopeIOSHostRowAction,
+        isActive: Bool, showsSparkline: Bool, showsActiveStar: Bool = false
+    ) -> some View {
         let color = PingScopeIOSAllHostsMonitorPresentation
             .graphIdentityColor(for: listedHost)
             .swiftUIColor
         return HStack(spacing: 10) {
             Circle()
-                .fill(color)
+                .fill(isActive ? color : Color.secondary.opacity(0.35))
                 .frame(width: 9, height: 9)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -1569,7 +1680,7 @@ public struct PingScopeIOSRootView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if isActive {
+                    if showsActiveStar {
                         Image(systemName: "star.fill")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.blue)
@@ -1589,45 +1700,49 @@ public struct PingScopeIOSRootView: View {
                     color: color
                 )
                     .frame(width: 58, height: 28)
+                    .opacity(isActive ? 1 : 0.18)
             }
-            Text(isActive ? latencyValue(health.latestResult?.latency?.milliseconds) : "--")
-                .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                .foregroundStyle(color)
+            if isActive {
+                Text(latencyValue(health.latestResult?.latency?.milliseconds))
+                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(color)
+            } else {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityHint(action.accessibilityHint(for: listedHost.displayName.isEmpty ? "New Host" : listedHost.displayName))
     }
 
     private func allHostsRow(
         _ row: PingScopeIOSHostRowSnapshot,
         presentation: PingScopeIOSAllHostsRowPresentation,
         allHostsGraphPresentation: PingScopeIOSAllHostsGraphPresentation,
-        isSelected: Bool = false
+        isSelected: Bool = false,
+        showsActiveStar: Bool = false
     ) -> some View {
         let color = presentation.resolvedColor.swiftUIColor
-        let graphData: PingScopeIOSLatencyGraphData
-        if hostScope == .focused, let firstSample = row.samples.first, let lastSample = row.samples.last {
-            graphData = PingScopeIOSLatencyGraphData(
-                samples: row.samples,
-                startDate: min(firstSample.timestamp, lastSample.timestamp.addingTimeInterval(-1)),
-                endDate: lastSample.timestamp
-            )
-        } else {
-            graphData = allHostsGraphPresentation.graphData(for: row.hostID) ?? PingScopeIOSLatencyGraphData(
-                samples: row.samples,
-                range: selectedGraphRange,
-                endDate: allHostsPresentationEndDate
-            )
-        }
+        let hasData = row.hasMeasurements
+        let graphData = allHostsGraphPresentation.graphData(for: row, scope: hostScope)
         return HStack(spacing: 10) {
             Circle()
-                .fill(color)
+                .fill(hasData ? color : Color.secondary.opacity(0.35))
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 2) {
-                Text(presentation.displayName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(presentation.displayName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if showsActiveStar {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.blue)
+                    }
+                }
                 Text(row.endpointCaption)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -1647,10 +1762,19 @@ public struct PingScopeIOSRootView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
+                } else if !hasData {
+                    Text("Idle")
+                        .font(.system(size: 9, weight: .bold))
+                        .textCase(.uppercase)
+                        .tracking(0.4)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
                 }
                 Text(presentation.latencyText)
                     .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(color)
+                    .foregroundStyle(hasData ? color : Color.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
@@ -1714,7 +1838,7 @@ public struct PingScopeIOSRootView: View {
     }
 
     private func endpointText(_ host: HostConfig) -> String {
-        "\(host.method.rawValue.uppercased()) \(host.address)"
+        "\(host.methodDisplayName) \(host.address)"
     }
 
     private func stepRange(_ direction: Int) {

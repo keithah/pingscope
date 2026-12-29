@@ -44,11 +44,20 @@ public struct PingScopeIOSDiagnosticsPrivacy: Equatable, Sendable {
 }
 
 public enum PingScopeIOSDiagnosticsBundle {
+    /// History, focused probes and cached peer rows can contain the same sample.
+    public static func recentSamples(from samples: [PingResult]) -> [PingResult] {
+        var seen = Set<UUID>()
+        let unique = samples.filter { seen.insert($0.id).inserted }
+        return Array(unique.sorted { $0.timestamp < $1.timestamp }.suffix(100))
+    }
+
     private static let networkNameExpression = try! NSRegularExpression(
-        pattern: #"(?i)(ssid|network(?: name)?)\s*[=:]\s*[^\n,;]+"#
+        // Unquoted SSIDs can contain commas and semicolons. Only a line break
+        // reliably ends a free-form value.
+        pattern: #"(?i)\b(ssid|network(?:[ _-]?name)?)["']?\h*[=:]\h*(?:"(?:\\.|[^"\\\r\n])*"|[^\r\n]+)"#
     )
     private static let locationExpression = try! NSRegularExpression(
-        pattern: #"(?i)(latitude|longitude|lat|lon)\s*[=:]\s*-?\d+(?:\.\d+)?"#
+        pattern: #"(?i)\b(latitude|longitude|lat|lon|lng)["']?\h*[=:]\h*["']?[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?"#
     )
     public static func text(
         metadata: PingScopeIOSDiagnosticsMetadata,
@@ -69,7 +78,7 @@ public enum PingScopeIOSDiagnosticsBundle {
         if hosts.isEmpty {
             lines.append("- None")
         } else {
-            lines.append(contentsOf: hosts.map { "- \($0.displayName) · \($0.method.rawValue.uppercased())" })
+            lines.append(contentsOf: hosts.map { "- \($0.displayName) · \($0.methodDisplayName)" })
         }
 
         lines.append(contentsOf: ["", "Recent samples:"])
@@ -115,6 +124,7 @@ public enum PingScopeIOSDiagnosticsBundle {
         var literals = Set<String>()
         if !privacy.includesNetworkNames {
             literals.formUnion(samples.compactMap(\.networkName))
+            literals.formUnion(samples.compactMap(\.location?.networkName))
         }
         if !privacy.includesLocation {
             for location in samples.compactMap(\.location) {

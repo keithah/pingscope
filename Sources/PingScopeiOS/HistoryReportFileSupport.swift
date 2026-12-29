@@ -1,5 +1,31 @@
 import Foundation
 
+/// Shared export filename slug. Truncation matters: display names have no
+/// length cap, and an over-long slug makes every export fail with
+/// ENAMETOOLONG. Cap at 96 UTF-8 bytes (not characters: combining clusters can
+/// be many bytes each), leaving ample room for prefix + UUID + suffix.
+enum HistoryExportSlug {
+    static func slug(_ value: String) -> String {
+        let mapped = value.lowercased()
+            .map { $0.isLetter || $0.isNumber ? $0 : "-" }
+            .reduce(into: "") { result, character in
+                if character != "-" || result.last != "-" { result.append(character) }
+            }
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        var truncated = ""
+        var byteCount = 0
+        for character in mapped {
+            let piece = String(character)
+            let pieceBytes = piece.utf8.count
+            if byteCount + pieceBytes > 96 { break }
+            truncated.append(character)
+            byteCount += pieceBytes
+        }
+        truncated = truncated.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return truncated.isEmpty ? "history" : truncated
+    }
+}
+
 public enum HistoryReportFormat: String, CaseIterable, Identifiable, Sendable {
     case png
     case pdf
@@ -21,16 +47,7 @@ public struct HistoryReportFilePlanner: Sendable {
     }
 
     public func destination(hostName: String, format: HistoryReportFormat) -> URL {
-        let slug = hostName
-            .lowercased()
-            .map { $0.isLetter || $0.isNumber ? $0 : "-" }
-            .reduce(into: "") { result, character in
-                if character != "-" || result.last != "-" {
-                    result.append(character)
-                }
-            }
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        let prefix = slug.isEmpty ? "history" : slug
+        let prefix = HistoryExportSlug.slug(hostName)
         return temporaryDirectory.appendingPathComponent(
             "pingscope-\(prefix)-\(UUID().uuidString).\(format.fileExtension)",
             isDirectory: false
