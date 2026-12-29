@@ -1287,6 +1287,18 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         )
     }
 
+    func testPurgeWhileParkingFailedActivationWinsOverRetryPreference() async {
+        let suite = "PurgeWhileParking.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = RecordingActivationService(status: .failed("offline"), purgeOnDisable: suite)
+        let controller = PingScopeCloudSyncActivationController(service: service, defaultsSuiteName: suite)
+        let state = await controller.setEnabledByUser(true, hosts: [])
+        XCTAssertFalse(PingScopeCloudSyncPreference.isEnabled(in: defaults))
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertFalse(state.statusText.contains("retry"))
+    }
+
     func testManualEnableFailureKeepsPersistedPreferenceAndSkipsAutomaticFailureCount() async {
         let suiteName = "CloudSyncManualEnableTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -4311,10 +4323,12 @@ private struct ThrowingCloudKitContainerProvider: CloudKitContainerProviding {
 
 private actor RecordingActivationService: PingScopeCloudSyncControlling {
     private var currentStatus: PingScopeCloudSyncStatus
+    private let purgeOnDisable: String?
     private var enableCalls = 0
     private var disableCalls = 0
 
-    init(status: PingScopeCloudSyncStatus) {
+    init(status: PingScopeCloudSyncStatus, purgeOnDisable: String? = nil) {
+        self.purgeOnDisable = purgeOnDisable
         self.currentStatus = status
     }
 
@@ -4323,6 +4337,9 @@ private actor RecordingActivationService: PingScopeCloudSyncControlling {
             enableCalls += 1
         } else {
             disableCalls += 1
+            if let purgeOnDisable, let defaults = UserDefaults(suiteName: purgeOnDisable) {
+                PingScopeCloudSyncPreference.recordConsent(false, in: defaults)
+            }
         }
     }
 

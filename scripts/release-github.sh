@@ -198,6 +198,8 @@ if [[ -z "${WIDGET_PROVISIONING_PROFILE}" || ! -f "${WIDGET_PROVISIONING_PROFILE
   exit 66
 fi
 
+python3 "${SCRIPT_DIR}/sync-privacy-policy.py" --check
+
 # Lookup only. Generating a new key on a fresh Mac would leave installed
 # versions unable to verify an ordinary update.
 # Prints the tool path, or nothing if it cannot be found. The `|| true` keeps

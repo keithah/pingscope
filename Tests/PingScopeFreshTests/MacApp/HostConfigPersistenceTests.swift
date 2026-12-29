@@ -186,6 +186,8 @@ final class HostConfigPersistenceTests: XCTestCase {
 
         let first = cache.recordQueued(hosts: [host])
         cache.recordUploadFinished(first, uploaded: false, now: base)
+        XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], retryEnabled: false, now: base.advanced(by: .seconds(600))))
+        XCTAssertTrue(cache.needsUpload(hostsByID: [:], retryEnabled: false, now: base))
         XCTAssertFalse(cache.needsUpload(hostsByID: [id: host], now: base.advanced(by: .seconds(1))))
         XCTAssertTrue(cache.needsUpload(hostsByID: [id: host], now: base.advanced(by: .seconds(3))))
 

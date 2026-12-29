@@ -1277,6 +1277,33 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertFalse(decisions.contains(.upstreamDown), "\(decisions)")
     }
 
+    func testPartialRecoveryAllowsIndependentPathFailureAndAnotherAggregateOutage() {
+        let hosts = ["A", "B", "C"].map { HostConfig(displayName: $0, address: "\($0).example") }
+        let rules = NotificationRuleSet(cooldown: .zero)
+        var health = Dictionary(uniqueKeysWithValues: hosts.map { host in
+            var state = HostHealth(hostID: host.id, thresholds: host.thresholds)
+            state.ingest(.failure(hostID: host.id, reason: .timeout))
+            return (host.id, state)
+        })
+        var coordinator = BroadOutageAlertCoordinator()
+        func observe() -> BroadOutageAggregateCandidate? {
+            coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules)
+        }
+        guard case .internetLoss = observe() else { return XCTFail("Expected aggregate loss") }
+        coordinator.recordDelivered(.internetLoss, hosts: hosts, healthByHost: health)
+        for host in hosts.dropFirst() {
+            health[host.id]?.ingest(.success(hostID: host.id, latency: .milliseconds(3)))
+            XCTAssertNil(observe())
+            XCTAssertTrue(coordinator.isPathAlertActive)
+        }
+        health[hosts[1].id]?.ingest(.failure(hostID: hosts[1].id, reason: .timeout))
+        XCTAssertNil(observe())
+        XCTAssertFalse(coordinator.isPathAlertActive)
+        coordinator.recordDelivered(.ispPathDown, hosts: hosts, healthByHost: health)
+        health[hosts[2].id]?.ingest(.failure(hostID: hosts[2].id, reason: .timeout))
+        guard case .internetLoss = observe() else { return XCTFail("New aggregate outage was suppressed") }
+    }
+
     func testPersistentHostFailureDoesNotMaskTheNextBroadOutage() {
         let a = HostConfig(displayName: "A", address: "a.example")
         let b = HostConfig(displayName: "B", address: "b.example")

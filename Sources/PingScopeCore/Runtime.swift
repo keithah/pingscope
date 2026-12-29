@@ -26,7 +26,7 @@ public struct HostTester: Sendable {
     }
 
     public func test(_ host: HostConfig) async -> PingResult {
-        guard host.isMeasurementSupported else {
+        guard host.hasSupportedMethod else {
             // Probing a newer build's method with the TCP fallback would
             // fabricate latency/failures for the wrong protocol.
             return .unsupportedMethod(for: host)
@@ -324,7 +324,7 @@ public actor HostStore {
 
     public func upsert(_ host: HostConfig) {
         let hadInternetHost = orderedHosts.contains {
-            $0.isEnabled && $0.isMeasurementSupported && !$0.measuresOnlyLocalNetwork
+            $0.isEnabled && $0.hasSupportedMethod && !$0.measuresOnlyLocalNetwork
         }
         if let index = orderedHosts.firstIndex(where: { $0.id == host.id }) {
             orderedHosts[index] = host
@@ -339,7 +339,7 @@ public actor HostStore {
         }
         let currentPrimary = orderedHosts.first { $0.id == primaryID }
         let primaryIsLocalOnly = currentPrimary?.measuresOnlyLocalNetwork ?? false
-        let primaryIsUnsupported = currentPrimary.map { !$0.isMeasurementSupported } ?? false
+        let primaryIsUnsupported = currentPrimary.map { !$0.hasSupportedMethod } ?? false
         if primaryID == nil
             || (!primaryIsExplicit && (
                 (primaryIsLocalOnly && !hadInternetHost && host.isEnabled && !host.measuresOnlyLocalNetwork)
@@ -546,7 +546,7 @@ public actor MeasurementScheduler {
         for host in sanitizedHosts {
             if !host.isEnabled {
                 disabledCount += 1
-            } else if !host.isMeasurementSupported {
+            } else if !host.hasSupportedMethod {
                 unsupportedCount += 1
             } else if !allowsLocalNetworkProbes, host.requiresLocalNetworkPermission {
                 localSuppressedCount += 1
@@ -1312,18 +1312,32 @@ public actor PingRuntime {
         previousGateway: String, currentGateway: String,
         deliver: @Sendable (AlertDecision) async -> Bool
     ) async -> Bool {
-        guard networkChangeDeliveryID == nil, !isDestructiveReset,
-              let decision = alertEngine.networkChangeCandidate(
+        await attemptNetworkChange(
+            previousGateway: previousGateway, currentGateway: currentGateway, deliver: deliver
+        ) == .delivered
+    }
+
+    public enum NetworkChangeDelivery: Sendable {
+        case delivered, suppressed, retry
+    }
+
+    public func attemptNetworkChange(
+        previousGateway: String, currentGateway: String,
+        deliver: @Sendable (AlertDecision) async -> Bool
+    ) async -> NetworkChangeDelivery {
+        guard !isDestructiveReset else { return .suppressed }
+        guard networkChangeDeliveryID == nil else { return .retry }
+        guard let decision = alertEngine.networkChangeCandidate(
                 previousGateway: previousGateway, currentGateway: currentGateway
-              ) else { return false }
+              ) else { return .suppressed }
         let deliveryID = UUID()
         networkChangeDeliveryID = deliveryID
         let delivered = await deliver(decision)
         // A reset may have retired this delivery and admitted a new one.
-        guard networkChangeDeliveryID == deliveryID else { return delivered }
+        guard networkChangeDeliveryID == deliveryID else { return delivered ? .delivered : .suppressed }
         networkChangeDeliveryID = nil
         if delivered { alertEngine.commitNetworkChange() }
-        return delivered
+        return delivered ? .delivered : .retry
     }
 
     public func evaluateNetworkChange(previousGateway: String?, currentGateway: String?, at date: Date = Date()) -> AlertDecision? {

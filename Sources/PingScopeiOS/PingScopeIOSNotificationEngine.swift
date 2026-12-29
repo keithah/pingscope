@@ -130,6 +130,7 @@ public actor PingScopeIOSNotificationEngine {
     private struct DeferredOutage: Sendable {
         let id = UUID()
         var attempt: PendingDelivery?
+        var hasRecovered = false
         var recovery: AlertDecisionEngine.TransitionAlertCandidate?
     }
     private var deferredOutages: [UUID: DeferredOutage] = [:]
@@ -253,9 +254,15 @@ public actor PingScopeIOSNotificationEngine {
               host.notifications != .muted,
               let hostLifetime = hostLifetimeByID[result.hostID] else { return }
 
-        if currentStatus == .down, deferredOutages[result.hostID]?.recovery != nil {
-            // A new outage supersedes any unconfirmed pair.
-            deferredOutages[result.hostID] = nil
+        if currentStatus == .down, deferredOutages[result.hostID]?.hasRecovered == true {
+            // Drop a superseded recovery, but the system may still accept the
+            // original down request. Keep its retry deadline across flaps.
+            if deferredOutages[result.hostID]?.attempt != nil {
+                deferredOutages[result.hostID]?.recovery = nil
+                deferredOutages[result.hostID]?.hasRecovered = false
+            } else {
+                deferredOutages[result.hostID] = nil
+            }
         }
         let deferred = deferredOutages[result.hostID]
         guard authorized else {
@@ -278,7 +285,11 @@ public actor PingScopeIOSNotificationEngine {
                 if deferred.attempt != nil { deferredOutages[result.hostID]?.recovery = transitionCandidate }
                 transitionCandidate = nil
             }
-            if deferredOutages[result.hostID]?.recovery == nil { deferredOutages[result.hostID] = nil }
+            if deferred.attempt != nil {
+                deferredOutages[result.hostID]?.hasRecovered = true
+            } else if deferred.recovery == nil {
+                deferredOutages[result.hostID] = nil
+            }
         }
 
         // Coalesce the outage request only. Another host can cross its own
@@ -363,6 +374,7 @@ public actor PingScopeIOSNotificationEngine {
         if delivered {
             decisionEngine.commit(candidate)
             if let recovery = outage.recovery {
+                deferredOutages[hostID]?.attempt = nil
                 // The timed-out schedule task is cancelled. Let the confirmed
                 // recovery run independently and recheck ownership on entry.
                 Task { [weak self] in
@@ -371,7 +383,7 @@ public actor PingScopeIOSNotificationEngine {
             } else {
                 deferredOutages[hostID] = nil
             }
-        } else if outage.recovery != nil {
+        } else if outage.hasRecovered {
             deferredOutages[hostID] = nil
         } else {
             deferredOutages[hostID]?.attempt = nil

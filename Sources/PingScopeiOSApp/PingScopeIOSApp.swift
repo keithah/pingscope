@@ -2071,7 +2071,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
 
     private func configureNotificationScope(requestAuthorization: Bool = false) async {
         let monitoredHosts = hostScope == .allHosts
-            ? hosts.filter(\.isMeasurementSupported)
+            ? hosts.filter(\.hasSupportedMethod)
             : [snapshot.host]
         await notificationEngine.update(rules: PingScopeIOSNotificationRuleSource.persistedRules())
         await notificationEngine.update(

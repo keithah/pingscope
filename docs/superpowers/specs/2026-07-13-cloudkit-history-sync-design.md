@@ -36,7 +36,7 @@ Add a new SwiftPM target **`PingScopeCloudSync`** that depends on `PingScopeCore
 `CKSyncEngine` (one per app process) with a delegate that:
 - **Outgoing:** on local `append`/host-edit, records the changed id in a pending-changes set; `CKSyncEngine` requests the batch and the delegate materializes `CKRecord`s from the store/host list. Deletes: host removals propagate as record deletes (user intent); sample deletions and retention prunes made while sync is on also propagate as record deletes (see §6).
 - **Incoming:** applies fetched `PingSample` records into `SQLiteHistoryStore` via a new idempotent upsert (INSERT OR REPLACE by id, already the insert mode) tagged origin=remote so re-sync loops are avoided; applies `MonitoredHost` records into the platform host store, reconciling by id.
-- **State:** persist `CKSyncEngine.State.Serialization` locally (a small file next to the store, or a `sync_state` table) so change tokens survive launches. Handle `CKSyncEngine.Event` account-change/zone-deleted by resetting state and re-backfilling.
+- **State** persists `CKSyncEngine.State.Serialization` locally so change tokens survive launches. Reset account-specific state on account changes. An app-deleted zone can recover current hosts. An iCloud purge or encrypted-data reset stops sync and requires explicit opt-in before it resumes. Keep local data and do not automatically republish previously synced history.
 
 ## §5 Local-store integration (minimal Core additions)
 - Add to `PingHistoryStore`: `changedSamples(since cursor:)`/a monotonic change cursor **or** a lightweight `dirty` flag + `markSynced`, so the outgoing path can find rows needing upload without diffing the whole table. Smallest viable: a `synced INTEGER DEFAULT 0` column (via `addColumnIfNeeded`) set to 1 after successful upload; incoming remote rows are inserted with `synced = 1`. Add `upsertRemote(_ samples:)` that writes without re-marking dirty.
@@ -68,7 +68,7 @@ Introduce a protocol seam over the CloudKit surface (`CloudDatabase`/`SyncSchedu
 - Merge-by-id union; idempotent remote upsert (no dup rows, no re-dirty loop); last-writer-wins on host edits by `modifiedAt`.
 - Backfill batching: chunk sizes ≤ limit, resumable via `synced` cursor, newest-first ordering.
 - Retention reconciliation: local prune and explicit sample deletion enqueue CloudKit deletes when sync is on; host delete does.
-- Account/zone events reset state and re-backfill.
+- Verify account changes isolate prior state and an app-deleted zone can recover hosts. Verify purge and encrypted reset preserve local data, stop sync across relaunches and never automatically republish synced history.
 - Sync-state serialization survives a round trip.
 Manual: two-device (or device+simulator, same iCloud account) sync of a seeded store; verify convergence, host add/edit/delete propagation, and no monitoring regression.
 

@@ -737,6 +737,24 @@ final class IOSNotificationEngineTests: XCTestCase {
         }
     }
 
+    func testRecurrentOutageSharesUnconfirmedDeliveryEvenWithRecoveryDisabled() async {
+        for recovery in [true, false] {
+            let host = makeHost()
+            let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+            var rules = NotificationRuleSet(cooldown: .seconds(300))
+            rules.notifyOnRecovery = recovery
+            let engine = PingScopeIOSNotificationEngine(
+                center: center, rules: rules, hosts: [host], scheduleTimeout: .milliseconds(50)
+            )
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+            await engine.ingest(.success(hostID: host.id, latency: .milliseconds(3)), previousStatus: .down, currentStatus: .healthy)
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+            let attempts = await center.scheduleAttemptCount()
+            await center.releaseSchedule()
+            XCTAssertEqual(attempts, 1)
+        }
+    }
+
     func testFailedHostDownDoesNotSendRecoveryWithoutAnOutage() async {
         let host = makeHost()
         let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)

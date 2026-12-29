@@ -38,6 +38,10 @@ export SPARKLE_GENERATE_APPCAST="$bin/generate_appcast"
 export SPARKLE_SIGN_UPDATE="$bin/sign_update"
 ```
 
+## Privacy policy
+
+After editing the canonical `PRIVACY.md`, run `python3 scripts/sync-privacy-policy.py` and commit the generated `deploy/site/privacy.html`. Run `python3 scripts/sync-privacy-policy.py --check` to verify it. The release driver checks the HTML before signing and publishes it alongside the plain-text policy.
+
 ## One-time manual update for older DMG installs
 
 Build 99 (0.5.4) introduces a new Sparkle key after the Developer ID certificate changed. The original `pingscope-ed25519` key was unavailable. If recovered, keep it separate. Future releases must continue signing with the key embedded in build 99.

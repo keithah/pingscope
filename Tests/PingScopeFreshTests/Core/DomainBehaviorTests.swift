@@ -48,8 +48,8 @@ final class DomainBehaviorTests: XCTestCase {
             method: .tcp,
             port: decoded.port
         )
-        XCTAssertFalse(decoded.isMeasurementSupported)
-        XCTAssertTrue(localTCP.isMeasurementSupported)
+        XCTAssertFalse(decoded.hasSupportedMethod)
+        XCTAssertTrue(localTCP.hasSupportedMethod)
         XCTAssertFalse(
             decoded.hasSameProbeConfiguration(as: localTCP),
             "switching between a supported hosted method and a foreign one must restart probing"

@@ -148,7 +148,9 @@ struct CloudHostSyncCache {
         self.latestHostsByID = hostsByID
     }
 
-    func needsUpload(hostsByID: [UUID: HostConfig], now: ContinuousClock.Instant = .now) -> Bool {
+    func needsUpload(
+        hostsByID: [UUID: HostConfig], retryEnabled: Bool = true, now: ContinuousClock.Instant = .now
+    ) -> Bool {
         // Compare IDs as well as configurations: deleting the last host can
         // leave an empty configuration dictionary equal to the initial empty
         // one while latestIDs still tracks the loaded host whose deletion
@@ -156,7 +158,7 @@ struct CloudHostSyncCache {
         if hostsByID != latestHostsByID || Set(hostsByID.keys) != latestIDs {
             return true
         }
-        guard latestUploadToken == nil, let retryAfter else { return false }
+        guard retryEnabled, latestUploadToken == nil, let retryAfter else { return false }
         return now >= retryAfter
     }
 
@@ -536,6 +538,13 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     var historySurfaceStore: (any PingHistoryStore)?
     var historySurfaceLoader: any MacHistorySurfaceLoading
     private var lastObservedGateway: String?
+    private struct GatewayChange {
+        let id = UUID()
+        let previous: String
+        let current: String
+    }
+    private var pendingGatewayChange: GatewayChange?
+    private(set) var gatewayDeliveryTask: Task<Void, Never>?
     private var lastNetworkPathSignature: String?
     var onMenuStateChanged: ((MenuBarState) -> Void)?
     var onOverlayGraphClicked: (() -> Void)?
@@ -957,6 +966,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func cancelModelTasks() {
+        clearGatewayObservations()
         snapshotTask?.cancel()
         alertTask?.cancel()
         networkTask?.cancel()
@@ -1204,6 +1214,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func resetToDefaults() {
+        clearGatewayObservations()
         // Reset replaces the host list: a draft editing an existing host would
         // otherwise stay open and Save would recreate the removed host under
         // its old ID. Keep an unsaved new-host draft (editingHostID == nil).
@@ -1636,7 +1647,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         let persistedHosts = persistedState.hosts
         let hostsByID = Dictionary(uniqueKeysWithValues: persistedHosts.map { ($0.id, $0) })
         let now = Date()
-        guard cloudHostSyncCache.needsUpload(hostsByID: hostsByID) else { return }
+        // Even while sync is off, reserve new edits and tombstones once.
+        guard cloudHostSyncCache.needsUpload(hostsByID: hostsByID, retryEnabled: isCloudSyncEnabled) else { return }
         // Capture edit time/token at queue time; a retry of unchanged failed
         // state reuses the original metadata so a stale retry cannot beat a
         // newer remote edit. A new edit gets fresh metadata.
@@ -1675,6 +1687,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         cloudHostUploadTask = Task { @MainActor in
             await reservation.value
             await previousUploadTask?.value
+            guard isCloudSyncEnabled else {
+                cloudHostSyncCache.recordUploadFinished(uploadSnapshot, uploaded: false)
+                return
+            }
             let uploaded = await cloudSyncService.uploadHosts(
                 persistedHosts,
                 modifiedAt: uploadModifiedAt,
@@ -2006,15 +2022,38 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         if let resolvedHost {
             syncDefaultGatewayHost(resolvedHost)
         }
-        defer { lastObservedGateway = gateway }
-        guard let previousGateway = lastObservedGateway, let gateway, previousGateway != gateway else { return }
-        Task {
-            let dispatcher = notificationDispatcher
-            let hosts = snapshot.hosts
-            await runtime.deliverNetworkChange(previousGateway: previousGateway, currentGateway: gateway) { alert in
-                await dispatcher.deliverIfAuthorized(alert, hosts: hosts)
+        // A missing route during a handoff is not a new gateway. Keep the
+        // last address and retry only while observing the same destination.
+        guard let gateway else { return }
+        if let previous = lastObservedGateway, previous != gateway {
+            pendingGatewayChange = GatewayChange(previous: previous, current: gateway)
+        }
+        lastObservedGateway = gateway
+        guard pendingGatewayChange != nil, gatewayDeliveryTask == nil else { return }
+        gatewayDeliveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { gatewayDeliveryTask = nil } }
+            while let change = pendingGatewayChange, !Task.isCancelled {
+                let dispatcher = notificationDispatcher
+                let hosts = snapshot.hosts
+                let outcome = await runtime.attemptNetworkChange(
+                    previousGateway: change.previous, currentGateway: change.current
+                ) { alert in
+                    await dispatcher.deliverIfAuthorized(alert, hosts: hosts)
+                }
+                // Only a new destination supersedes an in-flight observation.
+                guard pendingGatewayChange?.id == change.id else { continue }
+                if outcome != .retry { pendingGatewayChange = nil }
+                return
             }
         }
+    }
+
+    private func clearGatewayObservations() {
+        gatewayDeliveryTask?.cancel()
+        gatewayDeliveryTask = nil
+        pendingGatewayChange = nil
+        lastObservedGateway = nil
     }
 
     private func handleNetworkStatus(_ status: NetworkConnectivityStatus, forceRestart: Bool = false) {

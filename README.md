@@ -38,7 +38,7 @@ PingScope measures latency with fresh work for every sample.
 - **TCP** opens a new TCP connection to the configured host and port. This is the default because it works in sandboxed builds and reflects application-level reachability.
 - **UDP** sends a fresh UDP datagram to the configured host and port. The current implementation validates the datagram send/readiness path; it does not require a remote UDP echo response.
 - **ICMP** uses the system ping tool in Developer ID builds. ICMP is hidden in App Store builds.
-- **HTTPS** performs a fresh HTTPS round trip to the configured host and port (443 by default).
+- **HTTPS** measures the first response from the configured host and port (443 by default). Responses from 200 through 499 count as reachable. Server errors from 500 through 599 count as failures. PingScope does not follow redirects.
 
 The UI labels the method so users know whether they are seeing TCP connection latency, UDP send latency, or ICMP round-trip behavior.
 

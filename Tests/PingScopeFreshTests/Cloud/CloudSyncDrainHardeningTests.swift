@@ -1861,6 +1861,27 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testFailedOutboxReadRetriesWithBackoffWithoutAnotherSample() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = RecordingCloudSleeper()
+        let service = makeService(
+            history: history, boundary: boundary,
+            sleep: { try await sleeper.sleep(for: $0) }
+        )
+        await service.setEnabled(true, hosts: [])
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(3))
+        try await history.appendAndWait([sample])
+        await history.failNextReads(2)
+        _ = await service.uploadSamples([sample])
+        try await history.waitForUnsyncedQueueToEmpty()
+        let batches = await boundary.sampleBatches()
+        let delays = await sleeper.delays()
+        XCTAssertEqual(delays, [.seconds(1), .seconds(2)])
+        XCTAssertEqual(batches, [[sample.id]])
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testFallbackRetryDelayWidensExponentially() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
@@ -2749,6 +2770,8 @@ private actor HostDeletionCleanupHistoryStore: PingHistoryStore, CloudSyncHistor
 }
 
 private actor DrainHardeningOutbox: PingHistoryStore, PendingSampleDeletionStoring {
+    private var readFailures = 0
+    func failNextReads(_ count: Int) { readFailures = count }
     private var values: [UUID: PingResult] = [:]
     private var order: [UUID] = []
     private var acknowledged: [UUID] = []
@@ -2782,6 +2805,10 @@ private actor DrainHardeningOutbox: PingHistoryStore, PendingSampleDeletionStori
         return snapshot
     }
     func unsyncedSamples(limit: Int, after cursor: PingHistoryOutboxCursor?) async throws -> [PingResult] {
+        if readFailures > 0 {
+            readFailures -= 1
+            throw CocoaError(.fileReadUnknown)
+        }
         guard let cursor, let index = insertionOrder.firstIndex(of: cursor.id) else {
             return try await unsyncedSamples(limit: limit)
         }

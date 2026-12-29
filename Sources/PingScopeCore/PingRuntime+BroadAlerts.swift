@@ -9,6 +9,8 @@ struct BroadOutageAlertCoordinator {
     private var aggregateInternetOutageActive = false
     private var pathAlertActive = false
     private var pendingAggregateRecovery = false
+    private var remainingFailures: Set<UUID> = []
+    private var hasIndependentFailure = false
     private var outageHostIDs: Set<UUID> = []
     private var recoverySuppressionHostIDs: Set<UUID> = []
 
@@ -16,7 +18,7 @@ struct BroadOutageAlertCoordinator {
         // A partial recovery still belongs to the delivered outage. Do not
         // replace it with a tier diagnosis that blocks the next threshold
         // crossing. Host transitions use the narrower suppression flags.
-        pathAlertActive || pendingAggregateRecovery
+        pathAlertActive || (pendingAggregateRecovery && !hasIndependentFailure)
     }
 
     mutating func aggregateCandidate(
@@ -63,7 +65,7 @@ struct BroadOutageAlertCoordinator {
         let isOutage = failureRatio >= rules.internetLossFailureRatio
 
         if isOutage {
-            guard !aggregateInternetOutageActive, !pathAlertActive else { return nil }
+            guard !aggregateInternetOutageActive, !pathAlertActive || pendingAggregateRecovery else { return nil }
             // Detection owns host-transition suppression even when the broad
             // notification is inside its cooldown. Keep disabled alert types
             // independent so users who opt out of internet-loss alerts still
@@ -83,7 +85,14 @@ struct BroadOutageAlertCoordinator {
         if aggregateInternetOutageActive {
             aggregateInternetOutageActive = false
             pendingAggregateRecovery = pendingAggregateRecovery || pathAlertActive
+            remainingFailures = failedHostIDs
             pathAlertActive = false
+        }
+        if pendingAggregateRecovery {
+            // A persistent failure belongs to the original outage. A host
+            // failing after it recovered can signal a different path problem.
+            remainingFailures.formIntersection(failedHostIDs)
+            hasIndependentFailure = !failedHostIDs.isSubset(of: remainingFailures)
         }
         if pendingAggregateRecovery, failedHostIDs.isEmpty {
             // The path has been observed recovered, so clear the flag whether
@@ -168,6 +177,8 @@ struct BroadOutageAlertCoordinator {
     }
 
     mutating func reset() {
+        remainingFailures.removeAll()
+        hasIndependentFailure = false
         aggregateInternetOutageActive = false
         pendingAggregateRecovery = false
         pathAlertActive = false
@@ -197,7 +208,7 @@ struct BroadOutageAlertCoordinator {
 
     private static func alertableHostIDs(_ hosts: [HostConfig]) -> Set<UUID> {
         Set(hosts.filter {
-            $0.isEnabled && $0.notifications != .muted && $0.isMeasurementSupported
+            $0.isEnabled && $0.notifications != .muted && $0.hasSupportedMethod
         }.map(\.id))
     }
 }

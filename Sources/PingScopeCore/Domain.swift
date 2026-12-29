@@ -89,14 +89,16 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
 
     /// Whether this version recognizes the encoded method. Platform availability
     /// remains governed by the probe factory and build flavor.
+    /// False for hosts whose real method this build does not understand: they
+    /// stay stored/synced (with their raw method) but must not be probed with
+    /// the TCP fallback, which would fabricate latency/failure history and
+    /// health for the wrong protocol.
     public var hasSupportedMethod: Bool { foreignMethodRawValue == nil }
 
     public var methodDisplayName: String {
         if let foreignMethodRawValue { return "\(foreignMethodRawValue.uppercased()) (unsupported)" }
         return method.rawValue.uppercased()
     }
-
-    var encodedMethodRawValue: String { foreignMethodRawValue ?? method.rawValue }
 
     public init(
         id: UUID = UUID(),
@@ -204,7 +206,7 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         }
         // Write back a foreign method verbatim: encoding the coerced `.tcp`
         // would overwrite a newer build's real method on the next save/sync.
-        try container.encode(encodedMethodRawValue, forKey: .method)
+        try container.encode(probeConfigurationMethodKey, forKey: .method)
         try container.encodeIfPresent(port, forKey: .port)
         try container.encode(interval, forKey: .interval)
         try container.encode(timeout, forKey: .timeout)
@@ -277,16 +279,10 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
         )
     ]
 
-    /// False for hosts whose real method this build does not understand: they
-    /// stay stored/synced (with their raw method) but must not be probed with
-    /// the TCP fallback, which would fabricate latency/failure history and
-    /// health for the wrong protocol.
-    public var isMeasurementSupported: Bool { hasSupportedMethod }
-
     /// The raw method identity used when comparing probe configurations and
     /// resetting per-host measurement state (a foreign method differs from
     /// local TCP even though its coerced enum value is `.tcp`).
-    public var probeConfigurationMethodKey: String { encodedMethodRawValue }
+    public var probeConfigurationMethodKey: String { foreignMethodRawValue ?? method.rawValue }
 
     /// Raw enum strings preserved from a newer build, if any.
     public var preservedForeignMethodRawValue: String? { foreignMethodRawValue }
@@ -462,12 +458,12 @@ public extension HostConfig {
     /// shows real internet latency rather than the LAN hop; an enabled router
     /// still beats a disabled host, which would never be measured.
     static func preferredPrimary(in hosts: [HostConfig]) -> HostConfig? {
-        hosts.first { $0.isEnabled && $0.isMeasurementSupported && !$0.measuresOnlyLocalNetwork }
-            ?? hosts.first { $0.isEnabled && $0.isMeasurementSupported }
+        hosts.first { $0.isEnabled && $0.hasSupportedMethod && !$0.measuresOnlyLocalNetwork }
+            ?? hosts.first { $0.isEnabled && $0.hasSupportedMethod }
             ?? hosts.first { $0.isEnabled && !$0.measuresOnlyLocalNetwork }
             ?? hosts.first(where: \.isEnabled)
-            ?? hosts.first { $0.isMeasurementSupported && !$0.measuresOnlyLocalNetwork }
-            ?? hosts.first(where: \.isMeasurementSupported)
+            ?? hosts.first { $0.hasSupportedMethod && !$0.measuresOnlyLocalNetwork }
+            ?? hosts.first(where: \.hasSupportedMethod)
             ?? hosts.first { !$0.measuresOnlyLocalNetwork }
             ?? hosts.first
     }

@@ -208,10 +208,14 @@ extension PingScopeModel {
         performAutomaticHostMutation { [weak self] runtime in
             guard let self else { return }
             let previousSnapshot = await runtime.currentSnapshot()
-            let existing = previousSnapshot.hosts.first { $0.displayName == "Default Gateway" }
+            let existing = previousSnapshot.hosts.first(where: \.isManagedDefaultGateway)
             var updated = existing ?? resolvedHost
+            // Discovery cannot infer the endpoint semantics of a newer probe.
+            guard updated.hasSupportedMethod else { return }
             updated.address = resolvedHost.address
-            updated.tier = resolvedHost.tier
+            if updated.preservedForeignTierRawValue == nil {
+                updated.tier = resolvedHost.tier
+            }
             updated.method = resolvedHost.method
             updated.port = resolvedHost.port
             if let existing, existing == updated {

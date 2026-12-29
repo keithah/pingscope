@@ -1603,6 +1603,28 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(text.contains("Timed out  Failed"))
     }
 
+    func testStreamingTextExportReportsActualRowsForEmptyAndFilteredRanges() async throws {
+        let store = SQLiteHistoryStore(url: temporaryHistoryURL())
+        let host = HostConfig.defaultInternet
+        let now = Date()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await store.appendAndWait([
+            .success(hostID: host.id, latency: .milliseconds(1), timestamp: now),
+            .failure(hostID: host.id, reason: .timeout, timestamp: now.addingTimeInterval(-10)),
+            .failure(hostID: UUID(), reason: .timeout, timestamp: now)
+        ])
+        for (offset, expected) in [(1, 0), (-1, 1), (-11, 2)] {
+            let count = try await store.exportSamples(
+                host: host, since: now.addingTimeInterval(Double(offset)), format: .text, to: url
+            )
+            let text = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertEqual(count, expected)
+            XCTAssertTrue(text.contains("Samples: \(expected)"))
+            XCTAssertFalse(text.contains("Samples: Unknown"))
+        }
+    }
+
     func testSQLiteJSONExportKeepsTelemetryWhenStoredFloatsAreNonFinite() async throws {
         let store = SQLiteHistoryStore(url: temporaryHistoryURL())
         let host = HostConfig(displayName: "Starlink", address: "dish.example")

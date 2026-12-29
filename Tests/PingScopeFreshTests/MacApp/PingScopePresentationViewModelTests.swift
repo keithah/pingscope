@@ -1045,6 +1045,34 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testAutomaticGatewayPreservesFutureMethodPortAndTier() async throws {
+        for method in ["quic", nil] {
+            try await withDetectedHostFixture(isStarlink: false) { model, runtime, gateway in
+                var saved = gateway.preservingForeignRawValues(
+                    methodRawValue: method, tierRawValue: "mesh", notificationsRawValue: "digest"
+                )
+                if method != nil { saved.port = 1234 }
+                await runtime.upsertHost(saved)
+                var observed = gateway
+                observed.address = "192.168.2.1"
+                observed.method = .udp
+                observed.port = 53
+                model.syncDefaultGatewayHost(observed)
+                await model.waitForHostMutationCommits()
+                let updated = await runtime.currentSnapshot().hosts.first
+                XCTAssertEqual(updated?.preservedForeignTierRawValue, "mesh")
+                XCTAssertEqual(updated?.preservedForeignNotificationsRawValue, "digest")
+                if method != nil {
+                    XCTAssertEqual(updated, saved)
+                } else {
+                    XCTAssertEqual(updated?.address, observed.address)
+                    XCTAssertEqual(updated?.method, .udp)
+                    XCTAssertEqual(updated?.port, 53)
+                }
+            }
+        }
+    }
+
     func testExplicitTCPSelectionSurvivesForeignGatewayRefresh() async throws {
         try await withDetectedHostFixture(isStarlink: false) { model, _, gateway in
             var foreign = gateway.preservingForeignMethodRawValue("quic")

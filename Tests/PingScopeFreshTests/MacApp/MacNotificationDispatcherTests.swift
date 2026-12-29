@@ -788,6 +788,118 @@ final class MacNotificationDispatcherTests: XCTestCase {
         await fixture.close()
     }
 
+    func testDeliverIsCheckOnlyForNotDeterminedAndDeniedAuthorization() async {
+        let host = HostConfig(displayName: "Test Host", address: "1.1.1.1")
+        for status in [NotificationPermissionState.notDetermined, .denied] {
+            let probe = NotificationOperationProbe(state: status)
+            let log = NotificationLogProbe()
+            let dispatcher = MacNotificationDispatcher(logger: { log.append($0) }, operations: probe.operations)
+
+            await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+
+            let titles = await probe.deliveredTitles
+            let count = await probe.requestCount
+            XCTAssertTrue(titles.isEmpty, "status \(status.rawValue) must drop alerts")
+            XCTAssertEqual(count, 0, "background delivery must never prompt")
+            let messages = log.messages()
+            XCTAssertTrue(
+                messages.contains {
+                    $0.contains("notification delivery skipped")
+                        && $0.contains(status == .denied ? "authorization=denied" : "authorization=notDetermined")
+                },
+                "dropped alerts must log the permission state: \(messages)"
+            )
+        }
+    }
+
+    func testStalledAddReleasesDeliveryAndLogsTheTimeout() async {
+        let host = HostConfig(displayName: "Test Host", address: "1.1.1.1")
+        let probe = NotificationOperationProbe(state: .authorized)
+        let log = NotificationLogProbe()
+        var backend = probe.operations
+        backend.add = { _ in try await Task.sleep(for: .seconds(2)) }
+        let dispatcher = MacNotificationDispatcher(
+            logger: { log.append($0) }, operations: backend, scheduleTimeout: .milliseconds(50)
+        )
+        await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+        let delivered = await dispatcher.deliverIfAuthorized(.hostDown(hostID: host.id), hosts: [host])
+        XCTAssertFalse(delivered)
+        XCTAssertEqual(log.messages().filter { $0.contains("delivery timed out") }.count, 2)
+    }
+
+    func testDeliverSchedulesWithoutPromptingWhenAuthorized() async {
+        let host = HostConfig(displayName: "Test Host", address: "1.1.1.1")
+        let probe = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(logger: { _ in }, operations: probe.operations)
+
+        await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+
+        let titles = await probe.deliveredTitles
+        let count = await probe.requestCount
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(titles, ["Test Host is down"])
+    }
+
+    @MainActor
+    func testLaunchPermissionRequestFiresOnlyWhenEnabledAndNotDetermined() async throws {
+        let defaults = UITestingEnvironment.defaults
+        let savedRules = defaults.notificationRules
+        defer { defaults.notificationRules = savedRules }
+        let suite = "NotificationDispatcherTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        defaults.notificationRules = NotificationRuleSet(isEnabled: true)
+        let enabledFake = NotificationOperationProbe(state: .notDetermined)
+        let enabledModel = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            notificationDispatcher: MacNotificationDispatcher(operations: enabledFake.operations)
+        )
+        enabledModel.refreshNotificationPermission()
+        await waitUntil("launch permission request") { await enabledFake.requestCount == 1 }
+        await enabledFake.finishRequest(state: .authorized, returned: true)
+        let enabledCount = await enabledFake.requestCount
+        XCTAssertEqual(enabledCount, 1, "enabled alerts with undetermined permission should prompt once at launch")
+
+        defaults.notificationRules = NotificationRuleSet(isEnabled: false)
+        let disabledFake = NotificationOperationProbe(state: .notDetermined)
+        let disabledModel = PingScopeModel(
+            cloudSyncDefaultsSuiteName: suite,
+            notificationDispatcher: MacNotificationDispatcher(operations: disabledFake.operations)
+        )
+        disabledModel.refreshNotificationPermission()
+        let stateDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while disabledModel.notificationPermissionState != .notDetermined,
+              ContinuousClock.now < stateDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(disabledModel.notificationPermissionState, .notDetermined)
+        let disabledCount = await disabledFake.requestCount
+        XCTAssertEqual(disabledCount, 0, "disabled rules must not trigger the launch prompt")
+    }
+    func testGatewayChangeSurvivesMissingRouteAndRetriesOnlyFailedDelivery() async throws {
+        for loseRoute in [false, true] {
+            let fixture = try NotificationModelFixture(alertTypes: [.networkChange])
+            let model = try XCTUnwrap(fixture.model)
+            await fixture.center.resetPermission(to: .authorized)
+            let first = HostConfig.defaultGatewayHost(address: "192.168.1.1")
+            let second = HostConfig.defaultGatewayHost(address: "192.168.2.1")
+            model.handleGatewayObservation(.detected(first), resolvedHost: nil)
+            if loseRoute { model.handleGatewayObservation(.notFound, resolvedHost: nil) }
+            await fixture.center.failNextAdd()
+            model.handleGatewayObservation(.detected(second), resolvedHost: nil)
+            await model.gatewayDeliveryTask?.value
+            let afterFailure = await fixture.center.deliveredTitles
+            XCTAssertTrue(afterFailure.isEmpty)
+            for _ in 0..<2 {
+                model.handleGatewayObservation(.detected(second), resolvedHost: nil)
+                await model.gatewayDeliveryTask?.value
+            }
+            let titles = await fixture.center.deliveredTitles
+            XCTAssertEqual(titles, ["Network changed"])
+            await fixture.close()
+        }
+    }
+
     private func waitUntil(
         _ description: String,
         file: StaticString = #filePath,
@@ -801,6 +913,19 @@ final class MacNotificationDispatcherTests: XCTestCase {
         }
         let satisfied = await condition()
         XCTAssertTrue(satisfied, description, file: file, line: line)
+    }
+}
+
+private final class NotificationLogProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+
+    func append(_ message: String) {
+        lock.withLock { values.append(message) }
+    }
+
+    func messages() -> [String] {
+        lock.withLock { values }
     }
 }
 
@@ -823,7 +948,7 @@ private actor NotificationOperationProbe {
         MacNotificationOperations(
             permissionState: { await self.readPermission() },
             requestAuthorization: { try await self.request() },
-            add: { await self.record($0.content.title) }
+            add: { try await self.record($0.content.title) }
         )
     }
 
@@ -874,7 +999,14 @@ private actor NotificationOperationProbe {
         }
     }
 
-    private func record(_ title: String) {
+    private var shouldFailAdd = false
+    func failNextAdd() { shouldFailAdd = true }
+
+    private func record(_ title: String) throws {
+        if shouldFailAdd {
+            shouldFailAdd = false
+            throw NotificationOperationError.forced
+        }
         deliveredTitles.append(title)
     }
 }

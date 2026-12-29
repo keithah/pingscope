@@ -158,7 +158,10 @@ public actor PingScopeCloudSyncActivationController {
             forKey: PingScopeCloudSyncPreference.enabledKey
         )
         await service.setEnabled(false, hosts: hosts)
-        guard generation == activationGeneration else {
+        // A purge can revoke consent while the service is stopping, without
+        // starting another activation on this controller.
+        guard generation == activationGeneration,
+              !defaults.bool(forKey: PingScopeCloudSyncPreference.requiresConsentKey) else {
             return currentPersistedState()
         }
         let action = reachedAutomaticFailureThreshold
