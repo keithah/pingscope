@@ -42,7 +42,11 @@ struct PingScopeHostEntityQuery: EntityQuery {
     /// legacy suite read-only to resolve previously configured Shortcuts.
     static func intentHosts() -> [HostConfig] {
         let defaults = UserDefaults(suiteName: WidgetSnapshotStore.defaultSuiteName) ?? .standard
-        return PingScopeIOSHostStore(defaults: defaults, migratesFromStandard: true).loadHostsReadOnly()
+        // An extension's standard suite belongs to its own container. Only
+        // the app can verify that no legacy hosts await migration.
+        let isApp = Bundle.main.object(forInfoDictionaryKey: "NSExtension") == nil
+        return PingScopeIOSHostStore(defaults: defaults, migratesFromStandard: isApp)
+            .loadHostsReadOnly(includingDefaultsOnFreshInstall: isApp)
             .filter { $0.isEnabled && $0.hasSupportedMethod }
     }
 }

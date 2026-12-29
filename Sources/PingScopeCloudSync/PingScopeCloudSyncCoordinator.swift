@@ -20,6 +20,8 @@ public enum PingScopeCloudSyncStatus: Equatable, Sendable {
 public struct CloudSyncHostVersion: Equatable, Sendable {
     public let config: HostConfig
     public let modifiedAt: Date
+    /// Wire time before clock-skew repair, retained for ordering clamped versions.
+    public let originalModifiedAt: Date
     /// Original wall-clock capture, kept separate from snapshot ordering and
     /// the reserved wire timestamp.
     public let queuedAt: Date?
@@ -29,11 +31,13 @@ public struct CloudSyncHostVersion: Equatable, Sendable {
     public init(
         config: HostConfig,
         modifiedAt: Date,
+        originalModifiedAt: Date? = nil,
         queuedAt: Date? = nil,
         snapshotOrder: CloudSyncHostSnapshotOrder? = nil
     ) {
         self.config = config
         self.modifiedAt = modifiedAt
+        self.originalModifiedAt = originalModifiedAt ?? modifiedAt
         self.queuedAt = queuedAt
         self.snapshotOrder = snapshotOrder
     }
@@ -77,10 +81,22 @@ public protocol CloudSyncEngineBoundary: Sendable {
         records: [CKRecord],
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation
+    /// Opaque identity for the signed-in private database account, when the
+    /// boundary can provide one. Used only to decide whether persisted host
+    /// versions were confirmed under the current account.
+    func accountIdentifier() async -> String?
+    /// Called when the app's private database zone is deleted by the server so
+    /// local confirmation evidence for its records can be invalidated.
+    func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async
 }
 
 public extension CloudSyncEngineBoundary {
     func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?) async {
+        _ = handler
+    }
+
+    func accountIdentifier() async -> String? { nil }
+    func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async {
         _ = handler
     }
 }
@@ -116,6 +132,11 @@ public actor PingScopeCloudSyncCoordinator {
     private var isEnabled = false
     private var hasStarted = false
     private var lifecycleGeneration: UInt = 0
+    private var joinedEnableWaitObserver: (@Sendable () -> Void)?
+
+    func setJoinedEnableWaitObserverForTesting(_ observer: (@Sendable () -> Void)?) {
+        joinedEnableWaitObserver = observer
+    }
     private var latestServiceLifecycleGeneration: UInt = 0
     private var nextLifecycleWorkID: UInt = 0
     private var activeLifecycleWork: LifecycleWork?
@@ -154,6 +175,14 @@ public actor PingScopeCloudSyncCoordinator {
         recoveryHandler = handler
     }
 
+    func accountIdentifier() async -> String? {
+        await boundary.accountIdentifier()
+    }
+
+    func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async {
+        await boundary.setZoneDeletionHandler(handler)
+    }
+
     func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?) {
         accountChangeHandler = handler
     }
@@ -176,8 +205,9 @@ public actor PingScopeCloudSyncCoordinator {
         if enabled,
            isEnabled,
            !hasStarted,
-           let activeLifecycleWork {
-            await activeLifecycleWork.task.value
+           let activeWork = activeLifecycleWork {
+            joinedEnableWaitObserver?()
+            await awaitLifecycleWork(activeWork)
             return
         }
         guard !enabled || !isEnabled || !hasStarted else { return }
@@ -208,7 +238,7 @@ public actor PingScopeCloudSyncCoordinator {
         let work = beginLifecycleWork { [weak self] workID in
             await self?.performEnable(transition: transition, workID: workID)
         }
-        await work.task.value
+        await awaitLifecycleWork(work)
     }
 
     private func recoverAfterAccountChange() async {
@@ -220,7 +250,22 @@ public actor PingScopeCloudSyncCoordinator {
         let work = beginLifecycleWork { [weak self] workID in
             await self?.performRecovery(transition: transition, workID: workID)
         }
-        await work.task.value
+        await awaitLifecycleWork(work)
+    }
+
+    /// Waits for the given lifecycle work and any newer work that supersedes
+    /// it (e.g. an account recovery replacing a cancelled enable), so callers
+    /// never observe an intermediate status or return before recovery ends.
+    private func awaitLifecycleWork(_ work: LifecycleWork) async {
+        var current = work
+        while true {
+            let workID = current.id
+            await current.task.value
+            guard let successor = activeLifecycleWork, successor.id != workID else {
+                return
+            }
+            current = successor
+        }
     }
 
     private func performEnable(transition: UInt, workID: UInt) async {
@@ -365,7 +410,8 @@ public actor PingScopeCloudSyncCoordinator {
         samples: [PingResult],
         hosts: [CloudSyncHostVersion],
         deletions: [CKRecord.ID] = [],
-        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil,
+        afterHostConfirmation: (@Sendable ([CloudSyncHostVersion], CloudSyncUploadConfirmation) async -> Void)? = nil,
+        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async throws -> [CloudSyncHostVersion])? = nil,
         deletionsValidator: (@Sendable ([CKRecord.ID]) async -> [CKRecord.ID])? = nil,
         samplesValidator: (@Sendable ([PingResult]) async throws -> [PingResult])? = nil
     ) async throws -> CloudSyncUploadConfirmation? {
@@ -386,6 +432,7 @@ public actor PingScopeCloudSyncCoordinator {
                 deletions: deletions,
                 deletionsValidator: deletionsValidator,
                 samplesValidator: samplesValidator,
+                afterHostConfirmation: afterHostConfirmation,
                 hostVersionsValidator: hostVersionsValidator,
                 requestedGeneration: requestedGeneration,
                 cancellationFlag: cancellationFlag
@@ -421,7 +468,8 @@ public actor PingScopeCloudSyncCoordinator {
         deletions: [CKRecord.ID] = [],
         deletionsValidator: (@Sendable ([CKRecord.ID]) async -> [CKRecord.ID])? = nil,
         samplesValidator: (@Sendable ([PingResult]) async throws -> [PingResult])? = nil,
-        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async -> [CloudSyncHostVersion])? = nil,
+        afterHostConfirmation: (@Sendable ([CloudSyncHostVersion], CloudSyncUploadConfirmation) async -> Void)? = nil,
+        hostVersionsValidator: (@Sendable ([CloudSyncHostVersion]) async throws -> [CloudSyncHostVersion])? = nil,
         requestedGeneration: UInt,
         cancellationFlag: UploadCancellationFlag
     ) async throws -> CloudSyncUploadConfirmation? {
@@ -453,7 +501,7 @@ public actor PingScopeCloudSyncCoordinator {
             // overwritten by records built from the stale snapshot.
             let hostsToUpload: [CloudSyncHostVersion]
             if let hostVersionsValidator {
-                hostsToUpload = await hostVersionsValidator(hosts)
+                hostsToUpload = try await hostVersionsValidator(hosts)
             } else {
                 hostsToUpload = hosts
             }
@@ -491,14 +539,25 @@ public actor PingScopeCloudSyncCoordinator {
             guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
                   isEnabled,
                   hasStarted else { return nil }
-            guard !records.isEmpty || !deletionsToUpload.isEmpty else {
-                return CloudSyncUploadConfirmation(requestedRecordIDs: [], confirmedRecordIDs: [])
+            let confirmation: CloudSyncUploadConfirmation
+            if records.isEmpty && deletionsToUpload.isEmpty {
+                confirmation = CloudSyncUploadConfirmation(requestedRecordIDs: [], confirmedRecordIDs: [])
+            } else {
+                confirmation = try await boundary.upload(records: records, deletions: deletionsToUpload)
             }
-            let confirmation = try await boundary.upload(records: records, deletions: deletionsToUpload)
             guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
-                  isEnabled,
-                  hasStarted else {
-                return nil
+                  isEnabled, hasStarted else { return nil }
+            if let afterHostConfirmation {
+                // Record positive acknowledgements before admitting the next
+                // queued upload, including partial batches and empty replays.
+                let confirmedHosts = hostsToUpload.filter { version in
+                    confirmation.confirmedRecordIDs.contains(CKRecord.ID(
+                        recordName: version.config.id.uuidString, zoneID: PingScopeCloudKitModel.zoneID
+                    ))
+                }
+                await afterHostConfirmation(confirmedHosts, confirmation)
+                guard uploadLifecycleGeneration == lifecycleGeneration, !cancellationFlag.isCancelled,
+                      isEnabled, hasStarted else { return nil }
             }
             status = .idle
             return confirmation
@@ -536,7 +595,23 @@ public enum CloudSyncConflictResolver {
         local: CloudSyncHostVersion,
         remote: CloudSyncHostVersion
     ) -> CloudSyncHostVersion {
-        remote.modifiedAt > local.modifiedAt ? remote : local
+        let ceiling = Date().addingTimeInterval(CloudSyncHostVersionRegistry.maximumClockSkew)
+        let localFitsCeiling = local.originalModifiedAt <= ceiling
+        let remoteFitsCeiling = remote.originalModifiedAt <= ceiling
+        if localFitsCeiling, remoteFitsCeiling {
+            // Both originals are orderable under the same current clock
+            // ceiling; compare them directly so delivery time cannot invert
+            // an older edit that fits under the ceiling.
+            return remote.originalModifiedAt > local.originalModifiedAt ? remote : local
+        }
+        let localWasClamped = local.originalModifiedAt != local.modifiedAt
+        let remoteWasClamped = remote.originalModifiedAt != remote.modifiedAt
+        if localWasClamped, remoteWasClamped {
+            return remote.originalModifiedAt > local.originalModifiedAt ? remote : local
+        }
+        // If only one side is still over-limit, compare bounded effective
+        // stamps so a far-future value cannot block normal edits indefinitely.
+        return remote.modifiedAt > local.modifiedAt ? remote : local
     }
 }
 

@@ -708,7 +708,9 @@ final class PingScopePresentationViewModelTests: XCTestCase {
                 expected.port = latest.port
                 expected.tier = latest.tier
                 XCTAssertEqual(model.draftHost, expected)
-                XCTAssertEqual(model.editingHostID, first.id)
+                XCTAssertEqual(model.draftHostID, first.id)
+                XCTAssertTrue(model.isCreatingHost)
+                XCTAssertNil(model.editingHostID)
                 XCTAssertNil(model.draftTestResultText)
                 XCTAssertEqual(model.snapshot.hosts, initial.hosts, "manual detections remain draft-only")
                 XCTAssertEqual(model.configuredHosts, configuredBeforeDetection, "the unsaved draft must not become a cloud input")
@@ -782,7 +784,9 @@ final class PingScopePresentationViewModelTests: XCTestCase {
                     if !editsAddress { expected.address = latest.address }
                     if editsAddress { expected.tier = latest.tier }
                     XCTAssertEqual(model.draftHost, expected, "method/port stay paired and user-owned address or tier survives")
-                    XCTAssertEqual(model.editingHostID, first.id)
+                    XCTAssertEqual(model.draftHostID, first.id)
+                    XCTAssertTrue(model.isCreatingHost)
+                    XCTAssertNil(model.editingHostID)
                     XCTAssertNil(model.draftTestResultText)
                     XCTAssertEqual(model.snapshot.hosts, initial.hosts)
                     XCTAssertEqual(model.configuredHosts, configuredBeforeDetection)

@@ -16,6 +16,28 @@ final class HostTestingTests: XCTestCase {
         XCTAssertEqual(storedHosts.map(\.displayName), ["Cloudflare DNS"])
     }
 
+    func testHostTesterRefusesForeignMethodWithoutProbing() async throws {
+        let host = HostConfig(displayName: "Future", address: "future.example", method: .tcp, port: 443)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object["method"] = "quic"
+        let foreign = try JSONDecoder().decode(
+            HostConfig.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        let probe = RecordingProbe(results: [
+            .success(hostID: foreign.id, latency: .milliseconds(5))
+        ])
+        let tester = HostTester(probeFactory: StaticProbeFactory(probe: probe))
+
+        let result = await tester.test(foreign)
+
+        XCTAssertNil(result.latency)
+        XCTAssertEqual(result.failureReason, .unsupportedMethod)
+        XCTAssertEqual(result.metadata.note, "Host method is not supported by this version")
+        let measurements = await probe.measurementCount
+        XCTAssertEqual(measurements, 0, "a foreign method must not be probed with the TCP fallback")
+    }
+
     func testGatewayDetectorParsesDefaultGatewayFromRouteOutput() {
         let output = """
            route to: default
@@ -78,6 +100,34 @@ final class HostTestingTests: XCTestCase {
         XCTAssertEqual(host.port, 443)
         let measuredCandidates = await factory.measuredCandidates
         XCTAssertTrue(measuredCandidates.contains(.init(method: .tcp, port: 443)))
+    }
+
+    func testGatewayEndpointResolverReturnsNilWhenCancelledDuringTaskGroupDrain() async throws {
+        let factory = GatewayCancellationTestFactory()
+        let resolver = DefaultGatewayEndpointResolver(probeFactory: factory)
+        let task = Task {
+            await resolver.resolve(address: "192.168.1.1")
+        }
+        let successReturned = await factory.waitUntilSuccessReturned(timeout: .seconds(2))
+        guard successReturned else {
+            task.cancel()
+            await factory.releaseOthers()
+            _ = await task.value
+            return XCTFail("winning probe did not return before the deadline")
+        }
+        // Wait until group.cancelAll() has actually cancelled the losing
+        // probes, proving the outer cancel lands while the group is draining.
+        let losersCancelled = await factory.waitUntilOthersCancelled(timeout: .seconds(2))
+        guard losersCancelled else {
+            task.cancel()
+            await factory.releaseOthers()
+            _ = await task.value
+            return XCTFail("losing probes did not observe group.cancelAll() before the deadline")
+        }
+        task.cancel()
+        await factory.releaseOthers()
+        let resolved = await task.value
+        XCTAssertNil(resolved, "cancellation while the task group drains must not return a host")
     }
 
     func testGatewayEndpointResolverFallsBackToTCP80WhenNothingResponds() async throws {
@@ -225,6 +275,103 @@ private struct SingleProbe: PingProbe {
 
     func measure(_ host: HostConfig) async -> PingResult {
         result.withHostMetadata(from: host)
+    }
+}
+
+private actor GatewayCancellationTestFactory: ProbeFactory {
+    private static let expectedOtherCandidates = DefaultGatewayEndpointResolver.defaultCandidates.count - 1
+    private var successReturned = false
+    private var successWaiters: [CheckedContinuation<Void, Never>] = []
+    private var otherStarted = 0
+    private var otherStartWaiters: [CheckedContinuation<Void, Never>] = []
+    private var otherCancelled = false
+    private var otherCancelWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func makeProbe(for method: PingMethod) async -> any PingProbe {
+        GatewayCancellationTestProbe(factory: self)
+    }
+
+    func successDidReturn() {
+        successReturned = true
+        let waiters = successWaiters
+        successWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func otherDidStart() {
+        otherStarted += 1
+        let waiters = otherStartWaiters
+        otherStartWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func otherDidCancel() {
+        otherCancelled = true
+        let waiters = otherCancelWaiters
+        otherCancelWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func waitUntilSuccessReturned(timeout: Duration) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !successReturned {
+            if ContinuousClock.now >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    func waitUntilOtherStarted(timeout: Duration) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while otherStarted < Self.expectedOtherCandidates {
+            if ContinuousClock.now >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    func waitUntilOthersCancelled(timeout: Duration) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !otherCancelled {
+            if ContinuousClock.now >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    func waitForRelease() async {
+        guard !released else { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func releaseOthers() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+}
+
+private struct GatewayCancellationTestProbe: PingProbe {
+    let factory: GatewayCancellationTestFactory
+
+    func measure(_ host: HostConfig) async -> PingResult {
+        if host.method == .udp, host.port == 53 {
+            guard await factory.waitUntilOtherStarted(timeout: .seconds(2)) else {
+                return .failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host)
+            }
+            await factory.successDidReturn()
+            return .success(hostID: host.id, latency: .milliseconds(5)).withHostMetadata(from: host)
+        }
+        await withTaskCancellationHandler {
+            await factory.otherDidStart()
+            await factory.waitForRelease()
+        } onCancel: {
+            Task { await factory.otherDidCancel() }
+        }
+        return .failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host)
     }
 }
 

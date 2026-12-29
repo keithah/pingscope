@@ -59,47 +59,44 @@ struct BoundedFIFOBuffer<Element> {
 }
 
 public enum DebugLog {
-    /// Defaults to ~/Library/Caches/PingScope/pingscope-debug.log. The
-    /// PINGSCOPE_DEBUG_LOG_URL environment override exists so tests can
-    /// isolate the log instead of truncating the developer's real file.
-    /// The override is available only in Debug builds.
+    /// Defaults to ~/Library/Caches/PingScope/pingscope-debug.log. Tests inject
+    /// an isolated URL through `setFileURLForTesting(_:)` (guarded by the same
+    /// lock), avoiding process-wide environment mutation.
     public static var fileURL: URL {
-        if let override = overridePath {
-            return cachedOverrideURL(for: override)
+        if let override = overrideCacheLock.withLock({ testFileURLOverride }) {
+            return override.url
         }
+        return environmentFileURL ?? defaultFileURL
+    }
+    private static let defaultFileURL: URL = {
         let baseURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return baseURL
             .appendingPathComponent("PingScope", isDirectory: true)
             .appendingPathComponent("pingscope-debug.log")
+    }()
+    private static func isAppOwnedLogURL(_ url: URL) -> Bool {
+        if let override = overrideCacheLock.withLock({ testFileURLOverride }), override.url == url {
+            return override.appOwned
+        }
+        return url.standardizedFileURL == defaultFileURL.standardizedFileURL
     }
 
-    private static var overridePath: String? {
+    private static let environmentFileURL: URL? = {
         #if DEBUG
-        // getenv avoids copying the whole ProcessInfo environment dictionary
-        // on every log write; the parsed URL is cached by value.
-        guard let overridePointer = getenv("PINGSCOPE_DEBUG_LOG_URL") else { return nil }
-        let override = String(cString: overridePointer)
-        return override.isEmpty ? nil : override
+        guard let path = ProcessInfo.processInfo.environment["PINGSCOPE_DEBUG_LOG_URL"],
+              !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path)
         #else
         return nil
         #endif
-    }
+    }()
 
     private static let overrideCacheLock = NSLock()
-    private nonisolated(unsafe) static var cachedOverrideValue: String?
-    private nonisolated(unsafe) static var cachedOverride: URL?
+    private nonisolated(unsafe) static var testFileURLOverride: (url: URL, appOwned: Bool)?
 
-    private static func cachedOverrideURL(for value: String) -> URL {
-        overrideCacheLock.withLock {
-            if cachedOverrideValue == value, let cachedOverride {
-                return cachedOverride
-            }
-            let url = URL(fileURLWithPath: value)
-            cachedOverrideValue = value
-            cachedOverride = url
-            return url
-        }
+    static func setFileURLForTesting(_ url: URL?, appOwned: Bool = false) {
+        overrideCacheLock.withLock { testFileURLOverride = url.map { ($0, appOwned) } }
     }
 
     static let queue = DispatchQueue(label: "com.pingscope.debug-log", qos: .utility)
@@ -109,9 +106,6 @@ public enum DebugLog {
     static let pendingWriteCapacity = 2_048
     private static let drainBatchSize = 64
     private static let maxMessageCharacters = 16_384
-    private static var usesOverridePath: Bool {
-        overridePath != nil
-    }
 
     private static var rotatedFileURL: URL {
         let name = fileURL.lastPathComponent
@@ -315,15 +309,16 @@ public enum DebugLog {
     private nonisolated static func ensureDirectory() throws {
         let directory = fileURL.deletingLastPathComponent()
         guard !directoryReady || directoryReadyForURL != directory else { return }
+        let appOwned = isAppOwnedLogURL(fileURL)
         try FileManager.default.createDirectory(
             at: directory,
             withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
+            attributes: appOwned ? [.posixPermissions: 0o700] : nil
         )
         // Creation attributes only apply to a directory this call creates;
-        // existing default installs keep their old mode unless tightened
-        // explicitly. Never chmod an override file's parent directory.
-        if !usesOverridePath {
+        // tighten existing installs only for the app-owned cache directory,
+        // never an arbitrary override/test directory.
+        if appOwned {
             try? FileManager.default.setAttributes(
                 [.posixPermissions: 0o700],
                 ofItemAtPath: directory.path
@@ -343,6 +338,7 @@ public enum DebugLog {
             openFileURL = nil
             currentFileSize = nil
         }
+        let appOwned = isAppOwnedLogURL(fileURL)
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             FileManager.default.createFile(
                 atPath: fileURL.path,
@@ -350,12 +346,14 @@ public enum DebugLog {
                 attributes: [.posixPermissions: 0o600]
             )
         }
-        // Tighten pre-hardening installs too: createFile's attributes are
-        // ignored when the file already exists.
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: fileURL.path
-        )
+        // Tighten pre-hardening installs too, but only for the app-owned log
+        // file: never chmod a file chosen by an override/test caller.
+        if appOwned {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: fileURL.path
+            )
+        }
         let opened = try FileHandle(forWritingTo: fileURL)
         _ = try opened.seekToEnd()
         handle = opened
@@ -380,12 +378,14 @@ public enum DebugLog {
             }
             if fileManager.fileExists(atPath: fileURL.path) {
                 try fileManager.moveItem(at: fileURL, to: rotatedFileURL)
-                // The rotated copy holds the same log content: keep it
-                // private even when it was created before hardening.
-                try? fileManager.setAttributes(
-                    [.posixPermissions: 0o600],
-                    ofItemAtPath: rotatedFileURL.path
-                )
+                // The rotated copy holds the same log content: keep the
+                // app-owned copy private even when created before hardening.
+                if isAppOwnedLogURL(fileURL) {
+                    try? fileManager.setAttributes(
+                        [.posixPermissions: 0o600],
+                        ofItemAtPath: rotatedFileURL.path
+                    )
+                }
             }
             currentFileSize = 0
         } catch {
@@ -419,12 +419,13 @@ public enum DebugLog {
                 drainPendingWrites(through: targetSequence)
                 try? handle?.close()
                 handle = nil
+                let appOwnedDirectory = isAppOwnedLogURL(fileURL)
                 try FileManager.default.createDirectory(
                     at: fileURL.deletingLastPathComponent(),
                     withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
+                    attributes: appOwnedDirectory ? [.posixPermissions: 0o700] : nil
                 )
-                if !usesOverridePath {
+                if appOwnedDirectory {
                     try? FileManager.default.setAttributes(
                         [.posixPermissions: 0o700],
                         ofItemAtPath: fileURL.deletingLastPathComponent().path
@@ -434,10 +435,12 @@ public enum DebugLog {
                 directoryReadyForURL = fileURL.deletingLastPathComponent()
                 openFileURL = nil
                 try Data().write(to: fileURL)
-                try? FileManager.default.setAttributes(
-                    [.posixPermissions: 0o600],
-                    ofItemAtPath: fileURL.path
-                )
+                if appOwnedDirectory {
+                    try? FileManager.default.setAttributes(
+                        [.posixPermissions: 0o600],
+                        ofItemAtPath: fileURL.path
+                    )
+                }
                 try? FileManager.default.removeItem(at: rotatedFileURL)
                 currentFileSize = 0
             } catch {

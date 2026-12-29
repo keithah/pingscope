@@ -1,25 +1,25 @@
-# PingScope 0.5.2
+# PingScope 0.5.4
 
-PingScope 0.5.2 reduces power use during long-running monitoring and fixes lifecycle, alerting, and synchronization edge cases found after 0.5.0.
+## Mac
 
-## Battery and monitoring
+- Resize the status window to see more samples. The graph and sample list share one scroll area, and the All Hosts legend sits below the graph.
+- Drag the overlay from its content. Click a host address to copy it, or right-click to open it.
+- Keep menus open as new results arrive. The popover now takes focus when opened and dismisses on outside clicks.
+- When choosing a default, the menu bar prefers an internet host over the local router. You can still select the router yourself.
 
-- Added battery-aware adaptive monitoring on Mac and iPhone, scaling probe cadence for power source, Low Power Mode, thermal pressure, screen state, app visibility, and background execution.
-- Reduced the default-gateway polling rate and coalesced cadence changes without interrupting active monitoring.
-- Switched iPhone Background Keep Alive to significant-location-change monitoring to reduce background energy use.
-- Fixed cadence state after closing status, Settings, and History windows.
-- Hardened monitoring task ownership to avoid retained runtimes and stale lifecycle updates.
+## Monitoring and history
 
-## Reliability and performance
+- Fixed cases where a permission prompt or settings change could suppress the next outage alert.
+- Improved recovery from stalled probes, network changes and unexpected Starlink readings.
+- Preserve latency spikes and failures in history graphs. Exports handle spreadsheet formulas and private network details more carefully.
+- Fixed CloudKit retries and deletions so interrupted sync is less likely to lose edits or bring back removed hosts. iCloud Sync remains opt-in.
 
-- Fixed repeated outage alert suppression and corrected multi-failure diagnosis decisions.
-- Improved CloudKit history batching and synchronization hot paths.
-- Reduced repeated history, widget, and presentation work during long sessions.
-- Hardened release recovery when a tag or GitHub release already exists.
-- Live Activity and Dynamic Island settings default to off, so both features require explicit opt-in.
-- Fixed a deep-review batch of reliability issues: wedged probes could stall shutdown, a misbehaving Starlink dish could crash the app, recovery alerts could be suppressed after changing alert settings, widget and Control Center state could go stale, and iCloud deletions now propagate instead of resurrecting pruned history.
+## iPhone
+
+- Keep stopped sessions stopped after relaunch and show inactive hosts as idle.
+- Improved widget refreshes, notification delivery and Live Activity updates when monitoring changes.
 
 ## Release
 
-- Version: 0.5.2
-- Build: 97
+- Version: 0.5.4
+- Build: 99

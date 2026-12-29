@@ -244,6 +244,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         let controllers: [UUID: ControllerEntry]
         let orderedHostIDs: [UUID]
         let aggregateSession: PingScopeIOSMultiHostSessionState?
+        let pendingStartDuration: MonitorSessionDuration?
         let preservedSeries: [UUID: SampleSeries]
         let snapshotsByHostID: [UUID: LiveMonitorSessionSnapshot]
     }
@@ -269,6 +270,10 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
     private var isStartingSession = false
     private var widgetSnapshotCollectionToken: UUID?
+    /// Duration of a Start issued while no hosts were enabled. The aggregate
+    /// session is shown as ended immediately (no phantom active session),
+    /// but this intent lets a host enabled later start without a new Start.
+    private var pendingStartDuration: MonitorSessionDuration?
     private var seriesPreservedForScopeRoundTrip: [UUID: SampleSeries] = [:]
     private var isSuspendedForScopeChange = false
     private var cadenceInputs: CadenceInputs = .default
@@ -364,14 +369,18 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         }
         isSuspendedForScopeChange = false
         let startedAt = now()
-        aggregateSession = PingScopeIOSMultiHostSessionState(duration: duration, startedAt: startedAt)
         let orderedEntries = orderedHostIDs.compactMap { controllers[$0] }
         guard !orderedEntries.isEmpty else {
-            // Zero enabled hosts: don't publish a phantom active session
-            // (which also keeps the refresh loop waking forever).
-            aggregateSession = aggregateSession?.ending(at: startedAt, reason: .completed)
+            // Zero enabled hosts: don't publish a phantom active session, but
+            // remember the Start intent so a host enabled later is monitored
+            // without requiring another Start.
+            pendingStartDuration = duration
+            aggregateSession = PingScopeIOSMultiHostSessionState(duration: duration, startedAt: startedAt)
+                .ending(at: startedAt, reason: .completed)
             return
         }
+        pendingStartDuration = nil
+        aggregateSession = PingScopeIOSMultiHostSessionState(duration: duration, startedAt: startedAt)
         await withTaskGroup(of: Void.self) { group in
             for entry in orderedEntries {
                 group.addTask {
@@ -384,6 +393,17 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     private func stopTransaction(reason: MonitorSessionEndReason) async {
         isSuspendedForScopeChange = false
         seriesPreservedForScopeRoundTrip.removeAll(keepingCapacity: true)
+        // A zero-host start auto-ends as .completed, and the app reports that
+        // completion through stop(.completed); keep the pending Start intent
+        // in that case so enabling a host later still begins monitoring. A
+        // user stop always clears it.
+        let retainPendingZeroHostStart = reason == .completed
+            && orderedHostIDs.isEmpty
+            && aggregateSession?.endReason == .completed
+            && pendingStartDuration != nil
+        if !retainPendingZeroHostStart {
+            pendingStartDuration = nil
+        }
         await stopControllers(reason: reason)
     }
 
@@ -412,6 +432,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
     }
 
     private func suspendForScopeChangeTransaction() async {
+        pendingStartDuration = nil
         let snapshots = await orderedSnapshotsLocked()
         seriesPreservedForScopeRoundTrip = Dictionary(
             snapshots.map { ($0.host.id, $0.series) },
@@ -612,6 +633,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
                 controllers: controllers,
                 orderedHostIDs: orderedHostIDs,
                 aggregateSession: aggregateSession,
+                pendingStartDuration: pendingStartDuration,
                 preservedSeries: seriesPreservedForScopeRoundTrip,
                 snapshotsByHostID: snapshotsByHostID
             )
@@ -693,8 +715,32 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
             }
         }
 
+        // A pending Start from an empty host list begins a fresh full-duration
+        // session once the first measurable host's controller is ready; time
+        // spent creating controllers must not consume its countdown.
+        var newSession: PingScopeIOSMultiHostSessionState?
+        if aggregateSession?.isActive(at: reconciledAt) != true,
+           !enabledHosts.isEmpty,
+           let duration = pendingStartDuration {
+            let startedAt = now()
+            // Keep the previous, ended session visible until every controller
+            // has started and the new topology can be published with it.
+            newSession = PingScopeIOSMultiHostSessionState(duration: duration, startedAt: startedAt)
+            for host in enabledHosts {
+                guard await isStillCurrent() else { return await rollbackIfNeeded() }
+                if let entry = controllers[host.id] {
+                    await entry.controller.start(duration: duration, at: startedAt)
+                    guard await isStillCurrent() else { return await rollbackIfNeeded() }
+                }
+            }
+        }
+
         guard await isStillCurrent() else { return await rollbackIfNeeded() }
         orderedHostIDs = enabledHosts.map(\.id)
+        if let newSession {
+            aggregateSession = newSession
+            pendingStartDuration = nil
+        }
         if orderedHostIDs.isEmpty, let session = aggregateSession, session.endedAt == nil {
             // Only a committed empty topology ends the run. Replacement and
             // rollback may temporarily remove controllers before restoring them.
@@ -724,6 +770,7 @@ public actor PingScopeIOSMultiHostSessionCoordinator {
         }
         orderedHostIDs = state.orderedHostIDs
         aggregateSession = state.aggregateSession
+        pendingStartDuration = state.pendingStartDuration
         publishVisibleTopology()
         seriesPreservedForScopeRoundTrip = state.preservedSeries
         for hostID in stoppedPreviousHostIDs {

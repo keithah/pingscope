@@ -75,6 +75,7 @@ struct CloudKitEngineHandle: Hashable, Sendable {
 protocol CloudKitEngineHosting: Sendable {
     func prepareResources() throws
     func accountAvailability() async throws -> CloudSyncAccountAvailability
+    func accountIdentifier() async throws -> String?
     func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?)
     func createEngine(
         stateSerialization: CKSyncEngine.State.Serialization?,
@@ -92,8 +93,11 @@ protocol CloudKitEngineHosting: Sendable {
     func sendChanges(on handle: CloudKitEngineHandle) async throws
     func fetchChanges(on handle: CloudKitEngineHandle) async throws
     func cancelOperations(on handle: CloudKitEngineHandle) async
-    func deleteSubscription(withID subscriptionID: CKSubscription.ID) async throws
     func releaseEngine(_ handle: CloudKitEngineHandle)
+}
+
+extension CloudKitEngineHosting {
+    func accountIdentifier() async throws -> String? { nil }
 }
 
 protocol CloudKitContainerProviding: Sendable {
@@ -227,6 +231,21 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
         return status == .available ? .privateAccount : .unavailable
     }
 
+    func accountIdentifier() async throws -> String? {
+        let resources = try ensureResources()
+        let outcome: TimeoutRaceOutcome<String?> = await TimeoutRace.run(
+            accountStatusTimeout
+        ) {
+            try await resources.container.userRecordID().recordName
+        }
+        switch outcome {
+        case let .success(identifier): return identifier
+        case let .failure(failure): throw failure.error
+        case .timeout: throw CloudSyncBoundaryError.accountStatusTimedOut
+        case .cancelled: throw CancellationError()
+        }
+    }
+
     private func accountStatusWithRetry(
         _ operation: @escaping @Sendable () async throws -> CKAccountStatus
     ) async throws -> CKAccountStatus {
@@ -264,8 +283,9 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
     private func accountStatusWithTimeout(
         _ operation: @escaping @Sendable () async throws -> CKAccountStatus
     ) async throws -> CKAccountStatus {
-        // Shared timeout race: synchronous cancellation claiming, bounded
-        // join of both children, so a hung container call cannot pin enable.
+        // Shared timeout race: synchronous cancellation claiming, bounded join
+        // of both children (accountStatusTimeout plus joinTimeout, 2s default),
+        // so a hung container call cannot pin enable.
         let outcome: TimeoutRaceOutcome<CKAccountStatus> = await TimeoutRace.run(
             accountStatusTimeout,
             operation: { try await operation() }
@@ -346,11 +366,6 @@ final class LiveCloudKitEngineHost: CloudKitEngineHosting, @unchecked Sendable {
         await engine.cancelOperations()
     }
 
-    func deleteSubscription(withID subscriptionID: CKSubscription.ID) async throws {
-        guard let database = lock.withLock({ resources?.database }) else { return }
-        _ = try await database.deleteSubscription(withID: subscriptionID)
-    }
-
     func releaseEngine(_ handle: CloudKitEngineHandle) {
         lock.withLock { engines[handle] = nil }
     }
@@ -418,12 +433,12 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     private let onRemoteChanges: RemoteChangeHandler
     private let cancelSyncEngine: SyncEngineCancellation
     private var resourcesInitialized = false
-    /// True while a PingScope subscription may still exist on the server,
-    /// including after a failed teardown; retries keep using this flag.
-    private var subscriptionTeardownPending = false
     private var delegate: PingScopeCKSyncEngineDelegate?
     private var engineHandle: CloudKitEngineHandle?
+    private var uploadsAccepting = false
+    private var uploadGateGeneration: UInt = 0
     private var accountChangeHandler: (@concurrent @Sendable () async -> Void)?
+    private var zoneDeletionHandler: (@Sendable () async -> Void)?
     private var isHandlingAccountChange = false
     private var hasPendingAccountChange = false
     private var startupState = CloudSyncStartupState()
@@ -440,7 +455,6 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         self.engineHost = LiveCloudKitEngineHost(containerIdentifier: containerIdentifier)
         self.onRemoteChanges = onRemoteChanges
         self.cancelSyncEngine = { await $0.cancelOperations() }
-        subscriptionTeardownPending = Self.mayOwnSubscription(stateKey: stateKey)
     }
 
     init(
@@ -455,24 +469,20 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         self.engineHost = engineHost
         self.onRemoteChanges = onRemoteChanges
         self.cancelSyncEngine = cancelSyncEngine
-        subscriptionTeardownPending = Self.mayOwnSubscription(stateKey: stateKey)
-    }
-
-    private static func mayOwnSubscription(stateKey: String) -> Bool {
-        let defaults = UserDefaults.standard
-        if let recorded = defaults.object(forKey: stateKey + ".SubscriptionMayExist") as? Bool {
-            return recorded
-        }
-        // Older versions did not record ownership separately. A saved engine
-        // checkpoint establishes that this installation previously ran sync.
-        return defaults.data(forKey: stateKey) != nil
-            || defaults.bool(forKey: stateKey + ".RequiresReplay")
     }
 
     public func accountAvailability() async throws -> CloudSyncAccountAvailability {
         let availability = try await engineHost.accountAvailability()
         resourcesInitialized = true
         return availability
+    }
+
+    public func accountIdentifier() async -> String? {
+        try? await engineHost.accountIdentifier()
+    }
+
+    public func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async {
+        zoneDeletionHandler = handler
     }
 
     public func setAccountChangeHandler(_ handler: (@concurrent @Sendable () async -> Void)?) async {
@@ -487,14 +497,15 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     public func start() async throws {
         guard engineHandle == nil else { return }
         startupState.reset()
+        uploadGateGeneration &+= 1
+        let startGateGeneration = uploadGateGeneration
         try engineHost.prepareResources()
         resourcesInitialized = true
         let delegate = ensureDelegate()
         await delegate.setActive(true)
-        // Engine construction may start automatic work. Record possible
-        // ownership before that side effect, including across process exits.
-        subscriptionTeardownPending = true
-        UserDefaults.standard.set(true, forKey: stateKey + ".SubscriptionMayExist")
+        guard startGateGeneration == uploadGateGeneration, self.delegate === delegate else {
+            throw CloudSyncBoundaryError.inactive
+        }
         let engineHandle: CloudKitEngineHandle
         do {
             engineHandle = try engineHost.createEngine(
@@ -515,7 +526,6 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             )
         }
         self.engineHandle = engineHandle
-        subscriptionTeardownPending = true
 
         engineHost.addPendingDatabaseChanges([
             .saveZone(CKRecordZone(zoneID: PingScopeCloudKitModel.zoneID))
@@ -528,7 +538,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
                 throw CloudSyncBoundaryError.remoteApplyFailed
             }
             let isActiveAfterSend = await delegate.isActive()
-            guard isActiveAfterSend, self.engineHandle == engineHandle,
+            guard isActiveAfterSend, startGateGeneration == uploadGateGeneration, self.engineHandle == engineHandle,
                   self.delegate === delegate else {
                 // Account change or a fetched apply failure can retire the
                 // delegate after the failure read above. Reuse failure
@@ -541,7 +551,7 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
                 throw CloudSyncBoundaryError.remoteApplyFailed
             }
             let isActiveAfterFetch = await delegate.isActive()
-            guard isActiveAfterFetch, self.engineHandle == engineHandle,
+            guard isActiveAfterFetch, startGateGeneration == uploadGateGeneration, self.engineHandle == engineHandle,
                   self.delegate === delegate else {
                 throw CloudSyncBoundaryError.inactive
             }
@@ -560,9 +570,13 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             if self.engineHandle == engineHandle, self.delegate === delegate {
                 self.engineHandle = nil
                 self.delegate = nil
+                uploadsAccepting = false
                 await delegate.setActive(false)
             }
             throw error
+        }
+        if self.engineHandle == engineHandle, uploadGateGeneration == startGateGeneration {
+            uploadsAccepting = true
         }
     }
 
@@ -570,14 +584,18 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         startupState.reset()
         remoteApplyRecoveryTask?.cancel()
         remoteApplyRecoveryTask = nil
-        guard resourcesInitialized || subscriptionTeardownPending else { return }
+        // Invalidate in-flight uploads synchronously before any teardown
+        // suspension so no new CloudKit handoff starts after opt-out.
+        uploadGateGeneration &+= 1
+        uploadsAccepting = false
+        guard resourcesInitialized else { return }
         let completedDeferredCancellation: Bool
         if let delegate {
             delegate.retirePersistedStateOwnership()
             // Bounded via the shared race: a hung engine cancellation must
-            // not hang disable or recovery forever, and both children are
-            // cancelled and joined (the hand-rolled pair leaked whichever
-            // lost). On timeout we proceed to cancelOperations and release.
+            // not hang disable or recovery forever. The 5s race timeout plus
+            // the bounded join (2s default) caps this at about 7s, then we
+            // proceed to cancelOperations and release.
             let outcome = await TimeoutRace.run(.seconds(5)) {
                 await delegate.awaitDeferredCancellation()
             }
@@ -605,54 +623,44 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
         if let engineHandle, !completedDeferredCancellation {
             await engineHost.cancelOperations(on: engineHandle)
         }
-        do {
-            try await tearDownSubscriptions()
-        } catch {
-            DebugLog.write("CloudKit subscription teardown failed: \(cloudSyncErrorSummary(error))")
-        }
+        // Never delete the CKDatabaseSubscription here: it is shared by
+        // every device on the iCloud account, and deleting it while another
+        // device still has sync enabled would stop prompt remote-change
+        // delivery for peers. Stopping this device's engine is sufficient;
+        // the subscription carries no history content and is inert without
+        // an active sync engine.
         if let engineHandle {
             engineHost.releaseEngine(engineHandle)
         }
         self.engineHandle = nil
         self.delegate = nil
+        uploadsAccepting = false
         resourcesInitialized = false
-    }
-
-    public func tearDownSubscriptions() async throws {
-        // Skip CloudKit resources when this installation has never run sync.
-        // Persisted ownership still requires cleanup after opt-out or relaunch.
-        guard subscriptionTeardownPending else { return }
-
-        if !resourcesInitialized {
-            // Persisted ownership can require cleanup before this process has
-            // ever constructed an engine or looked up its account.
-            try engineHost.prepareResources()
-            resourcesInitialized = true
-        }
-
-        do {
-            try await engineHost.deleteSubscription(withID: subscriptionID)
-            subscriptionTeardownPending = false
-        } catch let error as CKError where error.code == .unknownItem {
-            // Already absent is the idempotent success state.
-            subscriptionTeardownPending = false
-        }
-        // Keep an explicit false so legacy serialized state cannot resurrect
-        // ownership after a confirmed deletion on a later launch.
-        UserDefaults.standard.set(false, forKey: stateKey + ".SubscriptionMayExist")
     }
 
     public func upload(
         records: [CKRecord],
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
-        guard let engineHandle, let delegate,
+        guard uploadsAccepting,
+              let engineHandle, let delegate,
               await delegate.prepare(records: records, deletions: deletions),
+              uploadsAccepting,
               self.engineHandle == engineHandle,
               self.delegate === delegate else {
             throw CloudSyncBoundaryError.inactive
         }
         guard await delegate.stage(records: records),
+              uploadsAccepting,
+              self.engineHandle == engineHandle,
+              self.delegate === delegate else {
+            throw CloudSyncBoundaryError.inactive
+        }
+        let delegateStillActive = await delegate.isActive()
+        // No suspension between this final state check and handing the
+        // staged records to the engine.
+        guard delegateStillActive,
+              uploadsAccepting,
               self.engineHandle == engineHandle,
               self.delegate === delegate else {
             throw CloudSyncBoundaryError.inactive
@@ -692,10 +700,18 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
             onRemoteApplyFailure: { [weak self] source in
                 Task.detached { await self?.handleRemoteApplyFailure(from: source) }
             },
+            onZoneDeleted: { [weak self] source in
+                await self?.handleZoneDeletion(from: source)
+            },
             cancelSyncEngine: cancelSyncEngine
         )
         self.delegate = delegate
         return delegate
+    }
+
+    func handleZoneDeletion(from source: PingScopeCKSyncEngineDelegate) async {
+        guard delegate === source else { return }
+        await zoneDeletionHandler?()
     }
 
     func handleRemoteApplyFailure(from source: PingScopeCKSyncEngineDelegate) {
@@ -739,6 +755,8 @@ public actor CKSyncEngineBoundary: CloudSyncEngineBoundary {
     }
 
     private func accountDidChange() async {
+        uploadGateGeneration &+= 1
+        uploadsAccepting = false
         hasPendingAccountChange = true
         guard !isHandlingAccountChange else { return }
         isHandlingAccountChange = true
@@ -998,6 +1016,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
     private let onRemoteChanges: CKSyncEngineBoundary.RemoteChangeHandler
     private let onAccountChange: @Sendable (PingScopeCKSyncEngineDelegate, CKSyncEngine.Event.AccountChange.ChangeType) -> Void
     private let onRemoteApplyFailure: @Sendable (PingScopeCKSyncEngineDelegate) -> Void
+    private let onZoneDeleted: @Sendable (PingScopeCKSyncEngineDelegate) async -> Void
     private let cancelSyncEngine: CKSyncEngineBoundary.SyncEngineCancellation
 
     init(
@@ -1005,6 +1024,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         onRemoteChanges: @escaping CKSyncEngineBoundary.RemoteChangeHandler,
         onAccountChange: @escaping @Sendable (PingScopeCKSyncEngineDelegate, CKSyncEngine.Event.AccountChange.ChangeType) -> Void,
         onRemoteApplyFailure: @escaping @Sendable (PingScopeCKSyncEngineDelegate) -> Void = { _ in },
+        onZoneDeleted: @escaping @Sendable (PingScopeCKSyncEngineDelegate) async -> Void = { _ in },
         cancelSyncEngine: @escaping CKSyncEngineBoundary.SyncEngineCancellation = {
             await $0.cancelOperations()
         }
@@ -1013,6 +1033,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
         self.onRemoteChanges = onRemoteChanges
         self.onAccountChange = onAccountChange
         self.onRemoteApplyFailure = onRemoteApplyFailure
+        self.onZoneDeleted = onZoneDeleted
         self.cancelSyncEngine = cancelSyncEngine
     }
 
@@ -1222,6 +1243,7 @@ final class PingScopeCKSyncEngineDelegate: CKSyncEngineDelegate, @unchecked Send
                     .saveZone(CKRecordZone(zoneID: PingScopeCloudKitModel.zoneID))
                 ])
                 syncEngine.state.hasPendingUntrackedChanges = true
+                await onZoneDeleted(self)
             }
         default:
             break

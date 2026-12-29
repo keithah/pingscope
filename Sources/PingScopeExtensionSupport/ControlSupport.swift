@@ -17,7 +17,10 @@ public struct PingScopeExtensionControlStateProjection: Sendable {
     }
 
     public static func load() -> Self {
-        let defaults = UserDefaults(suiteName: "group.com.hadm.pingscope")
+        load(from: UserDefaults(suiteName: "group.com.hadm.pingscope"))
+    }
+
+    static func load(from defaults: UserDefaults?) -> Self {
         let data = defaults?.data(forKey: "PingScopeWidgetSnapshot")
         let snapshot = data.flatMap { data in
             let decoder = JSONDecoder()
@@ -40,8 +43,7 @@ public struct PingScopeExtensionControlStateProjection: Sendable {
     }
 
     static func isSnapshotFresh(generatedAt: Date, now: Date) -> Bool {
-        let age = now.timeIntervalSince(generatedAt)
-        return age >= 0 && age < WidgetTimelineSchedule.staleInterval
+        generatedAt <= now && !WidgetContentFreshness.isStale(contentGeneratedAt: generatedAt, at: now)
     }
 
     private struct Snapshot: Decodable {

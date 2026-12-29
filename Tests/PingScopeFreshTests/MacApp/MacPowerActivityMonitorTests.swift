@@ -16,6 +16,42 @@ final class MacPowerActivityMonitorTests: XCTestCase {
         XCTAssertEqual(reported.last?.visibility, .background)
     }
 
+    func testDefaultScreenAsleepSeedIsAwakeWhenHeadless() {
+        XCTAssertFalse(MacPowerActivityMonitor.screenAsleep(
+            onlineDisplayCount: 0,
+            mainDisplayID: 0,
+            isMainDisplayActive: false
+        ))
+        XCTAssertFalse(MacPowerActivityMonitor.screenAsleep(
+            onlineDisplayCount: 0,
+            mainDisplayID: 1,
+            isMainDisplayActive: false
+        ))
+        XCTAssertTrue(MacPowerActivityMonitor.screenAsleep(
+            onlineDisplayCount: 1,
+            mainDisplayID: 1,
+            isMainDisplayActive: false
+        ))
+        XCTAssertFalse(MacPowerActivityMonitor.screenAsleep(
+            onlineDisplayCount: 1,
+            mainDisplayID: 1,
+            isMainDisplayActive: true
+        ))
+    }
+
+    @MainActor
+    func testInitialScreenLockProviderSeedsBackgroundVisibility() {
+        var reported: [CadenceInputs] = []
+        let monitor = MacPowerActivityMonitor(
+            screenLockedProvider: { true },
+            screenAsleepProvider: { false }
+        ) { reported.append($0) }
+        monitor.start()
+
+        XCTAssertEqual(reported.first?.visibility, .background)
+        monitor.stop()
+    }
+
     func testCadenceVisibilityTracksSettingsAndHistoryWindows() throws {
         let source = try String(
             contentsOf: repositoryRoot().appendingPathComponent("Sources/PingScopeApp/PingScopeApp.swift"),

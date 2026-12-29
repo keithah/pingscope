@@ -116,6 +116,28 @@ final class HistoryExportServiceTests: XCTestCase {
         XCTAssertEqual(report.uptimePercent, metrics.uptimePercent)
     }
 
+    func testReportDestinationSlugCapsUTF8BytesWithoutSplittingGraphemes() {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let planner = HistoryReportFilePlanner(temporaryDirectory: directory)
+        let combiningHostName = String(repeating: "a\u{0301}\u{0302}\u{0303}", count: 80)
+
+        let destination = planner.destination(hostName: combiningHostName, format: .png)
+
+        let slug = HistoryExportSlug.slug(combiningHostName)
+        XCTAssertLessThanOrEqual(slug.utf8.count, 96)
+        XCTAssertFalse(slug.hasPrefix("-"))
+        XCTAssertFalse(slug.hasSuffix("-"))
+        XCTAssertLessThanOrEqual(destination.lastPathComponent.utf8.count, 255)
+        XCTAssertEqual(HistoryExportSlug.slug("---"), "history")
+        XCTAssertFalse(slug.isEmpty)
+        XCTAssertTrue(
+            slug.allSatisfy { $0.unicodeScalars.count == 4 },
+            "truncation must keep each a+combining-marks grapheme intact"
+        )
+        XCTAssertEqual(slug.unicodeScalars.count, slug.count * 4)
+    }
+
     func testPNGAndPDFPlansUseUniqueFilenamesAndExtensions() {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -163,6 +185,36 @@ final class HistoryExportServiceTests: XCTestCase {
 
         XCTAssertNil(payload)
         XCTAssertFalse(FileManager.default.fileExists(atPath: partialDestination?.path ?? ""))
+    }
+
+    func testStructuredExportServiceScopedTemporaryCleanupRemovesOnlyRegularFilesUnderRoot() throws {
+        let fileManager = FileManager.default
+        let base = temporaryDirectory()
+        defer { try? fileManager.removeItem(at: base) }
+        let root = base.appendingPathComponent("root", isDirectory: true)
+        let nestedDirectory = root.appendingPathComponent("nested", isDirectory: true)
+        let outside = base.appendingPathComponent("outside", isDirectory: true)
+        let siblingPrefix = base.appendingPathComponent("root-other", isDirectory: true)
+        for directory in [nestedDirectory, outside, siblingPrefix] {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let insideFile = root.appendingPathComponent("inside.csv")
+        let outsideFile = outside.appendingPathComponent("outside.csv")
+        let siblingPrefixFile = siblingPrefix.appendingPathComponent("sibling.csv")
+        for file in [insideFile, outsideFile, siblingPrefixFile] {
+            try Data("data".utf8).write(to: file)
+        }
+        let service = HistoryStructuredExportService(temporaryDirectory: root)
+
+        service.removeTemporaryFiles([insideFile, nestedDirectory, outsideFile, siblingPrefixFile])
+
+        XCTAssertFalse(fileManager.fileExists(atPath: insideFile.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: nestedDirectory.path), "directories are not deleted")
+        XCTAssertTrue(fileManager.fileExists(atPath: outsideFile.path), "out-of-root files are untouched")
+        XCTAssertTrue(
+            fileManager.fileExists(atPath: siblingPrefixFile.path),
+            "a sibling sharing the root name prefix is not under the root"
+        )
     }
 
     func testSelectedHostAndRangeCutoffReachExportOperation() async throws {

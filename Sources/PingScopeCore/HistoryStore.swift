@@ -301,6 +301,20 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
         url: URL,
         retention: Duration = .days(7),
         logger: (@Sendable (String) -> Void)? = nil,
+        columnMigrationHookForTesting: @escaping @Sendable (String, String) -> Void
+    ) {
+        self.worker = SQLiteHistoryWorker(
+            url: url,
+            retention: retention,
+            logger: logger,
+            columnMigrationHookForTesting: columnMigrationHookForTesting
+        )
+    }
+
+    init(
+        url: URL,
+        retention: Duration = .days(7),
+        logger: (@Sendable (String) -> Void)? = nil,
         remoteUpsertChunkSizeForTesting: Int,
         failingRemoteUpsertChunkForTesting: Int? = nil,
         transactionObserverForTesting: @escaping @Sendable (SQLiteHistoryTransactionEvent) -> Void
@@ -514,6 +528,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     private var mutationRevision: UInt64 = 0
     private let sqliteVariableNumberLimitOverride: Int?
     private let transactionObserver: (@Sendable (SQLiteHistoryTransactionEvent) -> Void)?
+    private let columnMigrationHookForTesting: (@Sendable (String, String) -> Void)?
     /// Fired (detached) after append-driven retention pruning commits, with
     /// the IDs that were pruned. Lets sync layers mirror retention deletions
     /// to CloudKit. Explicit prune() does not fire it (the syncing wrapper
@@ -529,17 +544,25 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         logger: (@Sendable (String) -> Void)? = nil,
         sqliteVariableNumberLimitOverride: Int? = nil,
         transactionObserver: (@Sendable (SQLiteHistoryTransactionEvent) -> Void)? = nil,
+        columnMigrationHookForTesting: (@Sendable (String, String) -> Void)? = nil,
         remoteUpsertChunkSize: Int = 500,
         failingRemoteUpsertChunk: Int? = nil
     ) {
         self.queue = DispatchQueue(label: "PingScope.SQLiteHistoryStore.\(UUID().uuidString)", qos: .utility)
         self.url = url
-        // Invalid retention uses the normal default instead of wiping history
-        // on first prune. Explicit positive durations remain supported.
-        self.retention = retention > .zero ? retention : .days(7)
         self.logger = logger
+        // A zero/negative retention would wipe history on first prune. Fall
+        // back to the default 7-day window and log the invalid value rather
+        // than clamping to a tiny floor that still deletes nearly everything.
+        if retention <= .zero {
+            logger?("invalid history retention \(retention); using default 7 days")
+            self.retention = .days(7)
+        } else {
+            self.retention = retention
+        }
         self.sqliteVariableNumberLimitOverride = sqliteVariableNumberLimitOverride
         self.transactionObserver = transactionObserver
+        self.columnMigrationHookForTesting = columnMigrationHookForTesting
         self.remoteUpsertChunkSize = max(1, remoteUpsertChunkSize)
         self.failingRemoteUpsertChunk = failingRemoteUpsertChunk
     }
@@ -581,6 +604,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         try openIfNeeded()
         var pruneAttemptTimestamp: Date?
         var prunedIDs: [UUID] = []
+        var prunedRowCount = 0
         try withImmediateTransaction {
             let newestTimestamp = try insertRows(results, synced: false, replacingExisting: false)
             if let newestTimestamp,
@@ -592,15 +616,24 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 // delivered in this batch. CloudKit can legitimately backfill
                 // older samples, so those rows must survive their insert transaction.
                 let pruneAnchor = min(newestTimestamp, Date())
-                prunedIDs = try pruneSync(
+                let prune = try pruneSync(
                     olderThan: pruneAnchor.addingTimeInterval(-retention.seconds),
                     excludingIDs: results.map(\.id)
                 )
+                prunedIDs = prune.ids
+                prunedRowCount = prune.deletedCount
                 // Clamped anchor, not the raw sample timestamp: storing a
                 // future newestTimestamp here would stall `shouldPrune`
                 // until the wall clock caught up (process lifetime).
                 pruneAttemptTimestamp = pruneAnchor
             }
+        }
+        // PASSIVE does not wait on readers in other processes or force an
+        // fsync like TRUNCATE; only run it when expired rows were reclaimed.
+        // It must run after the transaction commits (checkpointing inside a
+        // write transaction is not valid).
+        if prunedRowCount > 0 {
+            _ = try? execute("PRAGMA wal_checkpoint(PASSIVE);")
         }
         revision &+= 1
         if let pruneAttemptTimestamp {
@@ -867,15 +900,16 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         do {
             try await performWithSQLiteRetry {
                 try self.openIfNeeded()
-                // TRUNCATE waits for readers (widget/other processes) and
-                // forces an fsync; only pay that when expired rows actually
-                // exist to reclaim — an empty prune runs every interval.
-                let hasExpired = try self.hasSamples(olderThan: cutoff)
+                // Keep pending cloud deletions and the rows they replace atomic.
+                var deletedCount = 0
                 try self.withImmediateTransaction {
-                    _ = try self.pruneSync(olderThan: cutoff, collectIDsForHandler: false)
+                    deletedCount = try self.pruneSync(olderThan: cutoff, collectIDsForHandler: false).deletedCount
                 }
-                if hasExpired {
-                    _ = try? self.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                // PASSIVE does not wait on readers in other processes or
+                // force an fsync like TRUNCATE; only run it when the DELETE
+                // actually reclaimed rows.
+                if deletedCount > 0 {
+                    _ = try? self.execute("PRAGMA wal_checkpoint(PASSIVE);")
                 }
                 self.lastPruneAttempt = Date()
                 self.revision &+= 1
@@ -1220,7 +1254,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         bindText(result.id.uuidString, to: 1, in: statement)
         bindText(result.hostID.uuidString, to: 2, in: statement)
         bindText(result.address, to: 3, in: statement)
-        bindText(result.method.rawValue, to: 4, in: statement)
+        bindText(result.methodRawValue, to: 4, in: statement)
         if let port = result.port {
             sqlite3_bind_int64(statement, 5, Int64(port))
         } else {
@@ -1232,8 +1266,11 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         } else {
             sqlite3_bind_null(statement, 7)
         }
-        if let failureReason = result.failureReason {
-            bindText(failureReason.rawValue, to: 8, in: statement)
+        if let failureReason = result.failureReasonRawValue {
+            // Local SQLite is not a wire format: keep the concrete case (or a
+            // newer peer's raw unknown string) so reloads/exports/re-upload
+            // retain it; older builds degrade unknown strings without crashing.
+            bindText(failureReason, to: 8, in: statement)
         } else {
             sqlite3_bind_null(statement, 8)
         }
@@ -1559,18 +1596,16 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         return count
     }
 
-    private func hasSamples(olderThan cutoff: Date) throws -> Bool {
-        try withStatement("SELECT 1 FROM ping_samples WHERE timestamp < ? LIMIT 1;") { statement in
-            sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
-            return sqlite3_step(statement) == SQLITE_ROW
-        }
+    private struct PruneResult {
+        let ids: [UUID]
+        let deletedCount: Int
     }
 
     private func pruneSync(
         olderThan cutoff: Date,
         excludingIDs: [UUID] = [],
         collectIDsForHandler: Bool = true
-    ) throws -> [UUID] {
+    ) throws -> PruneResult {
         // Collect IDs about to be deleted when a retention-prune handler is
         // installed for append callbacks or durable mirroring. Explicit
         // pruning discards callback IDs, so it can skip that scan when sync
@@ -1584,14 +1619,15 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             }
         }
         guard !excludingIDs.isEmpty else {
-            try withStatement("DELETE FROM ping_samples WHERE timestamp < ?;") { statement in
+            let deleted = try withStatement("DELETE FROM ping_samples WHERE timestamp < ?;") { statement -> Int in
                 sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
                 let result = sqlite3_step(statement)
                 guard result == SQLITE_DONE else {
                     throw sqliteError(.stepFailed, code: result)
                 }
+                return Int(sqlite3_changes(connection.db))
             }
-            return prunedIDs
+            return PruneResult(ids: prunedIDs, deletedCount: deleted)
         }
         let encodedIDs = try metadataEncoder.encode(excludingIDs.map(\.uuidString))
         guard let jsonIDs = String(data: encodedIDs, encoding: .utf8) else {
@@ -1602,15 +1638,16 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         WHERE timestamp < ?
           AND id NOT IN (SELECT value FROM json_each(?));
         """
-        try withStatement(sql) { statement in
+        let deleted = try withStatement(sql) { statement -> Int in
             sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
             bindText(jsonIDs, to: 2, in: statement)
             let result = sqlite3_step(statement)
             guard result == SQLITE_DONE else {
                 throw sqliteError(.stepFailed, code: result)
             }
+            return Int(sqlite3_changes(connection.db))
         }
-        return prunedIDs
+        return PruneResult(ids: prunedIDs, deletedCount: deleted)
     }
 
     private func prunedSampleIDs(olderThan cutoff: Date, excludingIDs: [UUID]) throws -> [UUID] {
@@ -1663,16 +1700,23 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 ? value
                 : nil
         }
-        let lossType = sqlite3_column_type(statement, 5)
-        let lossFractionOverride = lossType == SQLITE_INTEGER || lossType == SQLITE_FLOAT
-            ? sqlite3_column_double(statement, 5)
-            : nil
+        // Only accept a finite numeric JSON value. Non-finite Starlink rates
+        // are stored as text ("NaN"/"+Infinity"); sqlite3_column_double on
+        // TEXT would silently turn them into 0.0 (zero loss) instead of nil.
+        let lossColumnType = sqlite3_column_type(statement, 5)
+        let lossFractionOverride: Double?
+        if lossColumnType == SQLITE_FLOAT || lossColumnType == SQLITE_INTEGER {
+            let value = sqlite3_column_double(statement, 5)
+            lossFractionOverride = value.isFinite ? value : nil
+        } else {
+            lossFractionOverride = nil
+        }
         return HistoryWeeklyDigestSample(
             id: id,
             hostID: hostID,
             timestamp: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2)),
             latencyMilliseconds: latencyMilliseconds,
-            failureReason: text(at: 4, in: statement).flatMap(FailureReason.init(rawValue:)),
+            failureReason: text(at: 4, in: statement).map { FailureReason(rawValue: $0) ?? .unknown },
             lossFractionOverride: lossFractionOverride,
             networkInterface: text(at: 6, in: statement),
             networkName: text(at: 7, in: statement)
@@ -1708,6 +1752,22 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
 
     private func addColumnIfNeeded(table: String, column: String, definition: String) throws {
         guard connection.db != nil else { throw SQLiteHistoryError.openFailed(message: "database is not open") }
+        guard try !columnExists(table: table, column: column) else { return }
+        columnMigrationHookForTesting?(table, column)
+        do {
+            try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+        } catch {
+            // Two processes opening a pre-migration DB concurrently can both
+            // observe the missing column; the loser's ALTER fails. Confirm the
+            // column now exists instead of matching SQLite's English error
+            // wording, and only then treat it as success.
+            if try !columnExists(table: table, column: column) {
+                throw error
+            }
+        }
+    }
+
+    private func columnExists(table: String, column: String) throws -> Bool {
         let escapedTable = table.replacingOccurrences(of: "'", with: "''")
         var exists = false
         try withStatement("PRAGMA table_info('\(escapedTable)');") { statement in
@@ -1718,18 +1778,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 }
             }
         }
-        if !exists {
-            do {
-                try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
-            } catch {
-                // Two processes opening a pre-migration DB concurrently can
-                // both observe the missing column; the loser's ALTER fails
-                // with "duplicate column name" — that is success for us.
-                if !String(describing: error).contains("duplicate column") {
-                    throw error
-                }
-            }
-        }
+        return exists
     }
 
     private func withStatement<Value>(
@@ -1789,10 +1838,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
               let hostIDText = text(at: 1, in: statement),
               let hostID = UUID(uuidString: hostIDText),
               let address = text(at: 2, in: statement),
-              let methodText = text(at: 3, in: statement),
-              let method = PingMethod(rawValue: methodText) else {
+              let methodText = text(at: 3, in: statement) else {
             return nil
         }
+        let method = PingMethod(rawValue: methodText) ?? .tcp
 
         let port: UInt16?
         if sqlite3_column_type(statement, 4) == SQLITE_NULL {
@@ -1816,7 +1865,8 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 latency = nil
             }
         }
-        let failureReason = text(at: 7, in: statement).flatMap(FailureReason.init(rawValue:))
+        let failureReasonText = text(at: 7, in: statement)
+        let failureReason = failureReasonText.map { FailureReason(rawValue: $0) ?? .unknown }
         let metadata: ProbeMetadata
         if let metadataText = text(at: 9, in: statement),
            let metadataData = metadataText.data(using: .utf8),
@@ -1856,17 +1906,26 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             networkInterface: text(at: 15, in: statement),
             networkName: text(at: 16, in: statement),
             isVPN: sqlite3_column_type(statement, 17) != SQLITE_NULL
-                && sqlite3_column_int(statement, 17) != 0
+                && sqlite3_column_int(statement, 17) != 0,
+            preservedForeignMethodRawValue: methodText,
+            preservedForeignFailureReasonRawValue: failureReasonText
         )
     }
 
     private func bindText(_ value: String, to index: Int32, in statement: OpaquePointer) {
-        sqlite3_bind_text(statement, index, value, -1, sqliteTransient)
+        // Explicit UTF-8 byte length preserves embedded NULs (raw foreign
+        // method/failure-reason values can contain them).
+        value.withCString { cString in
+            _ = sqlite3_bind_text(statement, index, cString, Int32(value.utf8.count), sqliteTransient)
+        }
     }
 
     private func text(at index: Int32, in statement: OpaquePointer) -> String? {
         guard let pointer = sqlite3_column_text(statement, index) else { return nil }
-        return String(cString: pointer)
+        let byteCount = Int(sqlite3_column_bytes(statement, index))
+        guard byteCount > 0 else { return "" }
+        let data = Data(bytes: pointer, count: byteCount)
+        return String(data: data, encoding: .utf8)
     }
 }
 

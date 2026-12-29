@@ -2,7 +2,8 @@ import Foundation
 
 /// Shared export filename slug. Truncation matters: display names have no
 /// length cap, and an over-long slug makes every export fail with
-/// ENAMETOOLONG. 48 characters leaves ample room for prefix + UUID + suffix.
+/// ENAMETOOLONG. Cap at 96 UTF-8 bytes (not characters: combining clusters can
+/// be many bytes each), leaving ample room for prefix + UUID + suffix.
 enum HistoryExportSlug {
     static func slug(_ value: String) -> String {
         let mapped = value.lowercased()
@@ -11,8 +12,16 @@ enum HistoryExportSlug {
                 if character != "-" || result.last != "-" { result.append(character) }
             }
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        let truncated = String(mapped.prefix(48))
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        var truncated = ""
+        var byteCount = 0
+        for character in mapped {
+            let piece = String(character)
+            let pieceBytes = piece.utf8.count
+            if byteCount + pieceBytes > 96 { break }
+            truncated.append(character)
+            byteCount += pieceBytes
+        }
+        truncated = truncated.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         return truncated.isEmpty ? "history" : truncated
     }
 }

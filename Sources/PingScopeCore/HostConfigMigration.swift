@@ -21,6 +21,9 @@ public struct HostConfigMigrator: Sendable {
 
 extension HostConfig {
     var isLegacyDefaultInternetTCPHost: Bool {
+        // A foreign method uses `.tcp` as a placeholder. It is not
+        // a legacy TCP host and must not be migrated (apply(method:) would
+        // clear the preserved foreign value and overwrite it on save/sync).
         displayName == "Cloudflare DNS"
             && address == "1.1.1.1"
             && hasSupportedMethod

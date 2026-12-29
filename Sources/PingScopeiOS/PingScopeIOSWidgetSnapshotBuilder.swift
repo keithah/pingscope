@@ -124,8 +124,10 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
             for sample in cachedSamples where sample.hostID == host.id {
                 samplesByID[sample.id] = sample
             }
-            for sample in liveByHostID[host.id]?.series.samples ?? [] where sample.hostID == host.id {
-                samplesByID[sample.id] = sample
+            if let live = liveByHostID[host.id] {
+                for sample in live.series.samples where sample.hostID == host.id {
+                    samplesByID[sample.id] = sample
+                }
             }
             result[host.id] = samplesByID.values.sorted(by: Self.sampleOrdering)
         }
@@ -179,7 +181,7 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
     private static func matchesEndpoint(_ sample: PingResult, host: HostConfig) -> Bool {
         sample.hostID == host.id
             && sample.address == host.address
-            && sample.method == host.method
+            && sample.methodRawValue == host.probeConfigurationMethodKey
             && sample.port == host.port
     }
 }

@@ -1,6 +1,10 @@
 import Foundation
 import PingScopeCore
 import os
+#if os(iOS)
+import CryptoKit
+import Darwin
+#endif
 
 private let hostStoreLogger = Logger(
     subsystem: "com.hadm.PingScope",
@@ -43,7 +47,85 @@ public enum PingScopeIOSHostOrdering {
 }
 
 public final class PingScopeIOSHostStore: @unchecked Sendable {
-    public static let defaultHosts: [HostConfig] = BuildFlavor.appStore.normalizedHosts(HostConfig.defaultHosts())
+    /// Default hosts use deterministic IDs derived from a per-device seed so
+    /// the app and App Intents/shortcut queries agree on the same fresh-install
+    /// UUIDs without sharing IDs across different devices (which would collide
+    /// in CloudKit sync and history) and without seeding shared host storage
+    /// (which would block legacy host migration).
+    public static let defaultHosts: [HostConfig] = {
+        var hosts = HostConfig.defaultHosts()
+        #if os(iOS)
+        if let seed = iosDefaultHostSeed() {
+            for index in hosts.indices {
+                hosts[index].id = stableDefaultHostID(seed: seed, index: index)
+            }
+        }
+        #endif
+        return BuildFlavor.appStore.normalizedHosts(hosts)
+    }()
+
+    #if os(iOS)
+    private static func iosDefaultHostSeed() -> String? {
+        // Always use one persisted app-group seed rather than mixing
+        // identifierForVendor (which can be nil before first unlock, e.g. in
+        // early background launches) with a stored seed: the app and intent
+        // query must derive the same IDs on every launch. A cross-process
+        // file lock makes create-if-absent atomic when app and extension both
+        // evaluate defaultHosts on a fresh install. This separate seed key
+        // does not seed shared host storage, so legacy migration still runs
+        // when the shared host blob is missing.
+        let suiteName = WidgetSnapshotStore.defaultSuiteName
+        let seedKey = "PingScope.iOS.defaultHostSeed"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            hostStoreLogger.error("Default host seed suite unavailable; default host IDs will be non-deterministic across processes")
+            return nil
+        }
+        if let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: suiteName
+        ) {
+            let lockURL = containerURL.appendingPathComponent(".PingScopeIOSDefaultHostSeed.lock")
+            let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+            if fd >= 0 {
+                defer {
+                    _ = flock(fd, LOCK_UN)
+                    close(fd)
+                }
+                if flock(fd, LOCK_EX) == 0 {
+                    if let existing = defaults.string(forKey: seedKey), !existing.isEmpty {
+                        return existing
+                    }
+                    let generated = UUID().uuidString
+                    defaults.set(generated, forKey: seedKey)
+                    defaults.synchronize()
+                    return generated
+                }
+            }
+            hostStoreLogger.error("Default host seed lock failed; using uncoordinated seed fallback")
+        } else {
+            hostStoreLogger.error("App group container unavailable for default host seed lock")
+        }
+        if let existing = defaults.string(forKey: seedKey), !existing.isEmpty {
+            return existing
+        }
+        let generated = UUID().uuidString
+        defaults.set(generated, forKey: seedKey)
+        defaults.synchronize()
+        return generated
+    }
+
+    private static func stableDefaultHostID(seed: String, index: Int) -> UUID {
+        let digest = SHA256.hash(data: Data("\(seed):default-host:\(index)".utf8))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+    #endif
 
     private let defaults: UserDefaults
     private let defaultHosts: [HostConfig]
@@ -51,6 +133,8 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     private let migratesFromStandard: Bool
     private let legacyDefaults: UserDefaults
     private let hostScopeKey = "PingScope.iOS.hostScope"
+    private let legacyRecoveryPendingKey = "PingScope.iOS.legacyHostRecoveryPending"
+    private let legacyRecoveryBaselineKey = "PingScope.iOS.legacyHostRecoveryBaseline"
     private var lastObservedSharedState: SharedHostStoreState?
 
     public init(
@@ -70,7 +154,7 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     /// Hosts as stored, without any load side effects (no default seeding).
     /// For intent/extension processes that must not write another suite or
     /// enqueue a Start request containing an unsaved fallback identity.
-    public func loadHostsReadOnly() -> [HostConfig] {
+    public func loadHostsReadOnly(includingDefaultsOnFreshInstall: Bool = false) -> [HostConfig] {
         let loaded = sharedStore.load()
         if loaded.source == .missing, let legacyState = currentLegacyState() {
             return legacyState.hosts
@@ -89,9 +173,11 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             let hosts = HostConfig.sanitizedHosts(state.hosts)
             return hosts.isEmpty ? persistedFallbackHosts() ?? [] : hosts
         }
-        return legacy.source == .unreadable
-            ? persistedFallbackHosts() ?? []
-            : recordedLegacySeedState()?.hosts ?? []
+        if legacy.source == .unreadable { return persistedFallbackHosts() ?? [] }
+        if let seed = recordedLegacySeedState() { return seed.hosts }
+        // Only the app can verify both suites are absent. Default IDs on
+        // iOS are derived from the same per-install seed the app will use.
+        return includingDefaultsOnFreshInstall && legacy.source == .missing ? defaultHosts : []
     }
 
     public func load() -> PingScopeIOSHostState {
@@ -140,6 +226,7 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
         do {
             try sharedStore.save(resolved)
             defaults.set(hostScope.rawValue, forKey: hostScopeKey)
+            retirePendingRecoveryIfHostsChanged(resolved.hosts)
             lastObservedSharedState = resolved
         } catch {
             hostStoreLogger.error(
@@ -166,7 +253,25 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     /// survived app/session reconciliation. Merely resolving must not make a
     /// concurrent local save treat uncommitted remote fields as local edits.
     public func commitAcceptedHostState(_ state: SharedHostStoreState) {
-        lastObservedSharedState = Self.sanitizedSharedState(state)
+        let accepted = Self.sanitizedSharedState(state)
+        lastObservedSharedState = accepted
+        retirePendingRecoveryIfHostsChanged(accepted.hosts)
+    }
+
+    private var pendingLegacyBaseline: SharedHostStoreState? {
+        guard defaults.bool(forKey: legacyRecoveryPendingKey) else { return nil }
+        // Older fallbacks recorded the baseline separately. New fallbacks
+        // use the seed already saved with the backup.
+        if let data = defaults.data(forKey: legacyRecoveryBaselineKey) {
+            return try? SharedHostStoreCodec.decode(data)
+        }
+        return recordedLegacySeedState()
+    }
+
+    private func retirePendingRecoveryIfHostsChanged(_ hosts: [HostConfig]) {
+        guard let baseline = pendingLegacyBaseline, hosts != baseline.hosts else { return }
+        defaults.removeObject(forKey: legacyRecoveryPendingKey)
+        defaults.removeObject(forKey: legacyRecoveryBaselineKey)
     }
 
     private func loadHostScope() -> PingScopeIOSHostScope {
@@ -227,7 +332,8 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             // those legacy hosts usable temporarily, but a concurrent shared
             // edit owns both the returned hosts and the existing scope.
             if migrated || loaded.source == .missing {
-                if let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
+                if defaults.string(forKey: hostScopeKey) == nil,
+                   let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
                     defaults.set(legacyScope, forKey: hostScopeKey)
                 }
                 return (legacyState.hosts, legacyState.primaryHostID, legacyState.selectedHostID)
@@ -252,11 +358,12 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             // defaults into the shared host key: keep stable fallback IDs in a
             // separate cache and leave the legacy blob intact for recovery
             // (mirrors the shared .unreadable handling).
-            let legacyResult = UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load()
-            if migratesFromStandard, legacyResult.source == .unreadable {
+            if migratesFromStandard,
+               UserDefaultsSharedHostStore(defaults: legacyDefaults, legacyPlatform: .iOS).load().source == .unreadable {
                 let hosts = fallbackHosts(persistIfMissing: true)
                 stashUnreadableLegacyBlob(seedHosts: hosts)
-                if let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
+                if defaults.string(forKey: hostScopeKey) == nil,
+                   let legacyScope = legacyDefaults.string(forKey: hostScopeKey) {
                     defaults.set(legacyScope, forKey: hostScopeKey)
                 }
                 return (hosts, nil, nil)
@@ -313,6 +420,7 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
             do {
                 let seed = SharedHostStoreState(hosts: seedHosts, selectedHostID: seedHosts.first?.id)
                 defaults.set(try SharedHostStoreCodec.encode(seed), forKey: Self.legacyBackupSeedKey)
+                defaults.set(true, forKey: legacyRecoveryPendingKey)
             } catch {
                 hostStoreLogger.error(
                     "Host persistence failed operation=saveRecoverySeed error=\(error.localizedDescription, privacy: .private)"
@@ -353,6 +461,17 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     private func recoverableLegacyBackupState() -> (state: SharedHostStoreState, observed: SharedHostStoreLoadResult)? {
         let shared = sharedStore.load()
         if shared.source == .unreadable { return nil }
+        // While the original suite is unreadable, selection/scope-only saves
+        // may persist our temporary host list. Retry that original source
+        // against the recorded baseline, with a conditional save on commit.
+        // A stashed backup alone still requires a completely untouched seed.
+        if let existing = shared.state,
+           let baseline = pendingLegacyBaseline,
+           existing.hosts == baseline.hosts,
+           existing.primaryHostID == baseline.primaryHostID,
+           let current = currentLegacyState() {
+            return (current, shared)
+        }
         if let existing = shared.state, !isUntouchedDefaultSeed(existing) {
             return nil
         }
@@ -425,6 +544,8 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     }
 
     private func clearLegacyBackup() {
+        defaults.removeObject(forKey: legacyRecoveryPendingKey)
+        defaults.removeObject(forKey: legacyRecoveryBaselineKey)
         defaults.removeObject(forKey: Self.legacyBackupCurrentKey)
         defaults.removeObject(forKey: Self.legacyBackupHostsKey)
         defaults.removeObject(forKey: Self.legacyBackupSelectedKey)
@@ -432,12 +553,6 @@ public final class PingScopeIOSHostStore: @unchecked Sendable {
     }
 
     private static func sanitizedSharedState(_ state: SharedHostStoreState) -> SharedHostStoreState {
-        let hosts = HostConfig.sanitizedHosts(state.hosts)
-        let ids = Set(hosts.map(\.id))
-        return SharedHostStoreState(
-            hosts: hosts,
-            primaryHostID: state.primaryHostID.flatMap { ids.contains($0) ? $0 : nil },
-            selectedHostID: state.selectedHostID.flatMap { ids.contains($0) ? $0 : nil }
-        )
+        state.sanitized()
     }
 }

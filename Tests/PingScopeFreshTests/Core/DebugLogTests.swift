@@ -19,34 +19,24 @@ final class BoundedFIFOBufferTests: XCTestCase {
 
 final class DebugLogTests: XCTestCase {
     private var logDirectory: URL?
-    private var previousLogURLOverride: String?
 
     override func setUpWithError() throws {
-        previousLogURLOverride = getenv("PINGSCOPE_DEBUG_LOG_URL").map { String(cString: $0) }
         try super.setUpWithError()
-        #if DEBUG
         // Isolate: never truncate/write the developer's real debug log.
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("PingScopeDebugLogTests-\(UUID().uuidString)", isDirectory: true)
         logDirectory = directory
-        setenv("PINGSCOPE_DEBUG_LOG_URL", directory.appendingPathComponent("pingscope-debug.log").path, 1)
-        #else
-        throw XCTSkip("DebugLog file isolation requires a Debug build; the Release log must remain untouched.")
-        #endif
+        DebugLog.setFileURLForTesting(directory.appendingPathComponent("pingscope-debug.log"))
     }
 
-    override func tearDownWithError() throws {
-        if let previousLogURLOverride {
-            setenv("PINGSCOPE_DEBUG_LOG_URL", previousLogURLOverride, 1)
-        } else {
-            unsetenv("PINGSCOPE_DEBUG_LOG_URL")
-        }
-        previousLogURLOverride = nil
+    override func tearDown() async throws {
+        await DebugLog.flush()
+        DebugLog.setFileURLForTesting(nil)
         if let logDirectory {
             try? FileManager.default.removeItem(at: logDirectory)
         }
         logDirectory = nil
-        try super.tearDownWithError()
+        try await super.tearDown()
     }
     func testWriteBurstUsesBoundedPendingQueueAndFlushPersistsNewestMarker() async {
         DebugLog.clear()
@@ -116,7 +106,15 @@ final class DebugLogTests: XCTestCase {
         XCTAssertFalse(tail.contains("head-marker"))
     }
 
-    func testOverrideFilePermissionsAreTightenedWithoutChangingParentDirectory() async throws {
+    func testExistingOverrideKeepsCallerChosenPermissions() async throws {
+        try await checkLogPermissions(appOwned: false, expectedDirectory: 0o755, expectedFile: 0o644)
+    }
+
+    func testExistingAppLogAndDirectoryPermissionsAreTightened() async throws {
+        try await checkLogPermissions(appOwned: true, expectedDirectory: 0o700, expectedFile: 0o600)
+    }
+
+    private func checkLogPermissions(appOwned: Bool, expectedDirectory: Int, expectedFile: Int) async throws {
         let directory = try XCTUnwrap(logDirectory)
         try FileManager.default.createDirectory(
             at: directory,
@@ -130,6 +128,7 @@ final class DebugLogTests: XCTestCase {
             attributes: [.posixPermissions: 0o644]
         ))
 
+        DebugLog.setFileURLForTesting(logURL, appOwned: appOwned)
         DebugLog.write("permissions-marker")
         await DebugLog.flush()
 
@@ -142,7 +141,7 @@ final class DebugLogTests: XCTestCase {
         let filePerms = try XCTUnwrap(
             FileManager.default.attributesOfItem(atPath: logURL.path)[.posixPermissions] as? NSNumber
         ).intValue
-        XCTAssertEqual(dirPerms & 0o777, 0o755, "override parent directory permissions must stay unchanged")
-        XCTAssertEqual(filePerms & 0o777, 0o600, "pre-existing log file must be tightened to 0600")
+        XCTAssertEqual(dirPerms & 0o777, expectedDirectory)
+        XCTAssertEqual(filePerms & 0o777, expectedFile)
     }
 }

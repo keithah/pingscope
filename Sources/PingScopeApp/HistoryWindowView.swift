@@ -33,12 +33,8 @@ struct HistoryWindowView: View {
         }
         .frame(minWidth: 760, minHeight: 580)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear {
-            // The window/controller is reused across closes, so refresh on
-            // every appearance (load-token guarded) rather than presenting
-            // the previous session's chart as current.
-            model.prepareHistorySurface()
-        }
+        // History is prepared/refreshed by AppDelegate.openHistory() on every
+        // window open; the reused window does not re-fire onAppear.
         .sheet(item: $reportPresentation) { report in
             MacHistoryReportSheet(report: report.content)
         }
@@ -110,9 +106,9 @@ struct HistoryWindowView: View {
 
     private func content(_ presentation: MacHistorySurfacePresentation) -> some View {
         VStack(alignment: .leading, spacing: 22) {
-            if presentation.isTruncated {
+            if let truncatedText = presentation.truncatedText {
                 Label(
-                    "Showing newest \(presentation.samples.count) samples; earlier data in this window is not loaded",
+                    truncatedText,
                     systemImage: "arrow.up.circle"
                 )
                 .font(.caption.weight(.medium))
@@ -326,40 +322,76 @@ private struct HistoryLatencyChart: View {
                 // shared presentation model: one continuous path and
                 // index-positioned markers misplot data across pauses and
                 // uneven bucket spacing.
-                let graph = PingScopeIOSHistoryGraphPresentation(reduction: presentation.chartReduction)
+                let graph = presentation.graphPresentation
                 let allPoints = graph.averageLineSegments.flatMap { $0 }
                 let maximum = max(allPoints.map(\.latencyMilliseconds).max() ?? 1, 1)
                 let span = max(presentation.endingAt.timeIntervalSince(presentation.cutoff), 1)
+                let xPosition: (Date) -> CGFloat = { timestamp in
+                    geometry.size.width * timestamp.timeIntervalSince(presentation.cutoff) / span
+                }
+                let projectedSegments: [[CGPoint]] = graph.averageLineSegments.map { segment in
+                    segment.map {
+                        CGPoint(
+                            x: xPosition($0.timestamp),
+                            y: geometry.size.height - 18 - (geometry.size.height - 30) * $0.latencyMilliseconds / maximum
+                        )
+                    }
+                }
+                let drawnSegments: [(line: Path, area: Path, points: [CGPoint])] = projectedSegments.compactMap { points in
+                    guard points.count > 1 else { return nil }
+                    let line = Path(LatencyCurve.smoothedPath(points: points, closed: false))
+                    return (line, areaPath(from: line, points: points, height: geometry.size.height), points)
+                }
+                let singlePointSegments: [CGPoint] = projectedSegments.compactMap { points in
+                    points.count == 1 ? points.first : nil
+                }
                 ZStack {
                     RoundedRectangle(cornerRadius: 12).fill(.quaternary.opacity(0.18))
-                    ForEach(Array(graph.averageLineSegments.enumerated()), id: \.offset) { _, segment in
-                        let segmentPoints = segment.map {
-                            CGPoint(
-                                x: geometry.size.width * $0.timestamp.timeIntervalSince(presentation.cutoff) / span,
-                                y: geometry.size.height - 18 - (geometry.size.height - 30) * $0.latencyMilliseconds / maximum
-                            )
+                    // One full-plot gradient per layer; paths only mask it so
+                    // each gap segment keeps the same global colour mapping
+                    // instead of restarting green→orange at its own bounding box.
+                    ZStack {
+                        LinearGradient(
+                            colors: [.green.opacity(0.28), .yellow.opacity(0.10), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .mask {
+                            ZStack {
+                                ForEach(drawnSegments.indices, id: \.self) { index in
+                                    drawnSegments[index].area.fill(Color.white)
+                                }
+                            }
                         }
-                        if segmentPoints.count > 1 {
-                            let line = Path(LatencyCurve.smoothedPath(points: segmentPoints, closed: false))
-                            areaPath(from: line, points: segmentPoints, height: geometry.size.height)
-                                .fill(LinearGradient(colors: [.green.opacity(0.28), .yellow.opacity(0.10), .clear], startPoint: .top, endPoint: .bottom))
-                            line.stroke(
-                                LinearGradient(colors: [.green, .yellow, .orange], startPoint: .leading, endPoint: .trailing),
-                                style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
-                            )
-                        } else if let point = segmentPoints.first {
-                            Circle()
-                                .fill(Color.green.opacity(0.8))
-                                .frame(width: 4, height: 4)
-                                .position(point)
+                        LinearGradient(
+                            colors: [.green, .yellow, .orange],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .mask {
+                            ZStack {
+                                ForEach(drawnSegments.indices, id: \.self) { index in
+                                    drawnSegments[index].line.stroke(
+                                        Color.white,
+                                        style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+                                    )
+                                }
+                            }
                         }
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    ForEach(Array(singlePointSegments.enumerated()), id: \.offset) { _, point in
+                        Circle()
+                            .fill(Color.green.opacity(0.8))
+                            .frame(width: 4, height: 4)
+                            .position(point)
                     }
                     ForEach(Array(graph.failureMarkers.enumerated()), id: \.offset) { _, marker in
                         Capsule()
                             .fill(.red)
                             .frame(width: 3, height: 14)
                             .position(
-                                x: geometry.size.width * marker.timestamp.timeIntervalSince(presentation.cutoff) / span,
+                                x: xPosition(marker.timestamp),
                                 y: geometry.size.height - 10
                             )
                     }

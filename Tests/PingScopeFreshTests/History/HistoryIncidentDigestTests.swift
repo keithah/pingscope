@@ -136,6 +136,35 @@ final class HistoryIncidentDigestTests: XCTestCase {
         XCTAssertEqual(digest.busiestInterfaceLabel, "Wi-Fi")
     }
 
+    func testWeeklyDigestDeduplicatesRepeatedHostEntries() throws {
+        let endingAt = Date(timeIntervalSince1970: 20_000)
+        let host = HostConfig(id: UUID(), displayName: "Repeated", address: "1.1.1.1")
+        let hostSamples = [
+            success(host.id, at: endingAt.addingTimeInterval(-30), latency: 12, interface: "wifi"),
+            failure(host.id, at: endingAt.addingTimeInterval(-20), interface: "wifi")
+        ]
+
+        let digest = try XCTUnwrap(HistoryWeeklyDigest.make(
+            hosts: [host, host],
+            samplesByHost: [host.id: hostSamples],
+            endingAt: endingAt
+        ))
+        XCTAssertEqual(digest.monitoredHostCount, 1)
+        XCTAssertEqual(digest.hostsWithDataCount, 1)
+        XCTAssertEqual(digest.sampleCount, 2)
+        XCTAssertEqual(digest.incidentCount, 1)
+
+        let sampleOverload = try XCTUnwrap(HistoryWeeklyDigest.make(
+            hosts: [host, host],
+            samples: hostSamples.map(HistoryWeeklyDigestSample.init),
+            endingAt: endingAt
+        ))
+        XCTAssertEqual(sampleOverload.monitoredHostCount, 1)
+        XCTAssertEqual(sampleOverload.hostsWithDataCount, 1)
+        XCTAssertEqual(sampleOverload.sampleCount, 2)
+        XCTAssertEqual(sampleOverload.incidentCount, 1)
+    }
+
     func testWeeklyDigestExcludesSamplesOutsideWindowAndIsStructurallyAbsentWithoutHistory() {
         let endingAt = Date(timeIntervalSince1970: 1_000_000)
         let host = HostConfig(id: UUID(), displayName: "Host", address: "example.com")

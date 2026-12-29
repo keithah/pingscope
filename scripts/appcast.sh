@@ -83,13 +83,18 @@ if [[ -n "${RELEASE_NOTES}" && ! -f "${RELEASE_NOTES}" ]]; then
 fi
 
 if [[ -n "${GENERATE_APPCAST}" ]]; then
-  # Explicitly requested via --generate-appcast (or the env var it seeds):
-  # honor exactly that binary instead of silently discovering another.
-  if [[ ! -x "${GENERATE_APPCAST}" ]]; then
-    echo "generate_appcast tool is not executable: ${GENERATE_APPCAST}" >&2
+  # Explicitly requested via --generate-appcast (or SPARKLE_GENERATE_APPCAST):
+  # honor exactly that binary; bare names follow normal PATH resolution.
+  if [[ "${GENERATE_APPCAST}" == */* ]]; then
+    TOOL="${GENERATE_APPCAST}"
+  else
+    # `type -P` resolves only an executable file on PATH, not a shell function.
+    TOOL=$(type -P "${GENERATE_APPCAST}" 2>/dev/null || true)
+  fi
+  if [[ -z "${TOOL}" || ! -x "${TOOL}" ]]; then
+    echo "generate_appcast tool was not found or is not executable: ${GENERATE_APPCAST}" >&2
     exit 69
   fi
-  TOOL="${GENERATE_APPCAST}"
 else
   TOOL=$(find_sparkle_tool generate_appcast SPARKLE_GENERATE_APPCAST) || {
     echo "Sparkle generate_appcast was not found. Resolve Xcode packages or pass --generate-appcast." >&2

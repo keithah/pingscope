@@ -118,6 +118,40 @@ final class HistoryNetworkPresentationTests: XCTestCase {
         XCTAssertEqual(filtered.graphData.endDate, date(3_600))
     }
 
+    func testNetworkSelectionPreservesLoadedSampleCountForBanner() {
+        let home = sample(at: 10, latency: 10, interface: "wifi", name: "Home")
+        let office = sample(at: 20, latency: 90, interface: "wifi", name: "Office")
+        let result = PingScopeIOSHistoryLoadResult(
+            hostID: Self.hostID,
+            range: .h1,
+            cutoff: date(0),
+            endingAt: date(3_600),
+            samples: [home, office],
+            chartReduction: HistoryChartReduction(samples: [home, office]),
+            isCollecting: false,
+            isTruncated: true
+        )
+        let presentation = PingScopeIOSHistoryPresentation(loadResult: result)
+
+        let filtered = presentation.applyingNetworkSelection(
+            .network(HistoryNetworkKey(interface: "wifi", name: "Office"))
+        )
+        XCTAssertEqual(filtered.loadedSampleCount, 2)
+        XCTAssertEqual(
+            filtered.collectingText,
+            PingScopeIOSHistoryPresentation.truncatedText(sampleCount: 2)
+        )
+
+        let secondFilter = filtered.applyingNetworkSelection(
+            .network(HistoryNetworkKey(interface: "wifi", name: "Home"))
+        )
+        XCTAssertEqual(secondFilter.loadedSampleCount, 2)
+        XCTAssertEqual(
+            secondFilter.collectingText,
+            PingScopeIOSHistoryPresentation.truncatedText(sampleCount: 2)
+        )
+    }
+
     private static let hostID = UUID(uuidString: "12345678-1234-1234-1234-123456789ABC")!
 
     private func sample(

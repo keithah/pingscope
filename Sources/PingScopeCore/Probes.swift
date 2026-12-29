@@ -286,8 +286,7 @@ public enum HTTPSRoundTripError: Error, Equatable, Sendable {
 
 extension HTTPSRoundTripError: LocalizedError {
     /// The probe records `localizedDescription` as the sample note, so the
-    /// status code must survive here: `FailureReason.unknown` alone would
-    /// show the user "No response" for a host that answered 500.
+    /// status code adds detail to the generic HTTP error description.
     public var errorDescription: String? {
         switch self {
         case .httpStatus(let code): "HTTP \(code) response"
@@ -297,7 +296,15 @@ extension HTTPSRoundTripError: LocalizedError {
 }
 
 public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
-    public init() {}
+    private let session: URLSession
+
+    public init() {
+        self.session = Self.session
+    }
+
+    init(session: URLSession) {
+        self.session = session
+    }
 
     static func makeSessionConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
@@ -310,13 +317,13 @@ public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
     /// Ephemeral session: no shared cookies/cache (a probed host must not
     /// set state for other targets), and redirects are refused outright so
     /// a hostile/broken origin cannot bounce probes at internal URLs.
-    private static let session: URLSession = URLSession(
+    static let session: URLSession = URLSession(
         configuration: makeSessionConfiguration(),
         delegate: RedirectRefusingDelegate.shared,
         delegateQueue: nil
     )
 
-    final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         static let shared = RedirectRefusingDelegate()
         func urlSession(
             _ session: URLSession,
@@ -330,20 +337,22 @@ public struct URLSessionHTTPSRoundTripFetcher: HTTPSRoundTripFetching {
     }
 
     public func fetch(_ request: URLRequest) async throws {
-        let (_, response) = try await Self.session.data(for: request)
+        let (_, response) = try await session.data(for: request)
         try Self.validate(response)
     }
 
     /// Status classification separated from transport so the health rules
-    /// (2xx/3xx healthy, 4xx/5xx failed, non-HTTP failed) are testable
+    /// (2xx-4xx healthy answer, 5xx failed, non-HTTP failed) are testable
     /// without a live endpoint.
     static func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else {
             throw HTTPSRoundTripError.nonHTTPResponse
         }
-        // A 3xx proves an apex/www redirect answered; 4xx/5xx mean the
-        // monitored endpoint itself is unhealthy.
-        guard (200..<400).contains(http.statusCode) else {
+        // Many reachable origins answer a bare HEAD / with 403/404/405;
+        // those still prove the round trip and real latency. Status-blind
+        // success masked outages (500 counted healthy), so 5xx alone counts
+        // as a failed response; 3xx redirects are healthy too.
+        guard http.statusCode < 500 else {
             throw HTTPSRoundTripError.httpStatus(http.statusCode)
         }
     }
@@ -410,8 +419,8 @@ public struct TimeoutProbe: PingProbe {
         guard host.hasSupportedMethod else {
             return .failure(
                 hostID: host.id,
-                reason: .unknown,
-                metadata: ProbeMetadata(note: "Probe method is unsupported by this version")
+                reason: .unsupportedMethod,
+                metadata: ProbeMetadata(note: "Host method is not supported by this version")
             ).withHostMetadata(from: host)
         }
         let race = SynchronousFirstResult<PingResult>()
@@ -481,13 +490,16 @@ struct BoundedTaskLifetime: Sendable {
     static func cancelAndJoin(
         _ lifetimes: [BoundedTaskLifetime],
         within timeout: Duration,
-        log: @Sendable (String) -> Void = { _ in }
+        log: @Sendable (String) -> Void = { _ in },
+        timeoutSleeper: @escaping @Sendable (Duration) async -> Void = { duration in
+            try? await Task.sleep(for: duration)
+        }
     ) async {
         lifetimes.forEach { $0.task.cancel() }
         guard !lifetimes.isEmpty else { return }
         let gate = SynchronousFirstResult<Bool>()
         let timeoutTask = Task.detached { [gate] in
-            try? await Task.sleep(for: timeout)
+            await timeoutSleeper(timeout)
             gate.finish(false)
         }
         // Don't leave the sleeper parked for the full timeout after a fast join.
@@ -730,8 +742,8 @@ private extension Error {
     var failureReason: FailureReason {
         if let httpsError = self as? HTTPSRoundTripError {
             switch httpsError {
-            case .httpStatus: return .unknown
-            case .nonHTTPResponse: return .unknown
+            case .httpStatus: return .httpError
+            case .nonHTTPResponse: return .nonHTTPResponse
             }
         }
         if let urlError = self as? URLError {

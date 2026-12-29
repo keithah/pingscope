@@ -7,7 +7,7 @@ public struct AsyncProcessResult: Sendable {
     public let terminationStatus: Int32
     public let standardOutput: Data
     public let standardError: Data
-    /// True when either stream hit its byte cap and reading stopped there
+    /// True when standard output hit its byte cap and reading stopped there
     /// (the pipe is then closed, which ends runaway producers via SIGPIPE
     /// instead of letting them run to timeout).
     public let outputWasTruncated: Bool
@@ -143,7 +143,7 @@ public enum AsyncProcess {
                 terminationStatus: process.isRunning ? -1 : process.terminationStatus,
                 standardOutput: output.data,
                 standardError: errorOutput.data,
-                outputWasTruncated: output.truncated || errorOutput.truncated
+                outputWasTruncated: output.truncated
             )
             // Atomically close the operation boundary and join any cleanup
             // installed by a cancellation handler before returning to caller.

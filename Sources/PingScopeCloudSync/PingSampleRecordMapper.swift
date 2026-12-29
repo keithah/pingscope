@@ -2,6 +2,22 @@ import CloudKit
 import Foundation
 import PingScopeCore
 
+/// Additive JSON keys let older clients decode the same ProbeMetadata and
+/// avoid requiring a new field on production CloudKit record types.
+private struct CloudSampleMetadata: Codable {
+    let note: String?
+    let starlink: StarlinkTelemetry?
+    let failureReasonDetail: String?
+
+    init(_ metadata: ProbeMetadata, failureReasonDetail: String? = nil) {
+        note = metadata.note
+        starlink = metadata.starlink
+        self.failureReasonDetail = failureReasonDetail
+    }
+
+    var metadata: ProbeMetadata { ProbeMetadata(note: note, starlink: starlink) }
+}
+
 final class PingSampleRecordCodingContext: @unchecked Sendable {
     private let lock = NSLock()
     private let encoder: JSONEncoder
@@ -22,11 +38,11 @@ final class PingSampleRecordCodingContext: @unchecked Sendable {
         )
     }
 
-    func encode(_ metadata: ProbeMetadata) throws -> Data {
+    fileprivate func encode(_ metadata: CloudSampleMetadata) throws -> Data {
         try lock.withLock { try encoder.encode(metadata) }
     }
 
-    func decode(_ type: ProbeMetadata.Type, from data: Data) throws -> ProbeMetadata {
+    fileprivate func decode(_ type: CloudSampleMetadata.Type, from data: Data) throws -> CloudSampleMetadata {
         try lock.withLock { try decoder.decode(type, from: data) }
     }
 }
@@ -56,7 +72,7 @@ public enum PingSampleRecordMapper {
         let fields = PingScopeCloudKitModel.PingSampleField.self
         record[fields.hostID] = result.hostID.uuidString as CKRecordValue
         record[fields.address] = result.address as CKRecordValue
-        record[fields.method] = result.method.rawValue as CKRecordValue
+        record[fields.method] = result.methodRawValue as CKRecordValue
         if let port = result.port {
             record[fields.port] = Int64(port) as CKRecordValue
         }
@@ -64,14 +80,16 @@ public enum PingSampleRecordMapper {
         if let latency = result.latency {
             record[fields.latencyMilliseconds] = latency.milliseconds as CKRecordValue
         }
-        if let failureReason = result.failureReason {
-            record[fields.failureReason] = failureReason.rawValue as CKRecordValue
+        if let failureReason = result.failureReasonWireRawValue {
+            record[fields.failureReason] = failureReason as CKRecordValue
         }
+        let detail = result.failureReasonRawValue != result.failureReasonWireRawValue
+            ? result.failureReasonRawValue : nil
         if let note = result.metadata.note {
             record[fields.metadataNote] = note as CKRecordValue
         }
-        if result.metadata.starlink != nil,
-           let data = try? codingContext.encode(result.metadata),
+        if result.metadata.starlink != nil || detail != nil,
+           let data = try? codingContext.encode(CloudSampleMetadata(result.metadata, failureReasonDetail: detail)),
            let json = String(data: data, encoding: .utf8) {
             record[fields.metadataJSON] = json as CKRecordValue
         }
@@ -118,26 +136,28 @@ public enum PingSampleRecordMapper {
             return nil
         }
 
-        // Core fields every writer emits: a record missing address or with an
-        // unrecognized method is corrupt or from a newer schema — drop it
-        // rather than silently mislabeling it as a TCP sample at "".
+        // Core fields every writer emits: a missing/typed-corrupt address or
+        // method means a malformed record. Unknown enum raw strings (written
+        // by a newer build) are NOT dropped: fetched-changes are acknowledged
+        // after apply, so dropping loses the sample for good. An unknown
+        // method falls back to `.tcp` for local labeling (CloudKit keeps the
+        // host's foreign method via MonitoredHostRecordMapper); an unknown
+        // failure reason maps to `.unknown`, keeping the sample a failure.
         guard let address = record[fields.address] as? String,
-              let methodText = record[fields.method] as? String,
-              let method = PingMethod(rawValue: methodText) else {
+              let methodText = record[fields.method] as? String else {
             return nil
         }
+        let method = PingMethod(rawValue: methodText) ?? .tcp
+        let preservedMethodRaw = PingMethod(rawValue: methodText) == nil ? methodText : nil
         let port = uint16(from: record[fields.port])
         let latency = latency(from: record[fields.latencyMilliseconds])
-        let failureReason: FailureReason?
-        if let failureText = record[fields.failureReason] as? String {
-            // Unknown failure reason present: dropping the record is safer
-            // than flipping a failure into a success (nil + latency).
-            guard let parsed = FailureReason(rawValue: failureText) else { return nil }
-            failureReason = parsed
-        } else {
-            failureReason = nil
-        }
-        let metadata = metadata(from: record, codingContext: codingContext)
+        let payload = metadata(from: record, codingContext: codingContext)
+        // Also accept records that carry a standalone detail from newer peers.
+        let reasonText = payload.failureReasonDetail
+            ?? record[fields.failureReasonDetail] as? String
+            ?? record[fields.failureReason] as? String
+        let failureReason = reasonText.map { FailureReason(rawValue: $0) ?? .unknown }
+        let preservedFailureReasonRaw = reasonText.flatMap { FailureReason(rawValue: $0) == nil ? $0 : nil }
         let location = location(from: record)
 
         return PingResult(
@@ -149,11 +169,13 @@ public enum PingSampleRecordMapper {
             timestamp: timestamp,
             latency: latency,
             failureReason: failureReason,
-            metadata: metadata,
+            metadata: payload.metadata,
             location: location,
             networkInterface: record[fields.networkInterfaceTop] as? String,
             networkName: record[fields.networkNameTop] as? String,
-            isVPN: (record[fields.isVPN] as? NSNumber)?.boolValue ?? false
+            isVPN: (record[fields.isVPN] as? NSNumber)?.boolValue ?? false,
+            preservedForeignMethodRawValue: preservedMethodRaw,
+            preservedForeignFailureReasonRawValue: preservedFailureReasonRaw
         )
     }
 
@@ -176,19 +198,19 @@ public enum PingSampleRecordMapper {
     private static func metadata(
         from record: CKRecord,
         codingContext: PingSampleRecordCodingContext
-    ) -> ProbeMetadata {
+    ) -> CloudSampleMetadata {
         let fields = PingScopeCloudKitModel.PingSampleField.self
         let note = record[fields.metadataNote] as? String
         if let json = record[fields.metadataJSON] as? String,
            let data = json.data(using: .utf8),
-           let metadata = try? codingContext.decode(ProbeMetadata.self, from: data) {
+           let metadata = try? codingContext.decode(CloudSampleMetadata.self, from: data) {
             return metadata
         }
         if let data = record[fields.metadataJSON] as? Data,
-           let metadata = try? codingContext.decode(ProbeMetadata.self, from: data) {
+           let metadata = try? codingContext.decode(CloudSampleMetadata.self, from: data) {
             return metadata
         }
-        return ProbeMetadata(note: note)
+        return CloudSampleMetadata(ProbeMetadata(note: note))
     }
 
     private static func location(from record: CKRecord) -> SampleLocation? {

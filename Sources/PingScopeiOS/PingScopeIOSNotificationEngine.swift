@@ -49,7 +49,7 @@ public struct PingScopeIOSNotificationRequest: Equatable, Sendable {
             body = "Gateway changed from \(previousGateway ?? "none") to \(currentGateway ?? "none")."
         case .internetLoss:
             title = "Internet connection lost"
-            body = "All enabled hosts are currently failing."
+            body = "All measurable enabled hosts are currently failing."
         case let .networkStatus(status):
             title = status.displayName
             body = "PingScope detected a network status change."
@@ -105,21 +105,24 @@ public actor PingScopeIOSNotificationEngine {
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
+    /// A removal followed by re-adding the same UUID starts a new lifetime.
     private var hostLifetimeByID: [UUID: UUID]
     /// Decisions with a schedule currently in flight. Commit happens after
     /// scheduling, so an overlapping ingest could otherwise generate and
     /// schedule the same transition twice before the first commits.
     private var pendingScheduleKeys: Set<PendingScheduleKey> = []
+    private var isSchedulingInternetLoss = false
 
     public init(
         center: any PingScopeIOSNotificationScheduling,
         rules: NotificationRuleSet = NotificationRuleSet(),
         hosts: [HostConfig] = [],
-        includesAllHosts: Bool = false
+        includesAllHosts: Bool = false,
+        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         let sanitizedHosts = HostConfig.sanitizedHosts(hosts)
         self.center = center
-        self.decisionEngine = AlertDecisionEngine(rules: rules)
+        self.decisionEngine = AlertDecisionEngine(rules: rules, monotonicNow: monotonicNow)
         self.hosts = sanitizedHosts
         self.hostByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
         self.hostLifetimeByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, UUID()) })
@@ -173,7 +176,11 @@ public actor PingScopeIOSNotificationEngine {
         currentStatus: HealthStatus
     ) async {
         guard await permitsScheduling() else { return }
-        guard let host = hostByID[result.hostID], host.hasSupportedMethod, host.notifications != .muted else { return }
+        guard let host = hostByID[result.hostID],
+              host.isEnabled,
+              host.hasSupportedMethod,
+              host.notifications != .muted,
+              let hostLifetime = hostLifetimeByID[result.hostID] else { return }
 
         latestResultByHostID[result.hostID] = result
         let transitionCandidate = decisionEngine.transitionAlertCandidate(
@@ -183,12 +190,35 @@ public actor PingScopeIOSNotificationEngine {
         )
 
         if let internetLoss = internetLossDecision(at: result.timestamp) {
-            await schedule(internetLoss)
-            return
+            if isSchedulingInternetLoss { return }
+            isSchedulingInternetLoss = true
+            let delivered = await schedule(internetLoss)
+            isSchedulingInternetLoss = false
+            if delivered {
+                decisionEngine.commitInternetLoss(at: result.timestamp)
+                return
+            }
         }
 
         if let transitionCandidate {
-            guard let hostLifetime = hostLifetimeByID[result.hostID] else { return }
+            // Revalidate mute policy and current rules too: update() can mute
+            // the host or disable/remove the candidate alert type while the
+            // internet-loss request was awaiting without changing its UUID.
+            let highLatencyStillQualifies = transitionCandidate.type != .highLatency
+                || (result.latency.map { $0 >= decisionEngine.rules.latencyThreshold } ?? false)
+            guard hostLifetimeByID[result.hostID] == hostLifetime,
+                  let currentHost = hostByID[transitionCandidate.hostID],
+                  currentHost.hasSupportedMethod,
+                  currentHost.isEnabled,
+                  currentHost.notifications != .muted,
+                  latestResultByHostID[transitionCandidate.hostID]?.id == result.id,
+                  highLatencyStillQualifies,
+                  decisionEngine.rules.isEnabled,
+                  decisionEngine.rules.alertTypes.contains(transitionCandidate.type),
+                  transitionCandidate.type != .recovered || decisionEngine.rules.notifyOnRecovery,
+                  decisionEngine.canDeliver(transitionCandidate) else {
+                return
+            }
             let pendingKey = PendingScheduleKey(
                 hostLifetime: hostLifetime,
                 type: transitionCandidate.type,
@@ -229,7 +259,7 @@ public actor PingScopeIOSNotificationEngine {
         guard !alertableHosts.isEmpty else { return nil }
         let latestResults = alertableHosts.compactMap { latestResultByHostID[$0.id] }
         guard latestResults.count == alertableHosts.count else { return nil }
-        return decisionEngine.evaluateInternetLoss(results: latestResults, at: date)
+        return decisionEngine.internetLossCandidate(results: latestResults, at: date)
     }
 
     private func permitsScheduling() async -> Bool {

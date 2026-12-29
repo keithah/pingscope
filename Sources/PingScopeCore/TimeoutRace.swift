@@ -1,8 +1,9 @@
 import Foundation
 
 /// Outcome of a `TimeoutRace.run`: the first of completion, deadline, or
-/// caller cancellation decides, and the losers are cancelled and joined
-/// with a bound so none of them can wedge the caller.
+/// caller cancellation decides. Cancelled losers are joined only up to
+/// `joinTimeout` before the outcome is returned, so a non-cooperative child
+/// can add at most that bounded delay (pass `.zero` for immediate return).
 public enum TimeoutRaceOutcome<Value: Sendable>: Sendable {
     case success(Value)
     case timeout
@@ -21,40 +22,67 @@ public enum TimeoutRaceOutcome<Value: Sendable>: Sendable {
 /// their own race cell, cancellation handling, and join policy; this gives
 /// them one implementation with synchronous cancellation claiming (no actor
 /// hop, so `.cancelled` cannot lose to the timeout) and a bounded join so a
-/// child that ignores cancellation is abandoned after two seconds instead of
-/// pinning its caller.
+/// child that ignores cancellation is abandoned after `joinTimeout` (two
+/// seconds by default) instead of pinning its caller.
 public enum TimeoutRace {
     /// Runs `operation`, returning `.timeout` if `duration` elapses first.
-    /// If the caller is cancelled, resolves `.cancelled` without waiting for
-    /// the operation, cancels both children, and joins them within two
-    /// seconds.
+    /// If the caller is cancelled, the outcome is `.cancelled` and both
+    /// children are cancelled. After the outcome settles, `run` awaits a
+    /// bounded join of both children (`joinTimeout`, two seconds by default)
+    /// before returning; a non-cooperative child is abandoned after that
+    /// bound rather than pinning its caller. Pass `joinTimeout: .zero` when
+    /// the caller needs the outcome without waiting for cleanup.
     public static func run<Value: Sendable>(
         _ duration: Duration,
+        joinTimeout: Duration = .seconds(2),
         operation: @escaping @Sendable () async throws -> Value
     ) async -> TimeoutRaceOutcome<Value> {
-        if Task.isCancelled {
-            return .cancelled
-        }
+        await run(
+            duration,
+            joinTimeout: joinTimeout,
+            joinTimeoutSleeper: { timeout in try? await Task.sleep(for: timeout) },
+            operation: operation
+        )
+    }
+
+    static func run<Value: Sendable>(
+        _ duration: Duration,
+        joinTimeout: Duration,
+        joinTimeoutSleeper: @escaping @Sendable (Duration) async -> Void,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async -> TimeoutRaceOutcome<Value> {
+        // A caller that is already cancelled must not be able to race a fast
+        // operation to `.success` before the cancellation handler installs.
+        if Task.isCancelled { return .cancelled }
         let race = SynchronousFirstResult<TimeoutRaceOutcome<Value>>()
         return await withTaskCancellationHandler {
-            guard !Task.isCancelled else { return .cancelled }
+            if Task.isCancelled {
+                race.finish(.cancelled)
+                return .cancelled
+            }
             let operationTask = BoundedTaskLifetime {
+                if Task.isCancelled {
+                    race.finish(.cancelled)
+                    return
+                }
                 do {
-                    try Task.checkCancellation()
                     race.finish(.success(try await operation()))
                 } catch is CancellationError {
-                    race.finish(.cancelled)
+                    if Task.isCancelled {
+                        race.finish(.cancelled)
+                    } else {
+                        race.finish(.failure(.init(error: CancellationError())))
+                    }
                 } catch {
                     race.finish(.failure(.init(error: error)))
                 }
             }
-            // Late registration fires immediately if cancellation won while
-            // the child was being created, so no child misses cancellation.
+            // Late registration also fires if cancellation won during setup.
             race.onFinish { operationTask.task.cancel() }
             let timeoutTask = BoundedTaskLifetime {
-                // A winning outcome cancels this sleeper through onFinish.
-                // Sleep cancellation therefore means the race is already decided;
-                // the unconditional finish below is then a no-op.
+                // Unconditional finish: it is a no-op once the race has a winner,
+                // and it still resolves the race if the caller's cancellation
+                // tears down this sleep before anyone else finishes.
                 try? await Task.sleep(for: duration)
                 race.finish(.timeout)
             }
@@ -62,11 +90,13 @@ public enum TimeoutRace {
             let outcome = await race.value()
             await BoundedTaskLifetime.cancelAndJoin(
                 [operationTask, timeoutTask],
-                within: .seconds(2),
-                log: DebugLog.write
+                within: joinTimeout,
+                log: DebugLog.write,
+                timeoutSleeper: joinTimeoutSleeper
             )
             return outcome
         } onCancel: {
+            // Claim cancellation before signalling either child through onFinish.
             race.finish(.cancelled)
         }
     }

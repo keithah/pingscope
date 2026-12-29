@@ -119,19 +119,24 @@ final class HostConfigPersistence {
             return latest ?? lastObservedSharedState ?? desired
         }
         let baseline = lastObservedSharedState ?? latest ?? desired
-        let resolved = latest.map {
+        let resolved = Self.sanitizedSharedState(latest.map {
             SharedHostStoreReconciliation.mergingLocalChanges(
                 from: baseline,
                 desired: desired,
                 into: $0
             )
-        } ?? desired
+        } ?? desired)
         do {
             try sharedStore.save(resolved)
         } catch {
             logger("host config encode failed; leaving previous persisted state error=\(error.localizedDescription)")
             return nil
         }
+        // Reload for callers/migration flags, but keep our accepted/saved
+        // `resolved` state as the merge baseline: a host another writer adds
+        // between the pre-save read and this reload has not been observed by
+        // the app yet, and must not look like a local deletion next time.
+        let persisted = sharedStore.load().state.map(Self.sanitizedSharedState) ?? resolved
         lastPersistedHostState = hostState
         // One-time migration gate: the first successful save with no
         // legacy-shape host latches it (a host synced from another device
@@ -140,18 +145,18 @@ final class HostConfigPersistence {
         // host leaves the gate open, so the next launch's migration run
         // rewrites it to HTTPS; the gate latches only once none remain.
         if !defaults.bool(forKey: Self.cloudflareMigrationKey),
-           !HostConfigMigrator().requiresMigration(resolved.hosts) {
+           !HostConfigMigrator().requiresMigration(persisted.hosts) {
             defaults.set(true, forKey: Self.cloudflareMigrationKey)
         }
         // Only a save that still carries the moved primary completes the
         // migration; a reconcile that restored the router leaves it to retry.
-        if let migratedID = pendingMigratedPrimaryID, resolved.primaryHostID == migratedID {
+        if let migratedID = pendingMigratedPrimaryID, persisted.primaryHostID == migratedID {
             defaults.set(true, forKey: Self.movedPrimaryOffGatewayKey)
             pendingMigratedPrimaryID = nil
         }
         lastObservedSharedState = resolved
         preservedSelectedHostID = resolved.selectedHostID
-        return resolved
+        return persisted
     }
 
     func resolveAcceptedHostState(_ captured: SharedHostStoreState) -> SharedHostStoreState {
@@ -175,13 +180,7 @@ final class HostConfigPersistence {
     }
 
     private nonisolated static func sanitizedSharedState(_ state: SharedHostStoreState) -> SharedHostStoreState {
-        let hosts = HostConfig.sanitizedHosts(state.hosts)
-        let ids = Set(hosts.map(\.id))
-        return SharedHostStoreState(
-            hosts: hosts,
-            primaryHostID: state.primaryHostID.flatMap { ids.contains($0) ? $0 : nil },
-            selectedHostID: state.selectedHostID.flatMap { ids.contains($0) ? $0 : nil }
-        )
+        state.sanitized()
     }
 
     private func migrateExistingHosts(_ hosts: [HostConfig], logger: (String) -> Void) -> [HostConfig] {

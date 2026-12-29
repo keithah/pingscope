@@ -2,8 +2,9 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
 # Load only the cleanup function, never the app-launching smoke workflow.
-eval "$(sed -n '/^restore_smoke_state() {$/,/^}$/p' "$(dirname "${BASH_SOURCE[0]}")/validate-app-smoke.sh")"
+eval "$(sed -n '/^restore_log_file() {$/,/^}$/p; /^restore_smoke_state() {$/,/^}$/p' "$(dirname "${BASH_SOURCE[0]}")/validate-app-smoke.sh")"
 qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
+PINGSCOPE_DEFAULTS_DOMAIN="$qa_domain"
 qa_import_failure=0
 qa_delete_failure=0
 qa_domain_delete_failure=0
@@ -14,6 +15,7 @@ qa_stop_attempts=0
 qa_stop_success_on_attempt=1
 PINGSCOPE_SMOKE_LOG_BACKUP=""
 defaults() {
+  if [[ "$1" == domains ]]; then command defaults domains; return; fi
   local action="$1" domain="$2"
   shift 2
   if [[ "$domain" == com.hadm.PingScope ]]; then domain="$qa_domain"; fi
@@ -82,6 +84,7 @@ fi
 
 command defaults delete "$qa_domain"
 qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
+PINGSCOPE_DEFAULTS_DOMAIN="$qa_domain"
 snapshot_pingscope_defaults
 qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
 [[ "$PINGSCOPE_DEFAULTS_SNAPSHOT_OK" == 0 ]]
@@ -109,6 +112,7 @@ fi
 
 # Deleting an already absent domain is an idempotent success, without warnings.
 qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
+PINGSCOPE_DEFAULTS_DOMAIN="$qa_domain"
 snapshot_pingscope_defaults
 qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
 [[ "$PINGSCOPE_DEFAULTS_SNAPSHOT_OK" == 0 ]]
@@ -122,6 +126,11 @@ qa_snapshot="$PINGSCOPE_DEFAULTS_SNAPSHOT_FILE"
 defaults write com.hadm.PingScope original -string changed
 qa_log="$(mktemp)"
 LOG_PATH="$qa_log"
+ROTATED_LOG_PATH="$qa_log.rotated"
+PINGSCOPE_SMOKE_LOG_EXISTED=1
+PINGSCOPE_SMOKE_ROTATED_LOG_EXISTED=0
+PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP=""
+printf "rotated" > "$ROTATED_LOG_PATH"
 PINGSCOPE_SMOKE_LOG_BACKUP="$(mktemp)"
 printf '%s\n' 'smoke log' > "$LOG_PATH"
 printf '%s\n' 'saved log' > "$PINGSCOPE_SMOKE_LOG_BACKUP"
@@ -146,7 +155,7 @@ restore_smoke_state
   exit 1
 }
 [[ "$(cat "$LOG_PATH")" == 'saved log' ]]
-[[ ! -e "$qa_snapshot" && ! -e "$PINGSCOPE_SMOKE_LOG_BACKUP" ]]
+[[ ! -e "$qa_snapshot" && ! -e "$PINGSCOPE_SMOKE_LOG_BACKUP" && ! -e "$ROTATED_LOG_PATH" ]]
 
 # Exercise the actual EXIT trap from each caller without launching apps or
 # changing their defaults. Cleanup failure must not hide the original error.

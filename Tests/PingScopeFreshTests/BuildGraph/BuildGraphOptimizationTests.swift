@@ -212,7 +212,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertTrue(extensionSource.contains("identityColor(for: row.identityColor)"))
     }
 
-    func testIOSPathHandlerWiresGatewayDecisionBeforeWidgetPublication() throws {
+    func testIOSPathHandlerPublishesStatusChangesWithoutWaitingForDebouncedGatewayDetection() throws {
         let source = try String(
             contentsOf: try repositoryRoot().appendingPathComponent("Sources/PingScopeiOSApp/PingScopeIOSApp.swift"),
             encoding: .utf8
@@ -224,13 +224,20 @@ final class BuildGraphOptimizationTests: XCTestCase {
             source.range(of: "pathMonitor.start(queue:", range: handlerStart.upperBound..<source.endIndex)
         )
         let handler = source[handlerStart.lowerBound..<handlerEnd.lowerBound]
-        let satisfiedGuard = try XCTUnwrap(handler.range(of: "let isSatisfied = path.status == .satisfied"))
-        let refresh = try XCTUnwrap(handler.range(of: "model.refreshDefaultGatewayHost(", range: satisfiedGuard.upperBound..<handler.endIndex))
-        let publish = try XCTUnwrap(handler.range(of: "await model.publishWidgetSnapshot()", range: refresh.upperBound..<handler.endIndex))
-        XCTAssertLessThan(satisfiedGuard.lowerBound, refresh.lowerBound)
-        XCTAssertLessThan(refresh.lowerBound, publish.lowerBound)
-        let satisfiedRefreshPattern = #"if isSatisfied\s*\{\s*_ = await model\.refreshDefaultGatewayHost\(\s*shouldCreateIfMissing: false,\s*shouldSelect: false,\s*statusVerb: "updated",\s*context: context\s*\)\s*guard model\.isCurrentLifecycle\(context\) else \{ return \}"#
-        XCTAssertNotNil(handler.range(of: satisfiedRefreshPattern, options: .regularExpression))
+        // Offline transitions have to reach widgets even if there is no gateway to detect.
+        let status = try XCTUnwrap(handler.range(of: "let statusChanged = statusCache.record(NetworkConnectivityStatus(path: path))"))
+        let publishPattern = #"if statusChanged\s*\{\s*Task \{ @MainActor \[weak self\] in\s*await self\?\.publishWidgetSnapshot\(\)"#
+        let publish = try XCTUnwrap(handler.range(of: publishPattern, options: .regularExpression))
+        let cancel = try XCTUnwrap(handler.range(of: "self.pathDebounceTask?.cancel()"))
+        let satisfiedGuard = try XCTUnwrap(handler.range(of: "guard path.status == .satisfied else { return }"))
+        let debounce = try XCTUnwrap(handler.range(of: "self.pathDebounceTask = Task"))
+        let refreshPattern = #"guard model\.pathUpdateGeneration == generation else \{ return \}\s*_ = await model\.refreshDefaultGatewayHost\(\s*shouldCreateIfMissing: false,\s*shouldSelect: false,\s*statusVerb: "updated",\s*context: context\s*\)"#
+        let refresh = try XCTUnwrap(handler.range(of: refreshPattern, options: .regularExpression))
+        XCTAssertLessThan(status.lowerBound, publish.lowerBound)
+        XCTAssertLessThan(publish.lowerBound, cancel.lowerBound)
+        XCTAssertLessThan(cancel.lowerBound, satisfiedGuard.lowerBound)
+        XCTAssertLessThan(satisfiedGuard.lowerBound, debounce.lowerBound)
+        XCTAssertLessThan(debounce.lowerBound, refresh.lowerBound)
 
         let decisionStart = try XCTUnwrap(source.range(of: "private func refreshDefaultGatewayHost("))
         let decisionEnd = try XCTUnwrap(
@@ -807,6 +814,72 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertTrue(signingCommands.contains("--verify --deep --strict"), signingCommands)
     }
 
+    func testAppcastAcceptsBareGenerateAppcastNameFromPathAndEnvironment() throws {
+        let root = try repositoryRoot()
+        let temporaryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pingscope-appcast-path-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        let binDirectory = temporaryRoot.appendingPathComponent("bin", isDirectory: true)
+        let releaseDirectory = temporaryRoot.appendingPathComponent("release", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDirectory, withIntermediateDirectories: true)
+        let dmg = temporaryRoot.appendingPathComponent("PingScope.dmg")
+        try Data("dmg".utf8).write(to: dmg)
+        let log = temporaryRoot.appendingPathComponent("tool.log")
+        let tool = binDirectory.appendingPathComponent("generate_appcast")
+        try Data("#!/bin/bash\nprintf '%s\\n' \"$*\" > \"\(log.path)\"\nexit 0\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let environment = [
+            "PATH": "\(binDirectory.path):/usr/bin:/bin",
+            "HOME": temporaryRoot.path,
+        ]
+
+        let direct = try runShellCommand(
+            executable: root.appendingPathComponent("scripts/appcast.sh"),
+            arguments: [
+                "--release-dir", releaseDirectory.path,
+                "--dmg", dmg.path,
+                "--download-url-prefix", "https://example.org/updates/",
+                "--generate-appcast", "generate_appcast",
+            ],
+            environment: environment
+        )
+        XCTAssertEqual(direct.status, 0, direct.output)
+        XCTAssertTrue((try String(contentsOf: log, encoding: .utf8)).contains("--account"))
+
+        try? FileManager.default.removeItem(at: log)
+        var env = environment
+        env["SPARKLE_GENERATE_APPCAST"] = "generate_appcast"
+        let viaEnvironment = try runShellCommand(
+            executable: root.appendingPathComponent("scripts/appcast.sh"),
+            arguments: [
+                "--release-dir", releaseDirectory.path,
+                "--dmg", dmg.path,
+                "--download-url-prefix", "https://example.org/updates/",
+            ],
+            environment: env
+        )
+        XCTAssertEqual(viaEnvironment.status, 0, viaEnvironment.output)
+        XCTAssertTrue((try String(contentsOf: log, encoding: .utf8)).contains("--account"))
+    }
+
+    func testPublishedPrivacyPolicyIsGeneratedFromPrivacyMarkdown() throws {
+        let root = try repositoryRoot()
+        let result = try runShellCommand(
+            executable: URL(fileURLWithPath: "/usr/bin/env"),
+            arguments: [
+                "python3",
+                root.appendingPathComponent("scripts/sync-privacy-policy.py").path,
+                "--check",
+            ]
+        )
+        XCTAssertEqual(result.status, 0, result.output)
+        let site = try String(
+            contentsOf: root.appendingPathComponent("deploy/site/index.html"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(site.contains("href=\"privacy.html\""))
+    }
+
     func testSparkleToolDiscoveryFindsResolvedXcodeArtifactsByDefault() throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-sparkle-discovery-\(UUID().uuidString)", isDirectory: true)
@@ -1142,14 +1215,24 @@ final class BuildGraphOptimizationTests: XCTestCase {
             values(for: "Build"), [release.build],
             "RELEASE_NOTES.md Build must match the project CURRENT_PROJECT_VERSION (\(release.build))"
         )
-        XCTAssertTrue(notes.contains("Live Activity and Dynamic Island settings default to off"))
-        XCTAssertTrue(notes.contains("battery-aware adaptive monitoring"))
+        XCTAssertEqual(notes.split(separator: "\n").first.map(String.init), "# PingScope \(release.marketing)")
         XCTAssertTrue(notes.contains("outage alert"))
         XCTAssertTrue(notes.contains("CloudKit"))
-        XCTAssertFalse(notes.contains("Build: 95"))
-        XCTAssertFalse(notes.contains("Build: 94"))
-        XCTAssertFalse(notes.contains("Build: 89"))
+        XCTAssertTrue(notes.contains("All Hosts"))
         XCTAssertFalse(notes.contains("intentionally not part of this preparation commit"))
+    }
+
+    func testDeveloperIDCloudKitIdentityMatchesProductionContainer() throws {
+        let url = try repositoryRoot().appendingPathComponent("Configuration/PingScope-DeveloperID.entitlements")
+        let propertyList = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
+        let entitlements = try XCTUnwrap(propertyList as? [String: Any])
+        let team = try XCTUnwrap(entitlements["com.apple.developer.team-identifier"] as? String)
+        XCTAssertEqual(team, "6R7S5GA944")
+        XCTAssertEqual(entitlements["com.apple.application-identifier"] as? String, "\(team).com.hadm.PingScope")
+        XCTAssertEqual(entitlements["com.apple.developer.icloud-container-environment"] as? String, "Production")
+        XCTAssertEqual(entitlements["com.apple.developer.icloud-container-identifiers"] as? [String], ["iCloud.com.hadm.PingScope"])
+        XCTAssertEqual(entitlements["com.apple.developer.icloud-services"] as? [String], ["CloudKit"])
+        XCTAssertEqual(entitlements["com.apple.developer.aps-environment"] as? String, "production")
     }
 
     private func runDeveloperIDProfileValidation(

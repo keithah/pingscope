@@ -5,6 +5,7 @@ import PingScopeCore
 struct PingScopeExportValidate {
     static func main() async throws {
         let arguments = ArgumentParser(arguments: Array(CommandLine.arguments.dropFirst()))
+        try arguments.validateOptionValues()
         let databasePath = try arguments.requiredValue(after: "--db")
         let outputDirectoryPath = try arguments.requiredValue(after: "--output-dir")
         let hostID = try UUID(uuidString: arguments.requiredValue(after: "--host-id")).unwrap("Invalid --host-id")
@@ -12,7 +13,16 @@ struct PingScopeExportValidate {
         let address = arguments.value(after: "--address") ?? "unknown"
         let method = PingMethod(rawValue: arguments.value(after: "--method") ?? "tcp") ?? .tcp
         let port = UInt16(arguments.value(after: "--port") ?? "")
-        let rangeSecondsValue = TimeInterval(arguments.value(after: "--range-seconds") ?? "3600") ?? 3_600
+        let rangeSecondsValue: TimeInterval
+        if arguments.has("--range-seconds") {
+            guard let rawRangeSeconds = arguments.value(after: "--range-seconds"),
+                  let parsedRangeSeconds = TimeInterval(rawRangeSeconds) else {
+                throw ValidationError("Invalid or missing --range-seconds value")
+            }
+            rangeSecondsValue = parsedRangeSeconds
+        } else {
+            rangeSecondsValue = 3_600
+        }
         guard rangeSecondsValue.isFinite, rangeSecondsValue > 0, rangeSecondsValue <= 31_536_000 else {
             throw ValidationError("Invalid --range-seconds: \(rangeSecondsValue)")
         }
@@ -53,14 +63,71 @@ struct PingScopeExportValidate {
 }
 
 private struct ArgumentParser {
-    var arguments: [String]
+    private static let knownFlags: Set<String> = [
+        "--db", "--output-dir", "--host-id", "--name", "--address", "--method",
+        "--port", "--range-seconds",
+    ]
+
+    private static func isKnownOptionToken(_ token: String) -> Bool {
+        if knownFlags.contains(token) { return true }
+        if let equals = token.firstIndex(of: "="), token.hasPrefix("--") {
+            return knownFlags.contains(String(token[..<equals]))
+        }
+        return false
+    }
+
+    private let presentFlags: Set<String>
+    private let optionValues: [String: String]
+    private let flagsMissingValues: [String]
+
+    init(arguments: [String]) {
+        var present = Set<String>()
+        var values: [String: String] = [:]
+        var missing: [String] = []
+        var index = 0
+        while index < arguments.count {
+            let token = arguments[index]
+            if let equals = token.firstIndex(of: "="),
+               token.hasPrefix("--") {
+                let flag = String(token[..<equals])
+                if Self.knownFlags.contains(flag) {
+                    present.insert(flag)
+                    values[flag] = String(token[token.index(after: equals)...])
+                    index += 1
+                    continue
+                }
+            }
+            if Self.knownFlags.contains(token) {
+                present.insert(token)
+                if index + 1 < arguments.count,
+                   !Self.isKnownOptionToken(arguments[index + 1]) {
+                    values[token] = arguments[index + 1]
+                    index += 2
+                } else {
+                    missing.append(token)
+                    index += 1
+                }
+            } else {
+                index += 1
+            }
+        }
+        presentFlags = present
+        optionValues = values
+        flagsMissingValues = missing
+    }
+
+    func validateOptionValues() throws {
+        if let flag = flagsMissingValues.first {
+            throw ValidationError("Missing value for \(flag)")
+        }
+    }
+
+    func has(_ flag: String) -> Bool {
+        presentFlags.contains(flag)
+    }
 
     func value(after flag: String) -> String? {
-        guard let index = arguments.firstIndex(of: flag),
-              arguments.indices.contains(index + 1) else {
-            return nil
-        }
-        return arguments[index + 1]
+        optionValues[flag]
     }
 
     func requiredValue(after flag: String) throws -> String {

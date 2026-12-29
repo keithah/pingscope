@@ -40,7 +40,7 @@ This prints the path to the resulting `.app`.
 
 ```bash
 deploy/sign-notarize.sh \
-  --version 0.1.0 \
+  --version 0.5.4 \
   --app "/private/tmp/artifacts/PingScope.app" \
   --sign-app "Developer ID Application: <Your Name> (<TEAMID>)" \
   --provisioning-profile "/path/to/PingScope DeveloperID.provisionprofile" \
@@ -57,16 +57,27 @@ Artifacts land in `/private/tmp/artifacts/PingScope-v<version>/`:
 
 ```bash
 scripts/appcast.sh \
-  --release-dir "/private/tmp/artifacts/PingScope-v0.1.0/updates" \
-  --dmg "/private/tmp/artifacts/PingScope-v0.1.0/PingScope-v0.1.0.dmg" \
-  --download-url-prefix "https://github.com/keithah/pingscope/releases/download/v0.1.0"
+  --release-dir "/private/tmp/artifacts/PingScope-v0.5.4/updates" \
+  --dmg "/private/tmp/artifacts/PingScope-v0.5.4/PingScope-v0.5.4.dmg" \
+  --download-url-prefix "https://keithah.github.io/pingscope"
 ```
+
+## Check CloudKit before release
+
+0.5.4 keeps failure details in the existing sample metadata. Verify a failed HTTPS sample syncs between devices and can be read after relaunch. Before a future release writes new CloudKit fields, seed the fields with a development build, deploy the schema changes to production in CloudKit Dashboard, then verify a production write. TestFlight uses the production schema.
 
 ## Publish GitHub release
 
 ```bash
-scripts/release-github.sh --version 0.1.2 --release-notes RELEASE_NOTES.md
+scripts/release-github.sh \
+  --version 0.5.4 \
+  --release-notes RELEASE_NOTES.md \
+  --provisioning-profile "/path/to/PingScope DeveloperID.provisionprofile" \
+  --widget-provisioning-profile "/path/to/PingScope Widget DeveloperID.provisionprofile"
 ```
+
+You can instead export `PING_SCOPE_DEVELOPER_ID_PROFILE` and
+`PING_SCOPE_WIDGET_DEVELOPER_ID_PROFILE` with those profile paths.
 
 The release driver checks GitHub auth, the notary profile, the Developer ID Application certificate, and the Sparkle private key before publishing. It uploads the DMG and checksums to GitHub Releases, then publishes the Sparkle appcast, DMG, release notes, and a plain-text copy of the canonical `PRIVACY.md` to GitHub Pages so non-App-Store updates and the privacy policy stay reachable if the source repo is later made private.
 

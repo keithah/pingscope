@@ -175,6 +175,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.center()
             historyWindowController = NSWindowController(window: window)
         }
+        // The window/controller is reused across closes and AppKit may order
+        // it out without removing the SwiftUI view, so onAppear does not fire
+        // on reopen. Refresh every time instead of showing the old chart.
+        model.prepareHistorySurface()
         historyWindowController?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         historyWindowController?.window?.makeKeyAndOrderFront(nil)
@@ -216,7 +220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         overlayViewModel.refresh()
         applyOverlayBehavior()
         constrainOverlayToVisibleScreen()
-        overlayController?.showWindow(nil)
+        // Order without making key: launch restoration must not steal keyboard
+        // focus; the panel remains key-capable for user-initiated clicks/tabs.
+        overlayController?.window?.orderFrontRegardless()
         updatePowerMonitorUIVisibility()
         DebugLog.write("overlay shown frame=\(String(describing: overlayController?.window?.frame))")
     }
@@ -514,7 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             makeContent: { [unowned self] in makeStatusContentController() },
             contentSize: { [unowned self] screen in preferredStatusContentSize(on: screen) }
         )
-        controller.hasOtherVisibleWindow = { [unowned self] in hasVisiblePrimaryWindow }
+        controller.hasOtherVisibleWindow = { [unowned self] in hasFocusHoldingWindow }
         controller.makeDetachedWindow = { [unowned self] in
             let window = makeDetachedStatusWindow()
             detachedPopoverWindow = window
@@ -646,11 +652,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Windows that can hold keyboard focus. The overlay blocks focus
     /// restoration only while it is the key window: a passive visible overlay
     /// did not take focus, so closing the popover should still hand it back.
+    /// Other windows that can hold keyboard focus, independent of the overlay.
     private var hasVisiblePrimaryWindow: Bool {
-        overlayController?.window?.isKeyWindow == true
-            || detachedPopoverWindow?.isVisible == true
+        detachedPopoverWindow?.isVisible == true
             || settingsWindowController?.window?.isVisible == true
             || historyWindowController?.window?.isVisible == true
+    }
+
+    /// A window currently holding keyboard focus. The persistent overlay is
+    /// only counted when it is actually key (the user clicked/tabbed into it),
+    /// so an always-on overlay does not stop a closing popover from returning
+    /// focus to the previously frontmost app.
+    private var hasFocusHoldingWindow: Bool {
+        hasVisiblePrimaryWindow || overlayController?.window?.isKeyWindow == true
     }
 
     private func updatePowerMonitorUIVisibility() {

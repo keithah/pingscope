@@ -38,9 +38,12 @@ final class MenuBarPresentationModeTests: XCTestCase {
     func testOverlayWindowUsesHiddenTitlebarResizeStyle() {
         let window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 96))
 
+        XCTAssertTrue(window is NSPanel, "the overlay must be a non-activating panel so clicks do not steal focus")
         XCTAssertTrue(window.styleMask.contains(.titled))
         XCTAssertTrue(window.styleMask.contains(.fullSizeContentView))
         XCTAssertTrue(window.styleMask.contains(.resizable))
+        XCTAssertTrue(window.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(window.hidesOnDeactivate, "the persistent overlay must stay visible when PingScope deactivates")
         XCTAssertEqual(window.titleVisibility, .hidden)
         XCTAssertTrue(window.titlebarAppearsTransparent)
         XCTAssertGreaterThanOrEqual(window.minSize.width, 150)

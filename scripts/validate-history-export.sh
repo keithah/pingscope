@@ -44,6 +44,9 @@ IFS='|' read -r host_id address method port <<<"${host_row}"
 # into the CLI args), so refuse anything that is not a plain UUID.
 [[ "${host_id}" =~ ^[0-9a-fA-F-]{36}$ ]] || fail "unexpected host_id format: ${host_id}"
 [[ "${RANGE_SECONDS}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "RANGE_SECONDS must be a positive number: ${RANGE_SECONDS}"
+if [[ "${RANGE_SECONDS}" =~ ^0+(\.0+)?$ ]]; then
+  fail "RANGE_SECONDS must be a positive number: ${RANGE_SECONDS}"
+fi
 # Count the real rows for the chosen host so the gate and the PASS message are
 # not hardcoded to 1 by the row-selection query. The PASS message reports the
 # range-limited count (what the export actually covers) separately from the

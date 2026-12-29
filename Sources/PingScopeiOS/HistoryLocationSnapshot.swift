@@ -6,8 +6,15 @@ public struct PingScopeIOSHistoryLocationSnapshot: Equatable, Sendable {
     public var isAuthorized: Bool
     public var fix: SampleLocation?
     /// When `fix` was obtained. Nil = unknown age (legacy paths attach as
-    /// before); the enricher only stamps fixes within a freshness window.
+    /// before). Used by the stale-fix guard when updates are not active.
     public var fixTimestamp: Date?
+    /// Whether Core Location updates are actively being delivered. While
+    /// active, Core Location's distance filter suppresses callbacks until the
+    /// device moves, so a stationary device keeps its last confirmed
+    /// coordinate as its current coordinate; an old timestamp there is not
+    /// stale. Defaults to false (unknown/not running) so snapshots not told
+    /// otherwise still apply the freshness window.
+    public var areLocationUpdatesActive: Bool
     public var networkInterface: String?
     public var networkName: String?
     public var isVPN: Bool
@@ -17,6 +24,7 @@ public struct PingScopeIOSHistoryLocationSnapshot: Equatable, Sendable {
         isAuthorized: Bool = false,
         fix: SampleLocation? = nil,
         fixTimestamp: Date? = nil,
+        areLocationUpdatesActive: Bool = false,
         networkInterface: String? = nil,
         networkName: String? = nil,
         isVPN: Bool = false
@@ -25,6 +33,7 @@ public struct PingScopeIOSHistoryLocationSnapshot: Equatable, Sendable {
         self.isAuthorized = isAuthorized
         self.fix = fix
         self.fixTimestamp = fixTimestamp
+        self.areLocationUpdatesActive = areLocationUpdatesActive
         self.networkInterface = networkInterface
         self.networkName = networkName
         self.isVPN = isVPN
@@ -35,6 +44,8 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     private let lock = NSLock()
     private var value: PingScopeIOSHistoryLocationSnapshot
     private var networkRevision: UInt64 = 0
+    private var fixUpdateRevision: UInt64 = 0
+    private var updatesSessionStartedAt: Date?
 
     public init(snapshot: PingScopeIOSHistoryLocationSnapshot = .init()) {
         value = snapshot
@@ -51,6 +62,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     public func update(_ snapshot: PingScopeIOSHistoryLocationSnapshot) {
         lock.withLock {
             networkRevision &+= 1
+            fixUpdateRevision &+= 1
             value = snapshot
         }
     }
@@ -62,14 +74,33 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
         }
     }
 
-    public func updateFix(_ fix: SampleLocation?) {
-        updateFix(fix, timestamp: nil)
-    }
-
-    public func updateFix(_ fix: SampleLocation?, timestamp: Date?) {
+    public func updateFix(_ fix: SampleLocation?, timestamp: Date? = nil) {
         lock.withLock {
+            fixUpdateRevision &+= 1
             value.fix = fix
             value.fixTimestamp = timestamp
+        }
+    }
+
+    public func currentFixUpdateRevision() -> UInt64 {
+        lock.withLock { fixUpdateRevision }
+    }
+
+    /// A later callback may have delivered a good fix before the error
+    /// reached the main actor. Check and clear under the same lock.
+    public func clearFix(ifRevision revision: UInt64) -> Bool {
+        lock.withLock {
+            guard fixUpdateRevision == revision else { return false }
+            fixUpdateRevision &+= 1
+            value.fix = nil
+            value.fixTimestamp = nil
+            return true
+        }
+    }
+
+    public func updateLocationUpdatesActive(_ active: Bool) {
+        lock.withLock {
+            value.areLocationUpdatesActive = active
         }
     }
 
@@ -82,6 +113,47 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
         }
     }
 
+    public func markLocationUpdatesSessionStarted(_ date: Date) {
+        lock.withLock { updatesSessionStartedAt = date }
+    }
+
+    public func endLocationUpdatesSession() {
+        lock.withLock {
+            updatesSessionStartedAt = nil
+            fixUpdateRevision &+= 1
+            value.fix = nil
+            value.fixTimestamp = nil
+            value.areLocationUpdatesActive = false
+        }
+    }
+
+    /// Keep session validation and replacement atomic with respect to stop.
+    /// A late, cached, or invalid callback must not acknowledge a new fix.
+    public func acceptLocationCandidates(
+        _ candidates: [PingScopeIOSHistoryLocationFixCandidate],
+        sessionStartedAt start: Date
+    ) -> Bool {
+        lock.withLock {
+            guard updatesSessionStartedAt == start else { return false }
+            let valid = PingScopeIOSHistoryLocationFixReducer.sessionCandidates(candidates, sessionStartedAt: start)
+            let resolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
+                from: valid,
+                preserving: value.fix,
+                preservingTimestamp: value.fixTimestamp
+            )
+            guard resolved.timestamp != value.fixTimestamp else { return false }
+            fixUpdateRevision &+= 1
+            value.fix = resolved.fix
+            value.fixTimestamp = resolved.timestamp
+            value.areLocationUpdatesActive = true
+            return true
+        }
+    }
+
+    public func currentLocationUpdatesSessionStarted() -> Date? {
+        lock.withLock { updatesSessionStartedAt }
+    }
+
     public func updateNetworkName(_ name: String, ifInterfaceMatches interface: String) {
         let normalized = NetworkInterfaceNormalizer.normalize(interface)
         lock.withLock {
@@ -90,9 +162,14 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
         }
     }
 
-    public func clearNetworkName(ifInterfaceMatches interface: String) {
+    public func clearNetworkName(
+        ifInterfaceMatches interface: String,
+        expectedNetworkGeneration: UInt64? = nil
+    ) {
         let normalized = NetworkInterfaceNormalizer.normalize(interface)
         lock.withLock {
+            if let expectedNetworkGeneration,
+               expectedNetworkGeneration != networkRevision { return }
             guard NetworkInterfaceNormalizer.normalize(value.networkInterface) == normalized else { return }
             value.networkName = nil
         }
@@ -131,12 +208,21 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
 
             // A coordinate is only attached when tagging is enabled, authorized,
             // and a fix is available; otherwise only the network label is stamped.
-            // Stale fixes (older than 5 minutes at sample time) are not stamped:
-            // after travel they would pin current samples to an old coordinate.
-            let fixIsFresh = current.fixTimestamp.map {
-                let age = result.timestamp.timeIntervalSince($0)
-                return age >= -60 && age <= 300
-            } ?? true
+            // While location updates are active, Core Location's distance filter
+            // means a stationary device may not receive a new callback for hours,
+            // so its last confirmed fix is still its current coordinate. Only
+            // when updates are not active do we apply the 5-minute window: an
+            // old fix must not pin current samples to a coordinate the device
+            // may have left (the controller also clears the fix on stop).
+            let fixIsFresh: Bool
+            if current.areLocationUpdatesActive {
+                fixIsFresh = current.fixTimestamp.map { result.timestamp.timeIntervalSince($0) >= -60 } ?? true
+            } else {
+                fixIsFresh = current.fixTimestamp.map {
+                    let age = result.timestamp.timeIntervalSince($0)
+                    return age >= -60 && age <= 300
+                } ?? true
+            }
             if current.isTaggingEnabled,
                current.isAuthorized,
                fixIsFresh,
@@ -171,6 +257,21 @@ public struct PingScopeIOSHistoryLocationFixCandidate: Equatable, Sendable {
 }
 
 public enum PingScopeIOSHistoryLocationFixReducer {
+    /// Filters a callback's candidates to an active updates session. A nil
+    /// session start means updates are stopped (or were stopped when this
+    /// callback was queued), so every candidate is dropped; candidates older
+    /// than the session start predate the current stream and are dropped too.
+    public static func sessionCandidates(
+        _ candidates: [PingScopeIOSHistoryLocationFixCandidate],
+        sessionStartedAt: Date?
+    ) -> [PingScopeIOSHistoryLocationFixCandidate] {
+        guard let sessionStartedAt else { return [] }
+        return candidates.filter { candidate in
+            guard let timestamp = candidate.timestamp else { return false }
+            return timestamp >= sessionStartedAt
+        }
+    }
+
     public static func latestValidFix(
         from candidates: [PingScopeIOSHistoryLocationFixCandidate],
         preserving previous: SampleLocation?

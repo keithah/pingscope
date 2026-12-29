@@ -3,6 +3,10 @@ import Foundation
 private let boundedBufferMaximumCapacity = 1_000_000
 
 public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    /// Decode-only bound: a corrupt/hostile payload cannot allocate an
+    /// arbitrary ring. Runtime callers have a separate, larger safety limit.
+    static var maximumDecodedCapacity: Int { 65_536 }
+
     public private(set) var capacity: Int
     private var storage: [Element?]
     private var startIndex: Int
@@ -57,8 +61,12 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         return Array(matches.reversed())
     }
 
+    private static func normalizedCapacity(_ requested: Int) -> Int {
+        min(max(1, requested), boundedBufferMaximumCapacity)
+    }
+
     public init(capacity: Int) {
-        self.capacity = min(max(1, capacity), boundedBufferMaximumCapacity)
+        self.capacity = Self.normalizedCapacity(capacity)
         self.storage = Array(repeating: nil, count: self.capacity)
         self.startIndex = 0
         self.storedCount = 0
@@ -66,7 +74,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
     }
 
     public init(elements: [Element], capacity: Int) {
-        self.capacity = min(max(1, capacity), boundedBufferMaximumCapacity)
+        self.capacity = Self.normalizedCapacity(capacity)
         self.storage = Array(repeating: nil, count: self.capacity)
         self.startIndex = 0
         let retainedElements = elements.suffix(self.capacity)
@@ -88,7 +96,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
 
         storage[startIndex] = element
         startIndex = (startIndex + 1) % capacity
-        recordDropped(1)
+        addDroppedCount(1)
         return 1
     }
 
@@ -104,7 +112,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         guard !newElements.isEmpty else { return }
 
         if newElements.count >= capacity {
-            recordDropped(storedCount + (newElements.count - capacity))
+            addDroppedCount(storedCount + (newElements.count - capacity))
             for index in storage.indices {
                 storage[index] = nil
             }
@@ -117,7 +125,7 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         }
 
         let overwrittenCount = max(0, newElements.count - (capacity - storedCount))
-        recordDropped(overwrittenCount)
+        addDroppedCount(overwrittenCount)
         storedCount = min(capacity, storedCount + newElements.count)
         startIndex = (startIndex - newElements.count + capacity) % capacity
         for (offset, element) in newElements.enumerated() {
@@ -146,11 +154,11 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
     }
 
     public mutating func setCapacity(_ newCapacity: Int) {
-        let normalizedCapacity = min(max(1, newCapacity), boundedBufferMaximumCapacity)
+        let normalizedCapacity = Self.normalizedCapacity(newCapacity)
         guard normalizedCapacity != capacity else { return }
 
         let retainedElements = Array(elements.suffix(normalizedCapacity))
-        recordDropped(storedCount - retainedElements.count)
+        addDroppedCount(storedCount - retainedElements.count)
         capacity = normalizedCapacity
         storage = Array(repeating: nil, count: capacity)
         startIndex = 0
@@ -160,13 +168,10 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         }
     }
 
-    private mutating func recordDropped(_ count: Int) {
-        guard count > 0 else { return }
-        if droppedCount > Int.max - count {
-            droppedCount = Int.max
-        } else {
-            droppedCount += count
-        }
+    private mutating func addDroppedCount(_ amount: Int) {
+        guard amount > 0 else { return }
+        let (sum, overflow) = droppedCount.addingReportingOverflow(amount)
+        droppedCount = overflow ? Int.max : sum
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -180,17 +185,16 @@ public struct BoundedBuffer<Element: Codable & Equatable & Sendable>: Codable, E
         let decodedCapacity = try container.decode(Int.self, forKey: .capacity)
         let decodedElements = try container.decode([Element].self, forKey: .elements)
         // A corrupt/hostile payload must not allocate `capacity` slots
-        // blindly (capacity == Int.max traps/OOMs). Reject capacities above
-        // a fixed cap before allocating storage.
-        guard decodedCapacity <= boundedBufferMaximumCapacity else {
-            throw DecodingError.dataCorruptedError(
-                forKey: .capacity,
-                in: container,
-                debugDescription: "BoundedBuffer capacity \(decodedCapacity) exceeds maximum"
-            )
-        }
-        self.init(elements: decodedElements, capacity: decodedCapacity)
-        self.droppedCount = max(0, (try container.decodeIfPresent(Int.self, forKey: .droppedCount)) ?? 0)
+        // blindly (capacity == Int.max traps/OOMs); clamp untrusted decoded
+        // capacity to the decode bound so legacy oversized payloads still
+        // restore their retained suffix.
+        let clampedCapacity = min(max(1, decodedCapacity), Self.maximumDecodedCapacity)
+        self.init(elements: decodedElements, capacity: clampedCapacity)
+        let persistedDropped = max(0, (try container.decodeIfPresent(Int.self, forKey: .droppedCount)) ?? 0)
+        // Elements truncated while clamping a legacy oversized payload were
+        // dropped too; count them alongside the persisted shrink count.
+        self.addDroppedCount(decodedElements.count - storedCount)
+        self.addDroppedCount(persistedDropped)
     }
 
     public func encode(to encoder: any Encoder) throws {

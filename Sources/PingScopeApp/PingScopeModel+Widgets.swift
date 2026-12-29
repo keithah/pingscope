@@ -33,7 +33,7 @@ extension PingScopeModel {
                 return
             }
             await MainActor.run {
-                guard let self else { return }
+                guard let self, self.widgetsEnabled else { return }
                 if publishDecision.shouldReloadTimeline {
                     self.lastPublishedWidgetSnapshot = widgetSnapshot
                     self.lastWidgetTimelineReloadAt = widgetSnapshot.generatedAt

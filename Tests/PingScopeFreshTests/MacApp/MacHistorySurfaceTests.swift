@@ -218,7 +218,6 @@ final class MacHistorySurfaceTests: XCTestCase {
             store: MacHistoryTestStore(results: samples),
             hostID: host.id,
             range: .h1,
-            host: host,
             allHosts: [host],
             now: now
         )
@@ -242,7 +241,6 @@ final class MacHistorySurfaceTests: XCTestCase {
             store: store,
             hostID: host.id,
             range: .h1,
-            host: host,
             allHosts: [host],
             now: now
         )
@@ -250,7 +248,6 @@ final class MacHistorySurfaceTests: XCTestCase {
             store: store,
             hostID: host.id,
             range: .d30,
-            host: host,
             allHosts: [host],
             now: now.addingTimeInterval(1)
         )
@@ -347,7 +344,7 @@ final class MacHistorySurfaceTests: XCTestCase {
             isCollecting: false
         )
 
-        let surface = MacHistorySurfacePresentation(loadResult: loadResult, host: host)
+        let surface = MacHistorySurfacePresentation(loadResult: loadResult)
         let report = try XCTUnwrap(MacHistoryReportPresentation.make(host: host, surface: surface))
 
         XCTAssertEqual(surface.mapPresentation.points.count, 1)
@@ -511,6 +508,11 @@ final class MacHistorySurfaceTests: XCTestCase {
 
         XCTAssertTrue(presentation.isTruncated)
         XCTAssertFalse(presentation.isCollecting)
+        XCTAssertEqual(
+            presentation.truncatedText,
+            PingScopeIOSHistoryPresentation.truncatedText(sampleCount: 1)
+        )
+        XCTAssertEqual(presentation.graphPresentation, PingScopeIOSHistoryGraphPresentation(reduction: presentation.chartReduction))
     }
 }
 
@@ -538,7 +540,6 @@ private actor MacControlledHistorySurfaceLoader: MacHistorySurfaceLoading {
         store: any PingHistoryStore,
         hostID: UUID,
         range: HistoryRange,
-        host: HostConfig?,
         allHosts: [HostConfig],
         now: Date
     ) async -> MacHistorySurfacePresentation? {

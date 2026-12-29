@@ -38,11 +38,11 @@ extension PingScopeModel {
         }
     }
 
-    func loadDraft(from host: HostConfig, enablesLocalNetworkProbesOnSave: Bool = false) {
+    func loadDraft(from host: HostConfig, isNew: Bool = false, enablesLocalNetworkProbesOnSave: Bool = false) {
         detectedDraftEndpointBaseline = host
         draftHostID = host.id
-        editingHostID = host.id
-        isCreatingHost = false
+        editingHostID = isNew ? nil : host.id
+        isCreatingHost = isNew
         pendingDraftEnablesLocalNetworkProbes = enablesLocalNetworkProbesOnSave
         showsAdvancedHostFields = false
         draftHostName = host.displayName
@@ -50,12 +50,16 @@ extension PingScopeModel {
         draftNetworkTier = host.tier
         draftMethod = host.method
         draftPort = Int(host.port ?? host.method.defaultPort ?? 0)
+        draftPreservedForeignMethodRawValue = host.preservedForeignMethodRawValue
+        draftPreservedForeignPortWasNil = host.preservedForeignMethodRawValue != nil && host.port == nil
         draftIntervalMilliseconds = host.interval.milliseconds
         draftTimeoutMilliseconds = host.timeout.milliseconds
         draftDegradedThresholdMilliseconds = host.thresholds.degradedMilliseconds
         draftDownAfterFailures = host.thresholds.downAfterFailures
         draftIsEnabled = host.isEnabled
         draftNotificationPolicy = host.notifications
+        draftPreservedForeignTierRawValue = host.preservedForeignTierRawValue
+        draftPreservedForeignNotificationsRawValue = host.preservedForeignNotificationsRawValue
         draftDisplayColor = host.displayColor?.validatedComponents
         invalidateDraftTest()
     }

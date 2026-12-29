@@ -152,12 +152,18 @@ public struct HistoryWeeklyDigest: Equatable, Sendable {
     public let busiestInterface: String?
     public let busiestInterfaceLabel: String?
 
+    private static func uniqueHosts(_ hosts: [HostConfig]) -> [HostConfig] {
+        var seen = Set<UUID>()
+        return hosts.filter { seen.insert($0.id).inserted }
+    }
+
     public static func make(
         hosts: [HostConfig],
         samplesByHost: [UUID: [PingResult]],
         endingAt: Date
     ) -> HistoryWeeklyDigest? {
         let startDate = endingAt.addingTimeInterval(-windowDuration)
+        let hosts = uniqueHosts(hosts)
         let rangedByHost = Dictionary(
             hosts.map { host in
                 let samples = (samplesByHost[host.id] ?? []).filter {
@@ -218,6 +224,7 @@ public struct HistoryWeeklyDigest: Equatable, Sendable {
         endingAt: Date
     ) -> HistoryWeeklyDigest? {
         let startDate = endingAt.addingTimeInterval(-windowDuration)
+        let hosts = uniqueHosts(hosts)
         let includedHostIDs = Set(hosts.map(\.id))
         var samplesByHost: [UUID: [HistoryWeeklyDigestSample]] = [:]
         for sample in samples where includedHostIDs.contains(sample.hostID)

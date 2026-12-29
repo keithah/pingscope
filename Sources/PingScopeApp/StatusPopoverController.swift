@@ -118,14 +118,24 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         // a detached window, so the controller owns only one presentation.
         replacementDetachedWindow?.close()
         replacementDetachedWindow = nil
+        // A detached popover belongs to the user: bring its window forward
+        // rather than closing it and replacing it with a fresh attached one.
+        if let popover, popover.isDetached, popover.isShown,
+           let detachedWindow = popover.contentViewController?.view.window {
+            system.activate()
+            detachedWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        // Never orphan a previously shown attached popover (e.g. status-item
+        // popover open, then overlay graph click calls show() directly).
+        let previousApplication = applicationBeforePopover
+        let replacingShownPopover = popover?.isShown == true && popover?.isDetached == false
         if let popover {
-            if popover.isDetached {
-                popover.contentViewController?.view.window?.close()
-            } else {
-                popover.performClose(nil)
-            }
+            // Clear ownership before closing so the old popover's close
+            // delegate cannot return focus while the replacement is opening.
             self.popover = nil
             outsideClickMonitor.stop()
+            popover.performClose(nil)
         }
         let popover = NSPopover()
         popover.behavior = .transient
@@ -134,8 +144,14 @@ final class StatusPopoverController: NSObject, NSPopoverDelegate {
         popover.contentViewController = makeContent()
         popover.delegate = self
 
-        let frontmost = system.frontmostApplication()
-        applicationBeforePopover = frontmost == .current ? nil : frontmost
+        if replacingShownPopover {
+            // The first popover already activated PingScope; keep the app
+            // that was frontmost before it for the eventual focus return.
+            applicationBeforePopover = previousApplication
+        } else {
+            let frontmost = system.frontmostApplication()
+            applicationBeforePopover = frontmost == .current ? nil : frontmost
+        }
         popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
         self.popover = popover
 

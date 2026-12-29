@@ -33,6 +33,7 @@ public enum MonitorSessionEndReason: String, Codable, Equatable, Sendable {
     case userStopped
     case scopeSuspended
     case backgroundRuntimeExpired
+    case unsupportedMethod
 }
 
 public struct MonitorSessionPolicy: Codable, Equatable, Sendable {

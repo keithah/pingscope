@@ -186,7 +186,7 @@ extension PingScopeModel {
         guard let baseline = detectedDraftEndpointBaseline,
               baseline.isManagedDefaultGateway,
               baseline.id == draftHostID,
-              baseline.id == editingHostID else { return nil }
+              baseline.id == editingHostID || (isCreatingHost && pendingDraftEnablesLocalNetworkProbes) else { return nil }
         return baseline
     }
 
@@ -249,11 +249,12 @@ extension PingScopeModel {
         updateDetectedHostDraftEndpoint(from: gateway, replacing: pending)
         draftHostID = gateway.id
         editingHostID = gateway.id
+        isCreatingHost = false
         detectedDraftEndpointBaseline?.id = gateway.id
     }
 
     func updateDetectedHostDraftEndpoint(from updated: HostConfig, replacing previous: HostConfig) {
-        guard editingHostID == previous.id else { return }
+        guard editingHostID == previous.id || pendingDetectedGatewayDraftBaseline?.id == previous.id else { return }
         var baseline = previous
         if let owned = detectedDraftEndpointBaseline, owned.id == previous.id {
             baseline = owned

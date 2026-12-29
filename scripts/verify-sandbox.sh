@@ -93,10 +93,31 @@ if [ -f "$PRIVACY_MANIFEST" ]; then
         EXIT_CODE=1
     fi
 
-    # 5b. Check SystemBootTime declaration (systemUptime required-reason API)
+    # 5b. Check SystemBootTime declaration (systemUptime required-reason API).
+    # Parse the manifest structurally so the reason must belong to the
+    # SystemBootTime entry, not merely appear elsewhere in the file.
     echo
     echo "5b. Checking SystemBootTime API declaration..."
-    if grep -q "NSPrivacyAccessedAPICategorySystemBootTime" "$PRIVACY_MANIFEST" && grep -q "35F9.1" "$PRIVACY_MANIFEST"; then
+    if python3 - "$PRIVACY_MANIFEST" <<'PRIVACY_CHECK'
+import plistlib
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as handle:
+        manifest = plistlib.load(handle)
+except Exception:
+    raise SystemExit(1)
+
+entries = manifest.get("NSPrivacyAccessedAPITypes", [])
+ok = any(
+    isinstance(entry, dict)
+    and entry.get("NSPrivacyAccessedAPIType") == "NSPrivacyAccessedAPICategorySystemBootTime"
+    and "35F9.1" in (entry.get("NSPrivacyAccessedAPITypeReasons") or [])
+    for entry in entries
+)
+raise SystemExit(0 if ok else 1)
+PRIVACY_CHECK
+    then
         echo "✓ SystemBootTime API: DECLARED (35F9.1)"
     else
         echo "✗ SystemBootTime API: NOT DECLARED (ERROR - systemUptime requires 35F9.1)"

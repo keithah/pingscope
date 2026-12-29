@@ -132,7 +132,10 @@ extension SettingsRootView {
                 if model.showsAdvancedHostFields {
                     VStack(alignment: .leading, spacing: 10) {
                         SettingsField("Notifications") {
-                            Picker("Notifications", selection: $model.draftNotificationPolicy) {
+                            Picker("Notifications", selection: Binding(
+                                get: { model.draftNotificationPolicy },
+                                set: { model.applyDraftNotificationPolicy($0) }
+                            )) {
                                 ForEach(HostNotificationPolicy.allCases, id: \.self) { policy in
                                     Text(policy.displayName).tag(policy)
                                 }
@@ -145,7 +148,11 @@ extension SettingsRootView {
                             Picker("Network role", selection: Binding(
                                 get: { model.draftNetworkTier?.rawValue ?? Self.autoNetworkTierSelection },
                                 set: { selection in
-                                    model.draftNetworkTier = selection == Self.autoNetworkTierSelection ? nil : NetworkTier(rawValue: selection)
+                                    model.applyDraftNetworkTier(
+                                        selection == Self.autoNetworkTierSelection
+                                            ? nil
+                                            : NetworkTier(rawValue: selection)
+                                    )
                             }
                         )) {
                             Text("Auto: \(model.draftHost.effectiveNetworkTier.settingsName)").tag(Self.autoNetworkTierSelection)

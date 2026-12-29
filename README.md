@@ -159,10 +159,13 @@ xcrun notarytool store-credentials "NotarytoolProfile" \
 
 Sparkle uses the Keychain account `pingscope-ed25519`. The public key is already in the app plist; keep the private key in Keychain.
 
-Release command:
+Prepare a signed, notarized DMG and Sparkle feed locally. Replace the example profile paths with the Developer ID profiles for the app and widget. The dry run submits the build to Apple for notarization and skips publishing to GitHub Releases and Pages.
 
 ```bash
-scripts/release-github.sh --version 0.3.1 --release-notes RELEASE_NOTES.md
+scripts/release-github.sh --version 0.5.4 --release-notes RELEASE_NOTES.md \
+  --provisioning-profile /path/to/DeveloperID.provisionprofile \
+  --widget-provisioning-profile /path/to/WidgetDeveloperID.provisionprofile \
+  --dry-run
 ```
 
 ## Xcode Cloud

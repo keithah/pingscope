@@ -2,7 +2,7 @@ import AppKit
 import PingScopeCore
 import SwiftUI
 
-final class OverlayWindow: NSWindow {
+final class OverlayWindow: NSPanel {
     /// Pointer travel before a press becomes a drag rather than a click.
     static let dragThreshold: CGFloat = 4
 
@@ -15,7 +15,7 @@ final class OverlayWindow: NSWindow {
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.titled, .fullSizeContentView, .resizable],
+            styleMask: [.titled, .fullSizeContentView, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -27,6 +27,9 @@ final class OverlayWindow: NSWindow {
         standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
         level = .normal
+        // NSPanel defaults this to true (NSWindow defaults false); the
+        // persistent overlay must stay visible when PingScope deactivates.
+        hidesOnDeactivate = false
         collectionBehavior = [.fullScreenAuxiliary]
         isMovableByWindowBackground = false
         ignoresMouseEvents = false

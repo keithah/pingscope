@@ -108,6 +108,150 @@ final class LiveDisplayModel: ObservableObject {
     }
 }
 
+struct CloudHostUploadSnapshot: Equatable {
+    let ids: Set<UUID>
+    let hostsByID: [UUID: HostConfig]
+    let deletedIDs: Set<UUID>
+    let token: CloudSyncHostSnapshotOrder
+}
+
+/// Tracks the Mac model's queue-time CloudSync dedupe cache. A failed upload
+/// keeps the attempted snapshot as the dedupe state and retries with bounded
+/// exponential backoff, so unchanged runtime snapshots cannot create a retry
+/// storm while transient CloudKit failures still recover. A new host state
+/// queues immediately; accepted remote reconciliation stays authoritative.
+struct CloudHostSyncCache {
+    private(set) var latestIDs: Set<UUID>
+    private(set) var latestHostsByID: [UUID: HostConfig]
+    private(set) var latestUploadToken: CloudSyncHostSnapshotOrder?
+    private var consecutiveFailures = 0
+    private var retryAfter: Date?
+    private var pendingUploadModifiedAt: Date?
+    private var pendingUploadOrderToken: CloudSyncHostSnapshotOrder?
+
+    init(loadedIDs: Set<UUID>) {
+        self.latestIDs = loadedIDs
+        self.latestHostsByID = [:]
+    }
+
+    /// Seeds the cache with the configuration loaded at launch so the first
+    /// runtime snapshot does not queue an upload that could race ahead of the
+    /// coordinator's initial remote fetch. Real user edits still differ and
+    /// upload; the service's account-aware initial upload covers synced hosts.
+    init(loadedHosts: [HostConfig]) {
+        let hostsByID = Dictionary(
+            loadedHosts.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        self.latestIDs = Set(hostsByID.keys)
+        self.latestHostsByID = hostsByID
+    }
+
+    func needsUpload(hostsByID: [UUID: HostConfig], now: Date = Date()) -> Bool {
+        // Compare IDs as well as configurations: deleting the last host can
+        // leave an empty configuration dictionary equal to the initial empty
+        // one while latestIDs still tracks the loaded host whose deletion
+        // must be queued.
+        if hostsByID != latestHostsByID || Set(hostsByID.keys) != latestIDs {
+            return true
+        }
+        guard latestUploadToken == nil, let retryAfter else { return false }
+        return now >= retryAfter
+    }
+
+    mutating func recordQueued(
+        hosts: [HostConfig],
+        token: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder(),
+        modifiedAt: Date = Date()
+    ) -> CloudHostUploadSnapshot {
+        let hostsByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
+        let ids = Set(hostsByID.keys)
+        let stateChanged = hostsByID != latestHostsByID || ids != latestIDs
+        let deleted = latestIDs.subtracting(ids)
+        latestIDs = ids
+        latestHostsByID = hostsByID
+        latestUploadToken = token
+        if stateChanged {
+            consecutiveFailures = 0
+            pendingUploadModifiedAt = modifiedAt
+            pendingUploadOrderToken = token
+        } else if pendingUploadModifiedAt == nil || pendingUploadOrderToken == nil {
+            pendingUploadModifiedAt = modifiedAt
+            pendingUploadOrderToken = token
+        }
+        retryAfter = nil
+        return CloudHostUploadSnapshot(
+            ids: ids,
+            hostsByID: hostsByID,
+            deletedIDs: deleted,
+            token: token
+        )
+    }
+
+    /// Queues an upload for `hosts`, reusing the original edit timestamp and
+    /// order token when this is a backed-off retry of the same still-failed
+    /// state. A stale retry therefore keeps its older LWW timestamp and
+    /// monotonic token (so accepted remote edits stay protected) while a new
+    /// local edit gets fresh metadata.
+    mutating func prepareUpload(
+        hosts: [HostConfig],
+        now: Date = Date(),
+        nextOrderToken: () -> CloudSyncHostSnapshotOrder = { CloudSyncHostSnapshotOrder() }
+    ) -> (snapshot: CloudHostUploadSnapshot, modifiedAt: Date, orderToken: CloudSyncHostSnapshotOrder) {
+        let hostsByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
+        let ids = Set(hostsByID.keys)
+        let stateChanged = hostsByID != latestHostsByID || ids != latestIDs
+        let modifiedAt: Date
+        let orderToken: CloudSyncHostSnapshotOrder
+        if !stateChanged,
+           let pendingUploadModifiedAt,
+           let pendingUploadOrderToken {
+            modifiedAt = pendingUploadModifiedAt
+            orderToken = pendingUploadOrderToken
+        } else {
+            modifiedAt = now
+            orderToken = nextOrderToken()
+        }
+        let snapshot = recordQueued(
+            hosts: hosts,
+            token: orderToken,
+            modifiedAt: modifiedAt
+        )
+        return (snapshot, modifiedAt, orderToken)
+    }
+
+    mutating func recordAccepted(hosts: [HostConfig]) {
+        let hostsByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
+        latestIDs = Set(hostsByID.keys)
+        latestHostsByID = hostsByID
+        latestUploadToken = nil
+        consecutiveFailures = 0
+        retryAfter = nil
+        pendingUploadModifiedAt = nil
+        pendingUploadOrderToken = nil
+    }
+
+    mutating func recordUploadFinished(
+        _ snapshot: CloudHostUploadSnapshot,
+        uploaded: Bool,
+        now: Date = Date()
+    ) {
+        guard latestUploadToken == snapshot.token else { return }
+        latestUploadToken = nil
+        if uploaded {
+            consecutiveFailures = 0
+            retryAfter = nil
+            pendingUploadModifiedAt = nil
+            pendingUploadOrderToken = nil
+        } else {
+            consecutiveFailures += 1
+            let exponent = min(consecutiveFailures - 1, 5)
+            let delay = min(60.0, Double(2 << exponent))
+            retryAfter = now.addingTimeInterval(delay)
+        }
+    }
+}
+
 @MainActor
 final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     nonisolated static let historyRetention = PingHistoryRetention.maximumDuration
@@ -131,20 +275,65 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     @Published var draftHostName = ""
     @Published var draftHostAddress = ""
     @Published var draftHostID = UUID()
-    @Published var draftNetworkTier: NetworkTier?
-    @Published var draftMethod: PingMethod = .https
-    @Published var draftPort: Int = Int(PingMethod.https.defaultPort ?? 0)
+    @Published var draftNetworkTier: NetworkTier? {
+        didSet {
+            if draftNetworkTier != oldValue {
+                draftPreservedForeignTierRawValue = nil
+            }
+        }
+    }
+
+    func applyDraftNetworkTier(_ tier: NetworkTier?) {
+        // An explicit picker selection replaces any preserved foreign raw
+        // tier even when the coerced fallback (Auto) value is unchanged.
+        draftNetworkTier = tier
+        draftPreservedForeignTierRawValue = nil
+    }
+    @Published var draftMethod: PingMethod = .https {
+        didSet {
+            if draftMethod != oldValue {
+                draftPreservedForeignMethodRawValue = nil
+                draftPreservedForeignPortWasNil = false
+            }
+        }
+    }
+    @Published var draftPort: Int = Int(PingMethod.https.defaultPort ?? 0) {
+        didSet {
+            if draftPort != oldValue {
+                draftPreservedForeignPortWasNil = false
+            }
+        }
+    }
+    var draftPreservedForeignMethodRawValue: String?
+    var draftPreservedForeignPortWasNil = false
+    var draftPreservedForeignTierRawValue: String?
+    var draftPreservedForeignNotificationsRawValue: String?
     @Published var draftIntervalMilliseconds: Double = 2_000
     @Published var draftTimeoutMilliseconds: Double = 2_000
     @Published var draftDegradedThresholdMilliseconds: Double = LatencyThresholds.defaults.degradedMilliseconds
     @Published var draftDownAfterFailures: Int = LatencyThresholds.defaults.downAfterFailures
     @Published var draftIsEnabled = true
-    @Published var draftNotificationPolicy: HostNotificationPolicy = .inherit
+    @Published var draftNotificationPolicy: HostNotificationPolicy = .inherit {
+        didSet {
+            if draftNotificationPolicy != oldValue {
+                draftPreservedForeignNotificationsRawValue = nil
+            }
+        }
+    }
+
+    func applyDraftNotificationPolicy(_ policy: HostNotificationPolicy) {
+        // An explicit picker selection replaces a preserved foreign raw
+        // policy even when the coerced fallback (Inherit) value is unchanged.
+        draftNotificationPolicy = policy
+        draftPreservedForeignNotificationsRawValue = nil
+    }
     @Published var draftDisplayColor: HostDisplayColor?
     @Published var draftTestResultText: String?
     @Published private(set) var isTestingDraftHost = false
     @Published var editingHostID: UUID?
     @Published var isCreatingHost = false
+    /// Set only for a detected default-gateway draft; local-network probing is
+    /// enabled when that draft is actually saved, not when merely shown.
     var pendingDraftEnablesLocalNetworkProbes = false
     // Endpoint values last loaded or applied by a detector for this draft.
     // Intentional edits must not become detector-owned on a later match.
@@ -287,6 +476,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     private let hostTester: HostTester
     let gatewayEndpointResolver: DefaultGatewayEndpointResolver
     let gatewayDetector = DefaultGatewayDetector()
+    private let gatewayDetectionOverride: (@Sendable () async -> HostConfig?)?
+    private let gatewayResolutionOverride: (@Sendable (String) async -> HostConfig?)?
     let starlinkDetector = StarlinkDishDetector()
     private let notificationDispatcher: MacNotificationDispatcher
     private let notificationDeliveryObserver: (@Sendable () -> Void)?
@@ -329,8 +520,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     private let cloudSyncDefaults: UserDefaults
     private let acceptedHostReconciliationGate: @Sendable () async -> Void
     private let cloudHostUploadObserver: @Sendable ([HostConfig]) -> Void
-    private var lastCloudSyncHostIDs: Set<UUID> = []
-    private var lastCloudSyncHostsByID: [UUID: HostConfig] = [:]
+    private var cloudHostSyncCache: CloudHostSyncCache
     var historySurfaceStore: (any PingHistoryStore)?
     var historySurfaceLoader: any MacHistorySurfaceLoading
     private var lastObservedGateway: String?
@@ -349,6 +539,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         historyDatabaseURL: URL? = nil,
         acceptedHostReconciliationGate: @escaping @Sendable () async -> Void = {},
         cloudHostUploadObserver: @escaping @Sendable ([HostConfig]) -> Void = { _ in },
+        gatewayDetectionOverride: (@Sendable () async -> HostConfig?)? = nil,
+        gatewayResolutionOverride: (@Sendable (String) async -> HostConfig?)? = nil,
         notificationDispatcher: MacNotificationDispatcher? = nil,
         notificationDeliveryObserver: (@Sendable () -> Void)? = nil
     ) {
@@ -443,6 +635,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         self.hostConfigPersistence = hostConfigPersistence
         self.hostTester = HostTester(probeFactory: probeFactory)
         self.gatewayEndpointResolver = DefaultGatewayEndpointResolver(probeFactory: probeFactory)
+        self.gatewayDetectionOverride = gatewayDetectionOverride
+        self.gatewayResolutionOverride = gatewayResolutionOverride
         self.notificationRules = notificationRules
         self.enabledNetworkStatusAlerts = UITestingEnvironment.defaults.enabledNetworkStatusAlerts
         self.overlayVisible = UITestingEnvironment.defaults.overlayVisible
@@ -462,11 +656,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
         self.widgetsEnabled = widgetsEnabled
         self.isCloudSyncEnabled = PingScopeCloudSyncPreference.isEnabled(in: cloudSyncDefaults)
-        self.lastCloudSyncHostIDs = Set(loadedHosts.hosts.map(\.id))
         // Loaded hosts are an observation baseline, not a new local edit.
         // On enable, the service fetches remote state before publishing its
         // reconciled initial snapshot and recovering unacknowledged versions.
-        self.lastCloudSyncHostsByID = Dictionary(uniqueKeysWithValues: loadedHosts.hosts.map { ($0.id, $0) })
+        self.cloudHostSyncCache = CloudHostSyncCache(loadedHosts: loadedHosts.hosts)
         self.overlayFrame = UITestingEnvironment.defaults.overlayFrame ?? NSRect(x: 80, y: 620, width: 240, height: 96)
         // The property defaults are factory hosts; the loaded configuration
         // must be installed before anything reads configuredHosts (Settings
@@ -480,7 +673,12 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             // Pre-opt-in installs may already have a snapshot in the shared
             // container; the migration must remove it, not just flip the flag.
             // Later publishes wait for this purge before saving.
+            // Chain it into the publish queue so a widget save enabled while
+            // the purge is in flight waits for the delete instead of being
+            // erased by it.
+            let previousPublishTask = widgetSnapshotPublishTask
             widgetSnapshotPublishTask = Task {
+                await previousPublishTask?.value
                 await WidgetSnapshotStore().delete()
                 WidgetCenter.shared.reloadAllTimelines()
             }
@@ -623,7 +821,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     var draftHost: HostConfig {
-        HostConfig(
+        let host = HostConfig(
             id: draftHostID,
             displayName: draftHostName,
             address: draftHostAddress,
@@ -640,6 +838,15 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             notifications: draftNotificationPolicy,
             displayColor: draftDisplayColor
         )
+        var preserved = host.preservingForeignRawValues(
+            methodRawValue: draftPreservedForeignMethodRawValue,
+            tierRawValue: draftPreservedForeignTierRawValue,
+            notificationsRawValue: draftPreservedForeignNotificationsRawValue
+        )
+        if draftPreservedForeignPortWasNil {
+            preserved.port = nil
+        }
+        return preserved
     }
 
     func start() {
@@ -884,6 +1091,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         draftHostName = ""
         draftHostAddress = ""
         draftNetworkTier = nil
+        draftPreservedForeignMethodRawValue = nil
+        draftPreservedForeignPortWasNil = false
+        draftPreservedForeignTierRawValue = nil
+        draftPreservedForeignNotificationsRawValue = nil
         draftMethod = .https
         draftPort = Int(PingMethod.https.defaultPort ?? 0)
         draftIntervalMilliseconds = 2_000
@@ -908,6 +1119,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     func applyDraftMethod(_ method: PingMethod) {
         invalidateDraftTest()
+        draftPreservedForeignMethodRawValue = nil
+        draftPreservedForeignPortWasNil = false
         draftMethod = method
         draftPort = Int(method.defaultPort ?? 0)
     }
@@ -943,7 +1156,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                     // Host showed a bare "Failed: No response" even though the
                     // server answered. Transport failures keep their mapping.
                     let detail: String
-                    if result.failureReason == .unknown,
+                    let showsNote = result.failureReason == .unknown
+                        || result.failureReason == .httpError
+                        || result.failureReason == .nonHTTPResponse
+                    if showsNote,
                        let note = result.metadata.note,
                        !note.isEmpty {
                         detail = note
@@ -969,6 +1185,12 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func resetToDefaults() {
+        // Reset replaces the host list: a draft editing an existing host would
+        // otherwise stay open and Save would recreate the removed host under
+        // its old ID. Keep an unsaved new-host draft (editingHostID == nil).
+        if editingHostID != nil {
+            clearDraftHost()
+        }
         notificationRules = NotificationRuleSet()
         enabledNetworkStatusAlerts = NetworkConnectivityStatus.defaultAlertStatuses
         performUserHostMutation { runtime in
@@ -1001,7 +1223,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             // One prompt at launch when alerts are enabled but permission was
             // never determined — delivery itself is check-only, so without
             // this fresh installs would silently never notify.
-            if state == .notDetermined, self?.notificationRules.isEnabled == true {
+            if state == .notDetermined,
+               self?.notificationRules.isEnabled == true,
+               !UITestingEnvironment.isActive {
                 self?.requestNotificationPermission()
             }
         }
@@ -1122,10 +1346,21 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     func addDefaultGatewayHost() {
         gatewayDetectionText = "Detecting..."
-        Task { [gatewayDetector, gatewayEndpointResolver] in
-            let host = await gatewayDetector.detect()
+        let detectionOverride = gatewayDetectionOverride
+        let resolutionOverride = gatewayResolutionOverride
+        Task { [gatewayDetector, gatewayEndpointResolver, detectionOverride, resolutionOverride] in
+            let host: HostConfig?
+            if let detectionOverride {
+                host = await detectionOverride()
+            } else {
+                host = await gatewayDetector.detect()
+            }
             let resolvedHost = if let host {
-                await gatewayEndpointResolver.resolve(address: host.address)
+                if let resolutionOverride {
+                    await resolutionOverride(host.address)
+                } else {
+                    await gatewayEndpointResolver.resolve(address: host.address)
+                }
             } else {
                 Optional<HostConfig>.none
             }
@@ -1161,12 +1396,13 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // editor opened — "<address> detected" alone reads like the
         // action succeeded.
         if (self.editingHostID == nil && !self.isCreatingHost)
-            || self.editingHostID == gatewayHost.id {
-            if let existingHost, editingHostID == existingHost.id {
+            || self.editingHostID == gatewayHost.id
+            || pendingDetectedGatewayDraftBaseline?.id == gatewayHost.id {
+            if let existingHost, draftHostID == existingHost.id {
                 updateDetectedHostDraftEndpoint(from: gatewayHost, replacing: existingHost)
                 pendingDraftEnablesLocalNetworkProbes = true
             } else {
-                self.loadDraft(from: gatewayHost, enablesLocalNetworkProbesOnSave: true)
+                self.loadDraft(from: gatewayHost, isNew: existingHost == nil, enablesLocalNetworkProbesOnSave: true)
             }
             self.gatewayDetectionText = "\(gatewayHost.address) detected — review and save the host"
         } else {
@@ -1350,26 +1586,20 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         guard let cloudSyncService else { return }
         let persistedHosts = persistedState.hosts
         let hostsByID = Dictionary(uniqueKeysWithValues: persistedHosts.map { ($0.id, $0) })
-        let currentIDs = Set(persistedHosts.map(\.id))
-        guard hostsByID != lastCloudSyncHostsByID || currentIDs != lastCloudSyncHostIDs else { return }
-        let deletedIDs = lastCloudSyncHostIDs.subtracting(currentIDs)
+        let now = Date()
+        guard cloudHostSyncCache.needsUpload(hostsByID: hostsByID, now: now) else { return }
+        // Capture edit time/token at queue time; a retry of unchanged failed
+        // state reuses the original metadata so a stale retry cannot beat a
+        // newer remote edit. A new edit gets fresh metadata.
+        let queued = cloudHostSyncCache.prepareUpload(hosts: persistedHosts, now: now)
+        let uploadModifiedAt = queued.modifiedAt
+        let uploadSnapshotOrder = queued.orderToken
+        let uploadSnapshot = queued.snapshot
+        let deletedIDs = uploadSnapshot.deletedIDs
         cloudHostUploadObserver(persistedHosts)
-        // Advance caches synchronously at queue time (the dedupe guard must
-        // compare against the latest QUEUED state, or a revert-to-original
-        // edit landing while an upload is pending would be swallowed).
-        // A lost upload is recovered on next enable from the service's
-        // persisted versions after its startup fetch. Observing loaded hosts
-        // must not manufacture a fresh edit before that reconciliation.
-        lastCloudSyncHostIDs = currentIDs
-        lastCloudSyncHostsByID = hostsByID
         // Chained serially: concurrent persist tasks completing out of
         // order could otherwise upload stale snapshots last.
         let previousUploadTask = cloudHostUploadTask
-        // Capture the edit time at queue time, not resume time: a queued
-        // upload must not mint a fresh timestamp that beats a remote edit
-        // accepted while it waited (the registry also guards on this).
-        let uploadModifiedAt = Date()
-        let uploadSnapshotOrder = CloudSyncHostSnapshotOrder()
         let previousReservationTask = cloudHostReservationTask
         let reservation = Task { @MainActor in
             // Separate actor hops are not FIFO; preserve local save order
@@ -1401,14 +1631,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 modifiedAt: uploadModifiedAt,
                 snapshotOrder: uploadSnapshotOrder
             )
-            if !uploaded,
-               lastCloudSyncHostIDs == currentIDs,
-               lastCloudSyncHostsByID == hostsByID {
-                // An earlier queued state may also have failed. Invalidate
-                // deduplication instead of restoring an unconfirmed state.
-                // Keep IDs so subsequent removals still queue tombstones.
-                lastCloudSyncHostsByID.removeAll()
-            }
+            cloudHostSyncCache.recordUploadFinished(uploadSnapshot, uploaded: uploaded, now: Date())
             for id in deletedIDs { await cloudSyncService.deleteHost(id: id, snapshotOrder: uploadSnapshotOrder) }
         }
     }
@@ -1458,8 +1681,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             )
 
             hostConfigPersistence.commitAcceptedHostState(resolvedState)
-            lastCloudSyncHostIDs = Set(acceptedHosts.map(\.id))
-            lastCloudSyncHostsByID = Dictionary(uniqueKeysWithValues: acceptedHosts.map { ($0.id, $0) })
+            cloudHostSyncCache.recordAccepted(hosts: acceptedHosts)
             processRuntimeSnapshot(acceptedSnapshot)
         }
     }

@@ -96,6 +96,9 @@ public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {
     /// The loader found more than `range.queryLimit` samples: the window is truncated to the
     /// newest samples and will never "finish collecting" the full range.
     public let isTruncated: Bool
+    /// Count of samples loaded for the original window; preserved across
+    /// derived presentations (e.g. network filtering) for the banner.
+    public let loadedSampleCount: Int
 
     public init(
         hostID: UUID,
@@ -105,7 +108,8 @@ public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {
         samples: [PingResult],
         chartReduction: HistoryChartReduction,
         isCollecting: Bool,
-        isTruncated: Bool = false
+        isTruncated: Bool = false,
+        loadedSampleCount: Int? = nil
     ) {
         self.hostID = hostID
         self.range = range
@@ -115,6 +119,7 @@ public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {
         self.chartReduction = chartReduction
         self.isCollecting = isCollecting
         self.isTruncated = isTruncated
+        self.loadedSampleCount = loadedSampleCount ?? samples.count
     }
 }
 
@@ -136,11 +141,13 @@ public actor PingScopeIOSHistoryLoader {
         requestedHostID = hostID
         requestedRange = range
         let cutoff = range.cutoff(endingAt: now)
-
+        let queryLimit = range.queryLimit
+        // Request one extra sample so "truncated" means an older sample
+        // actually exists, not merely that the window filled exactly.
         let loadedSamples = await store.latestSamples(
             hostID: hostID,
             since: cutoff,
-            limit: range.queryLimit + 1
+            limit: queryLimit + 1
         )
 
         guard requestGeneration == generation,
@@ -149,8 +156,9 @@ public actor PingScopeIOSHistoryLoader {
             return nil
         }
 
-        let samples = Array(stableChronologicalSamples(loadedSamples).suffix(range.queryLimit))
-        let isTruncated = loadedSamples.count > range.queryLimit
+        let sortedSamples = stableChronologicalSamples(loadedSamples)
+        let isTruncated = sortedSamples.count > queryLimit
+        let samples = isTruncated ? Array(sortedSamples.suffix(queryLimit)) : sortedSamples
         let isCollecting: Bool
         if samples.isEmpty {
             isCollecting = false
@@ -293,6 +301,10 @@ public struct HistoryChartPoint: Equatable, Sendable {
 public struct HistoryChartBucket: Equatable, Sendable {
     public let startDate: Date
     public let endDate: Date
+    /// Largest timestamp gap between consecutive samples inside this bucket
+    /// (0 for a single-sample bucket). A long bucket span from a slower probe
+    /// cadence is not a pause; only an actual internal gap breaks the line.
+    public let maximumInternalGap: TimeInterval
     public let timestamp: Date
     public let minimum: HistoryChartPoint?
     public let average: HistoryChartPoint?
@@ -347,9 +359,13 @@ public struct HistoryChartReduction: Equatable, Sendable {
                 latencyMilliseconds: validSuccesses.reduce(0) { $0 + $1.latency } / Double(validSuccesses.count)
             )
             let failures = members.filter { !$0.isSuccess }
+            let maximumInternalGap = zip(members, members.dropFirst())
+                .map { $1.timestamp.timeIntervalSince($0.timestamp) }
+                .max() ?? 0
             return HistoryChartBucket(
                 startDate: members[0].timestamp,
                 endDate: members[members.count - 1].timestamp,
+                maximumInternalGap: maximumInternalGap,
                 timestamp: timestamp,
                 minimum: minimum,
                 average: average,
@@ -445,13 +461,18 @@ public struct PingScopeIOSHistoryGraphPresentation: Equatable, Sendable {
     /// mirrors sessionization: max(120s, 3× median bucket interval).
     private static func gapThreshold(buckets: [HistoryChartBucket]) -> TimeInterval {
         let stamps = buckets.map(\.timestamp)
-        guard stamps.count > 2 else { return 120 }
+        guard stamps.count > 2 else {
+            // Sessionization falls back to a 60s nominal interval (180s
+            // boundary) when fewer than three timestamps exist; match it so a
+            // two-bucket 150s cadence is not split as a pause.
+            return stamps.count == 2 ? 3 * 60 : 120
+        }
         let intervals = zip(stamps, stamps.dropFirst())
             .map { $1.timeIntervalSince($0) }
             .filter { $0 > 0 }
             .sorted()
         guard !intervals.isEmpty else { return 120 }
-        return max(120, 3 * intervals[intervals.count / 2])
+        return max(120, 3 * intervals[(intervals.count - 1) / 2])
     }
 
     private static func segments<Value>(
@@ -463,11 +484,27 @@ public struct PingScopeIOSHistoryGraphPresentation: Equatable, Sendable {
         var current: [Value] = []
         var previousEndDate: Date?
         for (value, bucket) in zip(values, buckets) {
+            let bucketContainsGap = bucket.maximumInternalGap > gapThreshold
             if let previousEndDate,
                bucket.startDate.timeIntervalSince(previousEndDate) > gapThreshold,
                !current.isEmpty {
                 result.append(current)
                 current = []
+            }
+            if bucketContainsGap {
+                // A pause inside a downsampled bucket (e.g. 1000 samples in
+                // 500 buckets) must break the line too. End the running
+                // segment before it, keep the bucket's own value as a
+                // standalone point, and start fresh after it.
+                if !current.isEmpty {
+                    result.append(current)
+                    current = []
+                }
+                if let value {
+                    result.append([value])
+                }
+                previousEndDate = bucket.endDate
+                continue
             }
             if let value {
                 current.append(value)
@@ -539,6 +576,7 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
     public let weeklyDigest: HistoryWeeklyDigest?
     public let collectingText: String?
     public let isTruncated: Bool
+    public let loadedSampleCount: Int
     /// Raw collecting flag from the load result, preserved across derived
     /// presentations (network selection) so truncation is not conflated
     /// with active collection.
@@ -564,6 +602,7 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
             self.weeklyDigest = nil
             self.collectingText = nil
             self.isTruncated = false
+            self.loadedSampleCount = 0
             self.isCollecting = false
             self.emptyState = Self.monitoringFirstEmptyState
             return
@@ -592,13 +631,19 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
         // presented as a 7-day digest would mislabel the window.
         self.weeklyDigest = weeklyDigest
         self.isTruncated = loadResult.isTruncated
+        self.loadedSampleCount = loadResult.loadedSampleCount
         self.isCollecting = loadResult.isCollecting
         self.collectingText = loadResult.isTruncated
-            ? "Showing newest \(loadResult.samples.count) samples; earlier data in this window is not loaded"
+            ? Self.truncatedText(sampleCount: loadResult.loadedSampleCount)
             : (loadResult.isCollecting
                 ? "Collecting data for the full \(loadResult.range.rawValue) window"
                 : nil)
         self.emptyState = loadResult.samples.isEmpty ? Self.monitoringFirstEmptyState : nil
+    }
+
+    /// Shared truncation banner text for both macOS and iOS History views.
+    public static func truncatedText(sampleCount: Int) -> String {
+        "Showing newest \(sampleCount) samples; earlier data in this window is not loaded"
     }
 
     public func applyingNetworkSelection(
@@ -621,7 +666,8 @@ public struct PingScopeIOSHistoryPresentation: Equatable, Sendable {
                 samples: selectedSamples,
                 chartReduction: reduction,
                 isCollecting: isCollecting,
-                isTruncated: isTruncated
+                isTruncated: isTruncated,
+                loadedSampleCount: loadedSampleCount
             ),
             host: nil,
             weeklyDigest: weeklyDigest,
@@ -705,41 +751,59 @@ private func boundedSamples(_ samples: [PingResult], limit: Int) -> [PingResult]
 func minMaxBoundedSamples(_ samples: [PingResult], limit: Int) -> [PingResult] {
     guard limit > 0 else { return [] }
     guard samples.count > limit else { return samples }
+    let first = samples[0]
+    let last = samples[samples.count - 1]
     guard limit > 2 else {
-        return limit == 1 ? [samples[0]] : [samples[0], samples[samples.count - 1]]
+        return limit == 1 ? [first] : [first, last]
     }
+    // Reserve the endpoints so the sparkline always reaches the latest sample
+    // (and keeps the first), allocating the remaining slots to the buckets.
     let interiorLimit = limit - 2
-    let interiorCount = samples.count - 2
-    // Three picks per bucket (failure representative + latency min/max).
-    // Tiny limits prioritize a failure and then a latency spike.
-    let bucketCount = max(1, interiorLimit / 3)
-    let picksPerBucket = min(3, interiorLimit)
-    var result: [PingResult] = [samples[0]]
-    result.reserveCapacity(limit)
-    for bucketIndex in 0..<bucketCount {
-        let lower = 1 + bucketIndex * interiorCount / bucketCount
-        let upper = 1 + (bucketIndex + 1) * interiorCount / bucketCount
-        guard lower < upper else { continue }
-        let slice = samples[lower..<upper]
-        var picks: [PingResult] = []
-        var pickedIDs = Set<UUID>()
-        func addPick(_ sample: PingResult) {
-            guard picks.count < picksPerBucket, pickedIDs.insert(sample.id).inserted else { return }
-            picks.append(sample)
+    let interior = samples.dropFirst().dropLast()
+    func collect(bucketCount: Int) -> [PingResult] {
+        var result: [PingResult] = []
+        result.reserveCapacity(interiorLimit)
+        for bucketIndex in 0..<bucketCount {
+            let lower = bucketIndex * interior.count / bucketCount
+            let upper = (bucketIndex + 1) * interior.count / bucketCount
+            guard lower < upper else { continue }
+            let slice = interior[(lower + interior.startIndex)..<(upper + interior.startIndex)]
+            var picks: [PingResult] = []
+            var pickedIDs = Set<UUID>()
+            func addPick(_ sample: PingResult) {
+                guard picks.count < interiorLimit, pickedIDs.insert(sample.id).inserted else { return }
+                picks.append(sample)
+            }
+            if let failure = slice.first(where: { !$0.isSuccess }) {
+                addPick(failure)
+            }
+            let successes = slice.filter { $0.isSuccess && $0.latency != nil }
+            // Tiny limits prioritize a failure and then a latency spike.
+            if let maxSample = successes.max(by: { ($0.latency?.milliseconds ?? -.infinity) < ($1.latency?.milliseconds ?? -.infinity) }) {
+                addPick(maxSample)
+            }
+            if let minSample = successes.min(by: { ($0.latency?.milliseconds ?? .infinity) < ($1.latency?.milliseconds ?? .infinity) }) {
+                addPick(minSample)
+            }
+            picks.sort { $0.timestamp < $1.timestamp }
+            result.append(contentsOf: picks)
         }
-        if let failure = slice.first(where: { !$0.isSuccess }) {
-            addPick(failure)
-        }
-        let successes = slice.filter { $0.isSuccess && $0.latency != nil }
-        if let maxSample = successes.max(by: { ($0.latency?.milliseconds ?? -.infinity) < ($1.latency?.milliseconds ?? -.infinity) }) {
-            addPick(maxSample)
-        }
-        if let minSample = successes.min(by: { ($0.latency?.milliseconds ?? .infinity) < ($1.latency?.milliseconds ?? .infinity) }) {
-            addPick(minSample)
-        }
-        picks.sort { $0.timestamp < $1.timestamp }
-        result.append(contentsOf: picks)
+        return result
     }
-    result.append(samples[samples.count - 1])
-    return result
+
+    // The usual all-success bucket contributes two picks (min+max), so size
+    // buckets for two to keep the requested resolution. A mixed failure bucket
+    // can add a third pick; scale the bucket count proportionally (not by the
+    // raw excess, which collapses to one bucket) until the interior fits.
+    var bucketCount = max(1, min(interior.count, interiorLimit / 2))
+    var result = collect(bucketCount: bucketCount)
+    while result.count > interiorLimit, bucketCount > 1 {
+        let scaled = max(1, bucketCount * interiorLimit / max(1, result.count))
+        bucketCount = min(bucketCount - 1, scaled)
+        result = collect(bucketCount: bucketCount)
+    }
+    if result.count > interiorLimit {
+        result = Array(result.prefix(interiorLimit))
+    }
+    return [first] + result + [last]
 }

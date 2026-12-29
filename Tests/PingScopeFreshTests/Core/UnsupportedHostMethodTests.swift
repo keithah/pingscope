@@ -15,7 +15,8 @@ final class UnsupportedHostMethodTests: XCTestCase {
         let measuredHostIDs = await probe.measuredHostIDs
 
         XCTAssertFalse(foreignResult.isSuccess)
-        XCTAssertEqual(foreignResult.failureReason, .unknown)
+        XCTAssertEqual(foreignResult.failureReason, .unsupportedMethod)
+        XCTAssertEqual(foreignResult.methodRawValue, foreign.probeConfigurationMethodKey)
         XCTAssertEqual(foreignResult.hostID, foreign.id)
         XCTAssertEqual(foreignResult.address, foreign.address)
         XCTAssertTrue(supportedResult.isSuccess)
@@ -34,7 +35,8 @@ final class UnsupportedHostMethodTests: XCTestCase {
         let measuredHostIDs = await wrapped.measuredHostIDs
 
         XCTAssertFalse(foreignResult.isSuccess)
-        XCTAssertEqual(foreignResult.failureReason, .unknown)
+        XCTAssertEqual(foreignResult.failureReason, .unsupportedMethod)
+        XCTAssertEqual(foreignResult.methodRawValue, foreign.probeConfigurationMethodKey)
         XCTAssertTrue(supportedResult.isSuccess)
         XCTAssertEqual(measuredHostIDs, [supported.id])
     }

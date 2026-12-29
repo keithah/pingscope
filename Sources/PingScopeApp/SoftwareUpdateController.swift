@@ -21,7 +21,9 @@ final class SoftwareUpdateController: ObservableObject {
     #if canImport(Sparkle) && !APPSTORE
     private let updaterController: SPUStandardUpdaterController?
     private var automaticallyChecksObservation: NSKeyValueObservation?
+    private var canCheckForUpdatesObservation: NSKeyValueObservation?
     #endif
+    private var transientClearTask: Task<Void, Never>?
 
     init(bundle: Bundle = .main) {
         feedURL = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
@@ -49,7 +51,15 @@ final class SoftwareUpdateController: ObservableObject {
                 options: [.new]
             ) { [weak self] _, _ in
                 Task { @MainActor [weak self] in
-                    self?.transientStatusMessage = nil
+                    self?.objectWillChange.send()
+                }
+            }
+            canCheckForUpdatesObservation = updaterController.updater.observe(
+                \.canCheckForUpdates,
+                options: [.new]
+            ) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.objectWillChange.send()
                 }
             }
         } else {
@@ -86,43 +96,72 @@ final class SoftwareUpdateController: ObservableObject {
 
     var canCheckForUpdates: Bool {
         #if canImport(Sparkle) && !APPSTORE
-        updaterController != nil
+        updaterController?.updater.canCheckForUpdates ?? false
         #else
         false
         #endif
     }
 
     func checkForUpdates() {
-        lastCheckRequestedAt = Date()
         #if canImport(Sparkle) && !APPSTORE
         guard let updaterController else {
-            transientStatusMessage = "Software update feed is not configured for this build."
+            lastCheckRequestedAt = Date()
+            setTransientStatusMessage("Software update feed is not configured for this build.")
             return
         }
-        transientStatusMessage = "Update check requested."
+        guard updaterController.updater.canCheckForUpdates else {
+            setTransientStatusMessage("An update check or download is already in progress.")
+            return
+        }
+        lastCheckRequestedAt = Date()
+        setTransientStatusMessage("Update check requested.")
         updaterController.checkForUpdates(nil)
         #elseif APPSTORE
+        lastCheckRequestedAt = Date()
         return
         #else
-        transientStatusMessage = "Update checks are unavailable in this build."
+        lastCheckRequestedAt = Date()
+        setTransientStatusMessage("Update checks are unavailable in this build.")
         #endif
     }
 
-    private static func isConfigured(feedURL: String?, publicKey: String?) -> Bool {
+    private func setTransientStatusMessage(_ message: String) {
+        transientStatusMessage = message
+        // Feedback is transient: when the automatic-check setting does not
+        // change, clear it after a short timeout so the live configuration
+        // status returns instead of being hidden for the rest of the session.
+        transientClearTask?.cancel()
+        transientClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.clearTransientStatusMessage(onlyIf: message)
+        }
+    }
+
+    private func clearTransientStatusMessage(onlyIf expected: String? = nil) {
+        if let expected, transientStatusMessage != expected { return }
+        transientClearTask?.cancel()
+        transientClearTask = nil
+        transientStatusMessage = nil
+    }
+
+    nonisolated static func isConfigured(feedURL: String?, publicKey: String?) -> Bool {
         guard
             let feedURL,
             let components = URLComponents(string: feedURL),
-            components.scheme == "https",
+            components.scheme?.lowercased() == "https",
             let host = components.host, !host.isEmpty,
-            !host.contains("example.com"),
+            let publicKey = publicKey,
             publicKeyIsConfigured(publicKey)
         else {
             return false
         }
-        return true
+        let lowerHost = host.lowercased()
+        let isPlaceholderExampleHost = lowerHost == "example.com" || lowerHost.hasSuffix(".example.com")
+        return !isPlaceholderExampleHost
     }
 
-    private static func publicKeyIsConfigured(_ publicKey: String?) -> Bool {
+    nonisolated static func publicKeyIsConfigured(_ publicKey: String?) -> Bool {
         guard let publicKey, !publicKey.isEmpty, !publicKey.contains("REPLACE_WITH") else { return false }
         // Ed25519 public keys are 32 raw bytes once Base64-decoded; anything
         // else can never verify an update signature (fail-closed, but noisy).

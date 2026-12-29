@@ -11,6 +11,21 @@ public enum PingScopeIOSRunControlAction: Equatable, Sendable {
         guard let duration else { return .stop }
         return .start(duration)
     }
+
+    /// Maps a tap on a Run control segment. A repeated tap on an active
+    /// non-Stop segment is a no-op, while Stop must always be deliverable
+    /// even when it is already the selected segment (e.g. an ended/pending
+    /// zero-host session) so the picker can still cancel it.
+    public static func action(
+        selecting duration: MonitorSessionDuration?,
+        currentSessionEnded: Bool,
+        currentDuration: MonitorSessionDuration?
+    ) -> PingScopeIOSRunControlAction? {
+        if !currentSessionEnded, duration != nil, duration == currentDuration {
+            return nil
+        }
+        return selectionChanged(to: duration)
+    }
 }
 
 public struct PingScopeIOSFocusedSurfaceColors: Equatable, Sendable {
@@ -1129,24 +1144,55 @@ public struct PingScopeIOSRootView: View {
     }
 
     private var runControl: some View {
-        Picker("Run", selection: Binding(
-            get: { session?.phase() == .ended ? nil : session?.duration },
-            set: { duration in
-                switch PingScopeIOSRunControlAction.selectionChanged(to: duration) {
-                case .start(let duration):
-                    onStart(duration)
-                case .stop:
-                    onStop()
-                }
-            }
-        )) {
-            Text("Live").tag(Optional(MonitorSessionDuration.continuous))
-            Text("30s").tag(Optional(MonitorSessionDuration.thirtySeconds))
-            Text("1m").tag(Optional(MonitorSessionDuration.oneMinute))
-            Text("Stop").tag(Optional<MonitorSessionDuration>.none)
+        let selectedDuration = session?.phase() == .ended ? nil : session?.duration
+        return HStack(spacing: 4) {
+            runControlSegment(label: Text("Live").tag(Optional(MonitorSessionDuration.continuous)), duration: .continuous, selectedDuration: selectedDuration)
+            runControlSegment(label: Text("30s"), duration: .thirtySeconds, selectedDuration: selectedDuration)
+            runControlSegment(label: Text("1m"), duration: .oneMinute, selectedDuration: selectedDuration)
+            runControlSegment(label: Text("Stop"), duration: nil, selectedDuration: selectedDuration)
         }
-        .pickerStyle(.segmented)
+        .padding(3)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 9))
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Run duration")
+    }
+
+    private func runControlSegment<Label: View>(
+        label: Label,
+        duration: MonitorSessionDuration?,
+        selectedDuration: MonitorSessionDuration?
+    ) -> some View {
+        let isSelected = selectedDuration == duration
+        let title = duration?.displayName ?? "Stop"
+        return Button {
+            // Evaluate expiry at tap time: a finite session can end between
+            // the body render and the user's tap.
+            guard let action = PingScopeIOSRunControlAction.action(
+                selecting: duration,
+                currentSessionEnded: session?.phase() == .ended,
+                currentDuration: session?.duration
+            ) else { return }
+            switch action {
+            case .start(let duration):
+                onStart(duration)
+            case .stop:
+                onStop()
+            }
+        } label: {
+            label
+                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.18) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func otherHostsCard(
