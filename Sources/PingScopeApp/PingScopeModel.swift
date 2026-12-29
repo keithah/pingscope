@@ -468,14 +468,16 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     var selectedRangeState: MenuBarState {
-        if let visibleSampleState {
+        if selectedRange != .live, let visibleSampleState {
             return visibleSampleState
         }
-        return presenter.rangeStatusState(for: primaryHost, health: snapshot.primaryHealth, range: selectedRange)
+        return presenter.rangeStatusState(
+            for: primaryHost, health: snapshot.primaryHealth, range: selectedRange, series: snapshot.primarySeries
+        )
     }
 
     var selectedRangeStatusLabel: String {
-        if let visibleSampleStatusLabel {
+        if selectedRange != .live, let visibleSampleStatusLabel {
             return visibleSampleStatusLabel
         }
         return presenter.rangeStatusLabel(for: snapshot.primaryHealth, range: selectedRange)
@@ -978,6 +980,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func refreshVisibleHistoryIfNeeded() {
+        guard selectedRange != .live else { return }
         guard let hostID = primaryHost?.id else {
             recomputeDisplayPresentation(visibleHistorySamples: [])
             lastHistoryKey = nil
@@ -991,7 +994,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func refreshVisibleHistory() {
-        guard let hostID = primaryHost?.id else {
+        historyTask?.cancel()
+        guard selectedRange != .live, let hostID = primaryHost?.id else {
             recomputeDisplayPresentation(visibleHistorySamples: [])
             lastHistoryKey = nil
             return
@@ -1001,7 +1005,6 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         let key = historyCacheKey(hostID: hostID, range: range)
         lastHistoryKey = key
         recomputeDisplayPresentation(visibleHistorySamples: [])
-        historyTask?.cancel()
         historyTask = Task { [runtime] in
             let samples = await runtime.historySamples(
                 hostID: hostID,
