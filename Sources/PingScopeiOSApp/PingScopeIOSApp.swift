@@ -832,7 +832,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
               historyRange == selection.range else {
             return
         }
-        historyPresentationState = .loading(selection: selection)
+        // Keep the existing chart or map visible during a same-range refresh.
+        if historyPresentationState.selection != selection {
+            historyPresentationState = .loading(selection: selection)
+        }
         await refreshRangedHistory(selection: selection, now: Date())
     }
 
@@ -2328,8 +2331,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 thresholds: thresholds
             )
         }.value
+        // Changing the map lens can supersede a load for the same host and range.
         // Host or range may change while the detached presentation work runs.
-        guard snapshot.host.id == selection.hostID,
+        guard !Task.isCancelled, snapshot.host.id == selection.hostID,
               historyRange == selection.range else { return }
         historyPresentationState = .loaded(selection: selection, presentation: presentation)
     }

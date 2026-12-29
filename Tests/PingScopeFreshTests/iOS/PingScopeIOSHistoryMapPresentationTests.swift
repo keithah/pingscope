@@ -5,6 +5,25 @@ import XCTest
 @testable import PingScopeiOS
 
 final class PingScopeIOSHistoryMapPresentationTests: XCTestCase {
+    func testVisibleMapReloadsOnLensChangeAndFirstTaggedReadingButNotEachProbe() {
+        let selection = PingScopeIOSHistorySelection(hostID: Self.hostID, range: .h24)
+        func refresh(_ lens: HistoryLens, _ mode: HistoryMapLens, _ samples: [PingResult]) -> HistoryRefreshID {
+            HistoryRefreshID(selection: selection, lens: lens, mapLens: mode, recent: samples)
+        }
+        let first = locatedSuccess(id: 1, at: 1, latency: 20, latitude: 37, longitude: -122)
+        let next = locatedSuccess(id: 2, at: 2, latency: 30, latitude: 38, longitude: -121)
+        var otherHost = first
+        otherHost.hostID = UUID()
+        var untagged = next
+        untagged.location = nil
+        XCTAssertEqual(refresh(.chart, .pins, []), refresh(.chart, .heat, [first]))
+        XCTAssertNotEqual(refresh(.chart, .pins, []), refresh(.map, .pins, []))
+        XCTAssertNotEqual(refresh(.map, .pins, []), refresh(.map, .heat, []))
+        XCTAssertEqual(refresh(.map, .heat, []), refresh(.map, .heat, [otherHost, untagged]))
+        XCTAssertNotEqual(refresh(.map, .heat, []), refresh(.map, .heat, [first]))
+        XCTAssertEqual(refresh(.map, .heat, [first]), refresh(.map, .heat, [first, next]))
+    }
+
     func testHistoryLensPersistenceDefaultsToChartRoundTripsAndRejectsInvalidValues() throws {
         try withDefaults { defaults in
 

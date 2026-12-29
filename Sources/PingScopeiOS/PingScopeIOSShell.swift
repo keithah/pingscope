@@ -3,6 +3,22 @@ import PingScopeCore
 import PingScopeHistoryKit
 import SwiftUI
 
+/// Revisit a visible map when its first tagged reading reaches recent history.
+/// Ordinary probe results should not trigger another full-range history query.
+struct HistoryRefreshID: Equatable {
+    let selection: PingScopeIOSHistorySelection
+    let mapLens: HistoryMapLens?
+    let hasLocatedSamples: Bool
+
+    init(selection: PingScopeIOSHistorySelection, lens: HistoryLens, mapLens: HistoryMapLens, recent: [PingResult]) {
+        self.selection = selection
+        self.mapLens = lens == .map ? mapLens : nil
+        self.hasLocatedSamples = lens == .map && recent.contains {
+            $0.hostID == selection.hostID && $0.location != nil
+        }
+    }
+}
+
 public enum PingScopeIOSRunControlAction: Equatable, Sendable {
     case start(MonitorSessionDuration)
     case stop
@@ -1393,7 +1409,9 @@ public struct PingScopeIOSRootView: View {
             onShare: onShareHistory,
             onShareReport: onShareHistoryReport
         )
-        .task(id: selection) {
+        .task(id: HistoryRefreshID(
+            selection: selection, lens: decision.effectiveLens, mapLens: historyMapLens, recent: historySamples
+        )) {
             await onRefreshHistory(selection.hostID, selection.range)
         }
     }
