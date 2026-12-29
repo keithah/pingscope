@@ -121,6 +121,7 @@ public enum MenuBarFontWeight: String, Codable, Equatable, Sendable {
 }
 
 public enum TimeRange: String, CaseIterable, Identifiable, Sendable {
+    case live = "Live"
     case oneMinute = "1m"
     case fiveMinutes = "5m"
     case tenMinutes = "10m"
@@ -129,12 +130,12 @@ public enum TimeRange: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 
     public static var displayCases: [TimeRange] {
-        [.oneMinute, .fiveMinutes, .tenMinutes, .oneHour]
+        [.live, .oneMinute, .fiveMinutes, .tenMinutes, .oneHour]
     }
 
     public var duration: TimeInterval {
         switch self {
-        case .oneMinute: 60
+        case .live, .oneMinute: 60
         case .fiveMinutes: 300
         case .tenMinutes: 600
         case .oneHour: 3_600
@@ -245,7 +246,7 @@ public struct DisplayStatePresenter: Sendable {
         )
     }
 
-    public func rangeStatusState(for host: HostConfig?, health: HostHealth?, range: TimeRange, now: Date = Date()) -> MenuBarState {
+    public func rangeStatusState(for host: HostConfig?, health: HostHealth?, range: TimeRange, series: SampleSeries? = nil, now: Date = Date()) -> MenuBarState {
         guard let host else {
             return MenuBarState(text: "--ms", color: .gray, accessibilityLabel: "PingScope has no host configured")
         }
@@ -259,7 +260,24 @@ public struct DisplayStatePresenter: Sendable {
             )
         }
 
-        return menuBarState(for: host, health: health)
+        var state = menuBarState(for: host, health: health)
+        guard range == .live, latestResult.isSuccess, let series, series.hostID == host.id else {
+            return state
+        }
+
+        // Keep loss and health tied to the latest probe. Only smooth the displayed latency.
+        let recent = series.recentSamples(limit: 3)
+        guard recent.last?.id == latestResult.id else { return state }
+        let cutoff = now.addingTimeInterval(-range.duration)
+        let values = recent.compactMap { sample -> Double? in
+            guard sample.timestamp >= cutoff, sample.hostID == host.id else { return nil }
+            return sample.latency?.milliseconds
+        }
+        guard !values.isEmpty else { return state }
+        let average = values.reduce(0, +) / Double(values.count)
+        state.text = "\(Int(average.rounded()))ms"
+        state.accessibilityLabel = "\(host.displayName) live average \(state.text), \(health?.status.rawValue ?? "no data")"
+        return state
     }
 
     public func rangeStatusLabel(for health: HostHealth?, range: TimeRange, now: Date = Date()) -> String {
