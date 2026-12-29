@@ -79,6 +79,14 @@ struct PingScopeShareGraphPresentation {
     let sampleRows: [PingScopeShareSampleRow]
     let displayPresentation: PingScopeDisplayPresentation
 
+    var tableRows: ArraySlice<PingScopeShareSampleRow> { sampleRows.prefix(30) }
+
+    var tableNotice: String? {
+        let total = stats.transmitted
+        guard includesTable, tableRows.count < total else { return nil }
+        return "Showing the newest \(tableRows.count) of \(total) attempts"
+    }
+
     var stats: SampleStats {
         displayPresentation.graphStats(showsAllHosts: showsAllHosts)
     }
@@ -181,11 +189,11 @@ struct PingScopeShareGraphImage: View {
         VStack(spacing: 0) {
             sampleTableHeader
             // Bound the rendered bitmap even for very large host lists.
-            ForEach(presentation.sampleRows.prefix(30)) { row in
+            ForEach(presentation.tableRows) { row in
                 sampleTableRow(row)
             }
-            if presentation.sampleRows.count > 30 {
-                Text("Showing the newest 30 of \(presentation.sampleRows.count) attempts")
+            if let notice = presentation.tableNotice {
+                Text(notice)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

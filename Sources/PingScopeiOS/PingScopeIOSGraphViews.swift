@@ -19,6 +19,12 @@ final class PingScopeIOSPathProjectionMemo<Key: Hashable, Value> {
 }
 
 enum GraphScrubReading: Equatable {
+    static let plotInset: CGFloat = 3
+
+    static func live(x: CGFloat, width: CGFloat, series: [[PingResult]]) -> Self {
+        live(at: (x - plotInset) / max(width - 2 * plotInset, 1), series: series)
+    }
+
     case inactive
     case sample(Double?)
 
@@ -59,7 +65,8 @@ private func drawLivePings(
     for (index, sample) in samples.enumerated() {
         let slot = count - samples.count + index
         let fraction = count > 1 ? CGFloat(slot) / CGFloat(count - 1) : 0.5
-        let x = 3 + max(size.width - 6, 0) * fraction
+        let inset = GraphScrubReading.plotInset
+        let x = inset + max(size.width - 2 * inset, 0) * fraction
         guard let latency = sample.latency?.milliseconds else {
             let height = size.height * 0.8 / CGFloat(hostCount)
             let y = size.height * 0.2 + CGFloat(hostIndex) * height
@@ -78,6 +85,7 @@ private func drawLivePings(
 }
 
 struct SignalHeroGraphCard: View {
+    let hasAttempts: Bool
     let renderData: PingScopeIOSLatencyGraphData
     private var graphDuration: TimeInterval {
         max(renderData.endDate.timeIntervalSince(renderData.startDate), 1)
@@ -108,8 +116,11 @@ struct SignalHeroGraphCard: View {
                         drawLine(linePath: linePath, context: &context)
                     }
                     .overlay {
-                        if range == .live && renderData.liveSamples.isEmpty {
-                            Text("No samples yet").font(.callout).foregroundStyle(.secondary)
+                        if !hasAttempts {
+                            Text(range == .live ? "No samples yet" : "No samples in range")
+                                .font(.callout).foregroundStyle(.secondary)
+                        } else if range != .live && renderData.points.isEmpty {
+                            Text("No replies in range").font(.callout).foregroundStyle(.secondary)
                         }
                     }
                     .gesture(graphDrag(size: proxy.size))
@@ -181,7 +192,7 @@ struct SignalHeroGraphCard: View {
     private func reading(atX x: CGFloat, width: CGFloat) -> GraphScrubReading {
         let ratio = min(max(Double(x / max(width, 1)), 0), 1)
         if range == .live {
-            return .live(at: (x - 3) / max(width - 6, 1), series: [renderData.liveSamples])
+            return .live(x: x, width: width, series: [renderData.liveSamples])
         }
         let targetDate = renderData.startDate.addingTimeInterval(graphDuration * ratio)
         return .nearest(to: targetDate, points: renderData.points)
@@ -279,8 +290,12 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
                                 }
                             }
                         }
-                        if !Self.hasSamples(in: renderSeries) {
+                        if presentation.statistics.transmitted == 0 {
                             Text(range == .live ? "No samples yet" : "No samples in range")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        } else if range != .live && presentation.statistics.received == 0 {
+                            Text("No replies in range")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
@@ -319,10 +334,6 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
                 color: source.resolvedColor.swiftUIColor
             )
         }
-    }
-
-    private static func hasSamples(in renderSeries: [RenderSeries]) -> Bool {
-        renderSeries.contains { !$0.renderData.points.isEmpty || !$0.renderData.liveSamples.isEmpty }
     }
 
     private func yAxisLabels(scale: LatencyGraphScale) -> some View {
@@ -364,7 +375,7 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
     private func reading(atX x: CGFloat, width: CGFloat) -> GraphScrubReading {
         let ratio = min(max(Double(x / max(width, 1)), 0), 1)
         if range == .live {
-            return .live(at: (x - 3) / max(width - 6, 1), series: presentation.series.map { $0.renderData.liveSamples })
+            return .live(x: x, width: width, series: presentation.series.map { $0.renderData.liveSamples })
         }
         let targetDate = presentation.startDate.addingTimeInterval(graphDuration * ratio)
         return .nearest(to: targetDate, points: presentation.chronologicalPoints)

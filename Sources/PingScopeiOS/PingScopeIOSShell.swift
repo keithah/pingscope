@@ -1041,6 +1041,7 @@ public struct PingScopeIOSRootView: View {
                 )
             } else {
                 SignalHeroGraphCard(
+                    hasAttempts: graphPresentation.stats.transmitted > 0,
                     renderData: graphPresentation.renderData,
                     range: selectedGraphRange,
                     color: PingScopeIOSAllHostsMonitorPresentation

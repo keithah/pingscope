@@ -281,7 +281,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
     }
 
     func testLiveSharingAndDiagnosticsUseIndependentWindows() async throws {
-        let hosts = (1...3).map { HostConfig(displayName: "Host \($0)", address: "192.0.2.\($0)") }
+        let hosts = (1...11).map { HostConfig(displayName: "Host \($0)", address: "192.0.2.\($0)") }
         let host = hosts[0]
         let now = Date()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -315,8 +315,11 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(single.stats.transmitted, 3)
         XCTAssertEqual(model.recentDiagnosticFailures.count, 1)
         let all = await model.shareGraphPresentation(options: .init(scope: .allHosts, range: .live, appearance: .light, includesTable: true))
-        XCTAssertEqual(all.sampleRows.count, 9)
-        XCTAssertEqual(all.stats.transmitted, 9)
+        XCTAssertNil(single.tableNotice)
+        XCTAssertEqual(all.sampleRows.count, 33)
+        XCTAssertEqual(all.stats.transmitted, 33)
+        XCTAssertEqual(all.tableRows.count, 30)
+        XCTAssertEqual(all.tableNotice, "Showing the newest 30 of 33 attempts")
         XCTAssertEqual(Set(all.sampleRows.compactMap(\.hostName)), Set(hosts.map(\.displayName)))
         XCTAssertTrue(model.displayPresentation.visibleHistorySamples.isEmpty)
         model.selectedRange = .oneMinute
@@ -326,9 +329,18 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(model.displayPresentation.visibleHistorySamples.map(\.id), [saved.id])
     }
 
+    func testSimultaneousFailuresHaveDistinctBandsWithinPlot() {
+        let bands = (0..<4).map { MultiHostLatencyGraphData.failureBand(index: $0, count: 4, height: 100) }
+        XCTAssertEqual(bands, [20...40, 40...60, 60...80, 80...100])
+        let last = MultiHostLatencyGraphData.failureBand(index: 19, count: 20, height: 30)
+        XCTAssertEqual(last, 27...30)
+    }
+
     func testLiveGraphAlignsPartialHostsAndCountsTheirFailures() {
         let primary = HostConfig(displayName: "Primary", address: "192.0.2.1")
         let peer = HostConfig(displayName: "Peer", address: "192.0.2.2")
+        let first = LatencyGraphPoint(index: 0, latencyMilliseconds: 12)
+        XCTAssertEqual(first.xPosition(sampleCount: 1, width: 100), 98)
         var full = SampleSeries(hostID: primary.id)
         for _ in 0..<3 { full.append(.success(hostID: primary.id, latency: .milliseconds(10))) }
         var partial = SampleSeries(hostID: peer.id)

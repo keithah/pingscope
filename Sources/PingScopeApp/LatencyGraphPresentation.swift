@@ -32,7 +32,8 @@ struct LatencyGraphPoint {
     let latencyMilliseconds: Double?
 
     func xPosition(sampleCount: Int, width: CGFloat) -> CGFloat {
-        width * CGFloat(index) / CGFloat(max(sampleCount - 1, 1))
+        guard sampleCount > 1 else { return width - min(2, width / 2) }
+        return width * CGFloat(index) / CGFloat(sampleCount - 1)
     }
 }
 
@@ -141,6 +142,15 @@ struct DrawableHostLatencyGraphSeries {
 }
 
 struct MultiHostLatencyGraphData {
+    // Each host has a vertical band for failures. Keep marks visible on compact overlays.
+    static func failureBand(index: Int, count: Int, height: CGFloat) -> ClosedRange<CGFloat> {
+        let available = height * 0.8
+        let band = min(available, max(3, available / CGFloat(max(count, 1))))
+        let offset = (available - band) * CGFloat(index) / CGFloat(max(count - 1, 1))
+        let start = height - available + offset
+        return start...min(height, start + band)
+    }
+
     let drawableSeries: [DrawableHostLatencyGraphSeries]
     let visibleLegendSeries: [HostLatencyGraphSeries]
     let scale: LatencyGraphScale

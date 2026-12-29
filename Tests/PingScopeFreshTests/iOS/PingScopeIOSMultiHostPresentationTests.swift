@@ -28,7 +28,8 @@ final class PingScopeIOSMultiHostPresentationTests: XCTestCase {
             PingResult.success(hostID: peer, latency: .milliseconds(20), timestamp: Date(timeIntervalSince1970: 40))
         ]
         XCTAssertEqual(GraphScrubReading.live(at: 0, series: [fast, slow]), .sample(0))
-        XCTAssertEqual(GraphScrubReading.live(at: 0.5, series: [fast, slow]), .sample(1))
+        XCTAssertEqual(GraphScrubReading.live(x: 50, width: 100, series: [fast, slow]), .sample(1))
+        XCTAssertEqual(GraphScrubReading.live(x: 97, width: 100, series: [fast, slow]), .sample(11))
         XCTAssertEqual(GraphScrubReading.live(at: 1, series: [fast, slow]), .sample(11))
         XCTAssertEqual(GraphScrubReading.live(at: 0, series: [[], []]), .inactive)
     }

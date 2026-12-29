@@ -236,11 +236,18 @@ struct StatusPopoverView: View {
 
     private var ringDisplay: some View {
         let presentation = viewModel.presentation
+        let stats = presentation.displayPresentation.graphStats(showsAllHosts: presentation.popoverShowsAllHosts)
         return HStack(alignment: .center, spacing: 18) {
             PulseHealthRing(progress: ringProgress, color: ringColor, lineWidth: 13)
                 .frame(width: 150, height: 150)
                 .overlay {
                     VStack(spacing: 2) {
+                        if presentation.popoverShowsAllHosts {
+                            Text(presentation.primaryHost?.displayName ?? "Primary")
+                                .font(.caption)
+                                .lineLimit(1)
+                                .frame(maxWidth: 100)
+                        }
                         Text(latencyNumberText)
                             .font(.system(size: 44, weight: .semibold, design: .monospaced))
                             .foregroundStyle(ringColor)
@@ -253,19 +260,19 @@ struct StatusPopoverView: View {
                 }
 
             VStack(alignment: .leading, spacing: 13) {
-                Text(endpointCaption)
+                Text(presentation.popoverShowsAllHosts ? "All Hosts" : endpointCaption)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 statRow(["Min", "Avg", "Max"], [
-                    latency(presentation.displayPresentation.primaryStats.minimumMilliseconds),
-                    latency(presentation.displayPresentation.primaryStats.averageMilliseconds),
-                    latency(presentation.displayPresentation.primaryStats.maximumMilliseconds)
+                    latency(stats.minimumMilliseconds),
+                    latency(stats.averageMilliseconds),
+                    latency(stats.maximumMilliseconds)
                 ])
-                statRow(["Loss"], ["\(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%"])
+                statRow(["Loss"], ["\(Int(stats.lossPercent.rounded()))%"])
                 statRow(["TX", "RX"], [
-                    "\(presentation.displayPresentation.primaryStats.transmitted)",
-                    "\(presentation.displayPresentation.primaryStats.received)"
+                    "\(stats.transmitted)",
+                    "\(stats.received)"
                 ])
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -379,7 +386,15 @@ struct StatusPopoverView: View {
 
     private var sparkline: some View {
         VStack(spacing: 4) {
-            LatencySparkline(graphData: viewModel.presentation.displayPresentation.primaryGraphData, color: ringColor)
+            if viewModel.presentation.popoverShowsAllHosts {
+                MultiHostLatencyGraph(
+                    series: viewModel.presentation.displayPresentation.allHostGraphSeries,
+                    graphData: viewModel.presentation.displayPresentation.allHostsGraphData,
+                    showsLegend: false
+                )
+            } else {
+                LatencySparkline(graphData: viewModel.presentation.displayPresentation.primaryGraphData, color: ringColor)
+            }
             HStack {
                 Text(viewModel.presentation.selectedRange.graphLabel)
                 Spacer()

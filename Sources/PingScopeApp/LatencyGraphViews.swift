@@ -155,7 +155,7 @@ struct LatencyGraph: View {
                 // Only claim the range is empty when it truly is. A window full
                 // of failures still has samples -- they render as red marks.
                 if graphData.isEmpty {
-                    Text("No samples yet")
+                    Text("No samples to show")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -305,7 +305,7 @@ struct MultiHostLatencyGraph: View {
                     graphCanvas(graphData: graphData)
 
                     if graphData.isEmpty {
-                        Text("No samples yet")
+                        Text("No samples to show")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -355,23 +355,26 @@ struct MultiHostLatencyGraph: View {
                     LatencyGraphGrid.draw(in: size, context: context, scale: graphData.scale)
                 }
 
-                for hostSeries in graphData.drawableSeries {
-                    draw(hostSeries, in: size, context: context, scale: graphData.scale)
+                for (index, hostSeries) in graphData.drawableSeries.enumerated() {
+                    draw(hostSeries, hostIndex: index, in: size, context: context, scale: graphData.scale)
                 }
         }
     }
 
-    private func draw(_ hostSeries: DrawableHostLatencyGraphSeries, in size: CGSize, context: GraphicsContext, scale: LatencyGraphScale) {
+    private func draw(_ hostSeries: DrawableHostLatencyGraphSeries, hostIndex: Int, in size: CGSize, context: GraphicsContext, scale: LatencyGraphScale) {
         let plotTop: CGFloat = showsAxes ? 6 : 0
         let plotBottom: CGFloat = showsAxes ? 6 : 0
         let plotHeight = max(size.height - plotTop - plotBottom, 1)
 
+        let band = MultiHostLatencyGraphData.failureBand(
+            index: hostIndex, count: graphData.drawableSeries.count, height: plotHeight
+        )
         let renderPoints = hostSeries.renderPoints(pixelWidth: size.width)
         for pointValue in renderPoints where pointValue.latencyMilliseconds == nil {
             let x = pointValue.xPosition(sampleCount: hostSeries.sampleCount, width: size.width)
             let failureMark = Path { mark in
-                mark.move(to: CGPoint(x: x, y: plotTop + plotHeight * 0.2))
-                mark.addLine(to: CGPoint(x: x, y: plotTop + plotHeight))
+                mark.move(to: CGPoint(x: x, y: plotTop + band.lowerBound))
+                mark.addLine(to: CGPoint(x: x, y: plotTop + band.upperBound))
             }
             let color: Color = hostSeries.source.isPrimary ? .red : hostSeries.source.color
             context.stroke(failureMark, with: .color(color.opacity(0.72)), lineWidth: 1.5)
