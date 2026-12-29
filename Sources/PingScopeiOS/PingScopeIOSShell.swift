@@ -231,6 +231,37 @@ public struct PingScopeIOSAllHostsGraphPresentation: Equatable, Sendable {
     public func graphData(for hostID: UUID) -> PingScopeIOSLatencyGraphData? {
         graphDataByHostID[hostID]
     }
+
+    func graphData(for row: PingScopeIOSHostRowSnapshot, scope: PingScopeIOSHostScope) -> PingScopeIOSLatencyGraphData {
+        if scope == .focused, let first = row.samples.first, let last = row.samples.last {
+            return PingScopeIOSLatencyGraphData(
+                samples: row.samples,
+                startDate: min(first.timestamp, last.timestamp.addingTimeInterval(-1)),
+                endDate: last.timestamp
+            )
+        }
+        return graphData(for: row.hostID) ?? PingScopeIOSLatencyGraphData(
+            samples: row.samples, startDate: startDate, endDate: endDate
+        )
+    }
+}
+
+/// The star tracks the last focus even when the coordinator monitors every host.
+struct HostsTabRow {
+    let showsActiveStar: Bool
+    let usesFocusedSession: Bool
+    let telemetry: PingScopeIOSHostRowSnapshot?
+
+    init(
+        hostID: UUID,
+        selectedHostID: UUID,
+        scope: PingScopeIOSHostScope,
+        cachedRows: [UUID: PingScopeIOSHostRowSnapshot]
+    ) {
+        showsActiveStar = hostID == selectedHostID
+        usesFocusedSession = scope == .focused && showsActiveStar
+        telemetry = usesFocusedSession ? nil : cachedRows[hostID]
+    }
 }
 
 public struct PingScopeIOSAllHostsRowPresentation: Equatable, Sendable {
@@ -1324,10 +1355,10 @@ public struct PingScopeIOSRootView: View {
                     Button {
                         editingHost = listedHost
                     } label: {
-                        // The star remembers the last focus. In All Hosts even
-                        // that host's measurements come from the coordinator.
-                        let usesFocusedSession = hostScope == .focused && listedHost.id == host.id
-                        if !usesFocusedSession, let row = cachedRows[listedHost.id] {
+                        let item = HostsTabRow(
+                            hostID: listedHost.id, selectedHostID: host.id, scope: hostScope, cachedRows: cachedRows
+                        )
+                        if let row = item.telemetry {
                             allHostsRow(
                                 row,
                                 presentation: PingScopeIOSAllHostsMonitorPresentation.rowPresentation(
@@ -1335,10 +1366,13 @@ public struct PingScopeIOSRootView: View {
                                     action: .edit
                                 ),
                                 allHostsGraphPresentation: allHostsGraphPresentation,
-                                showsActiveStar: listedHost.id == host.id
+                                showsActiveStar: item.showsActiveStar
                             )
                         } else {
-                            hostRow(listedHost, isActive: usesFocusedSession, showsSparkline: true)
+                            hostRow(
+                                listedHost, isActive: item.usesFocusedSession,
+                                showsSparkline: true, showsActiveStar: item.showsActiveStar
+                            )
                         }
                     }
                     .buttonStyle(.plain)
@@ -1626,7 +1660,9 @@ public struct PingScopeIOSRootView: View {
         .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
     }
 
-    private func hostRow(_ listedHost: HostConfig, isActive: Bool, showsSparkline: Bool) -> some View {
+    private func hostRow(
+        _ listedHost: HostConfig, isActive: Bool, showsSparkline: Bool, showsActiveStar: Bool = false
+    ) -> some View {
         let color = PingScopeIOSAllHostsMonitorPresentation
             .graphIdentityColor(for: listedHost)
             .swiftUIColor
@@ -1640,7 +1676,7 @@ public struct PingScopeIOSRootView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if isActive {
+                    if showsActiveStar {
                         Image(systemName: "star.fill")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.blue)
@@ -1686,20 +1722,7 @@ public struct PingScopeIOSRootView: View {
     ) -> some View {
         let color = presentation.resolvedColor.swiftUIColor
         let hasData = !row.samples.isEmpty
-        let graphData: PingScopeIOSLatencyGraphData
-        if hostScope == .focused, let firstSample = row.samples.first, let lastSample = row.samples.last {
-            graphData = PingScopeIOSLatencyGraphData(
-                samples: row.samples,
-                startDate: min(firstSample.timestamp, lastSample.timestamp.addingTimeInterval(-1)),
-                endDate: lastSample.timestamp
-            )
-        } else {
-            graphData = allHostsGraphPresentation.graphData(for: row.hostID) ?? PingScopeIOSLatencyGraphData(
-                samples: row.samples,
-                range: selectedGraphRange,
-                endDate: allHostsPresentationEndDate
-            )
-        }
+        let graphData = allHostsGraphPresentation.graphData(for: row, scope: hostScope)
         return HStack(spacing: 10) {
             Circle()
                 .fill(hasData ? color : Color.secondary.opacity(0.35))

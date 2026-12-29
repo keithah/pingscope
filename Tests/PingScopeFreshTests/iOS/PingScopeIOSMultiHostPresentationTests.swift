@@ -602,6 +602,45 @@ final class PingScopeIOSMultiHostPresentationTests: XCTestCase {
         }
     }
 
+    func testStarredHostsTabRowUsesCoordinatorLatencyAndGraphOnlyInAllHosts() throws {
+        let host = HostConfig(displayName: "Router", address: "192.168.1.1")
+        let now = Date(timeIntervalSince1970: 1_000)
+        let first = PingResult.success(hostID: host.id, latency: .milliseconds(12), timestamp: now.addingTimeInterval(-1))
+        let last = PingResult.success(hostID: host.id, latency: .milliseconds(18), timestamp: now)
+        var health = HostHealth(hostID: host.id, thresholds: host.thresholds)
+        health.ingest(last)
+        let row = PingScopeIOSHostRowSnapshot(host: host, health: health, samples: [last])
+        let graphs = PingScopeIOSAllHostsMonitorPresentation.graphPresentation(
+            from: [PingScopeIOSHostGraphSeries(hostID: host.id, samples: [first, last])],
+            range: .oneMinute, endDate: now
+        )
+        func item(_ scope: PingScopeIOSHostScope, selected: UUID) -> HostsTabRow {
+            HostsTabRow(hostID: host.id, selectedHostID: selected, scope: scope, cachedRows: [host.id: row])
+        }
+
+        let all = item(.allHosts, selected: host.id)
+        XCTAssertTrue(all.showsActiveStar)
+        XCTAssertFalse(all.usesFocusedSession)
+        let live = try XCTUnwrap(all.telemetry)
+        let label = PingScopeIOSAllHostsMonitorPresentation.rowPresentation(for: live, action: .edit)
+        XCTAssertEqual(label.latencyText, "18ms")
+        XCTAssertEqual(graphs.graphData(for: live, scope: .allHosts).points.map(\.latencyMilliseconds), [12, 18])
+
+        let focused = item(.focused, selected: host.id)
+        XCTAssertTrue(focused.showsActiveStar)
+        XCTAssertTrue(focused.usesFocusedSession)
+        XCTAssertNil(focused.telemetry)
+        let peer = item(.focused, selected: UUID())
+        XCTAssertFalse(peer.showsActiveStar)
+        XCTAssertEqual(peer.telemetry, row)
+        XCTAssertEqual(graphs.graphData(for: row, scope: .focused).points.map(\.latencyMilliseconds), [18])
+
+        let waiting = HostsTabRow(hostID: host.id, selectedHostID: host.id, scope: .allHosts, cachedRows: [:])
+        XCTAssertTrue(waiting.showsActiveStar)
+        XCTAssertFalse(waiting.usesFocusedSession)
+        XCTAssertNil(waiting.telemetry)
+    }
+
     func testFocusedMonitorPresentationKeepsOtherHostLatencyAndGraphSnapshotsAvailable() {
         let host = HostConfig(displayName: "Router", address: "192.168.1.1")
         let samples = makeSuccessfulResults(count: 3, hostID: host.id)
