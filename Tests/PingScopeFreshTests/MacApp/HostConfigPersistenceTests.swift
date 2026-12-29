@@ -340,6 +340,26 @@ final class HostConfigPersistenceTests: XCTestCase {
         XCTAssertTrue(defaults.bool(forKey: HostConfigPersistence.cloudflareMigrationKey))
     }
 
+    func testAcceptedExplicitPrimaryDoesNotRewriteSharedStateOnNextSnapshot() throws {
+        let suite = "AcceptedPrimary.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        let host = HostConfig.defaultInternet
+        let accepted = SharedHostStoreState(hosts: [host], primaryHostID: host.id)
+        try store.save(accepted)
+        let revision = store.revision()
+        let persistence = HostConfigPersistence(defaults: defaults)
+        persistence.commitAcceptedHostState(accepted, primaryIsExplicit: true)
+        let snapshot = RuntimeSnapshot(
+            hosts: [host], primaryHostID: host.id, primaryIsExplicit: true, healthByHost: [:], samplesByHost: [:]
+        )
+        _ = persistence.persist(snapshot) { _ in }
+        XCTAssertEqual(store.revision(), revision)
+        let restored = HostConfigPersistence(defaults: defaults).loadInitialConfiguration { _ in }
+        XCTAssertEqual(restored.primaryIsExplicit, true)
+    }
+
     func testForeignMethodCloudflareShapeSurvivesMigrationSaveAndRelaunch() throws {
         let legacy = HostConfig(
             displayName: "Cloudflare DNS", address: "1.1.1.1", method: .tcp, port: 443

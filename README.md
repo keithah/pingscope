@@ -40,7 +40,7 @@ PingScope measures latency with fresh work for every sample.
 - **ICMP** uses the system ping tool in Developer ID builds. ICMP is hidden in App Store builds.
 - **HTTPS** is the default for new hosts on Mac. It measures the first response from the configured host and port (443 by default). Responses from 200 through 499 count as reachable. Server errors from 500 through 599 count as failures. PingScope does not follow redirects.
 
-The UI labels the method so users know whether they are seeing TCP connection latency, UDP send latency, or ICMP round-trip behavior.
+The method label tells you what the reading measures. HTTPS shows time to the first response, TCP shows connection time, UDP shows send readiness, and ICMP shows round-trip time. Starlink reports latency from the dish.
 
 On iOS, PingScope uses the App Store-safe probe set and monitors continuously while the app is open. When monitoring moves to the background, PingScope asks iOS for finite background runtime and ends or marks the Live Activity stale if iOS expires that runtime. Live Activities show the latest known state instead of representing an always-on background monitor. Recent session samples are stored locally for quick review.
 
@@ -205,7 +205,7 @@ base64 < /path/to/AuthKey_KEYID.p8 | gh secret set ASC_PRIVATE_KEY
 PingScope is split into small layers:
 
 - **Domain core:** hosts, results, health, thresholds, stats, alerts, samples, history, and widget snapshots.
-- **Probe layer:** TCP, UDP, and ICMP probes behind protocols.
+- **Probe layer** includes HTTPS, TCP, UDP, ICMP, and Starlink implementations behind the probe protocols.
 - **Runtime layer:** scheduling, measurement, host storage, history, network status, notifications, and widget publishing.
 - **App shell:** AppKit status item, popover, overlay window, settings window, lifecycle, single-instance behavior, and the iOS app entry point.
 - **UI layer:** SwiftUI views and view models that consume runtime state.

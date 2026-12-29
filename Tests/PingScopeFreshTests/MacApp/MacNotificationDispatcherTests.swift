@@ -196,8 +196,8 @@ final class MacNotificationDispatcherTests: XCTestCase {
     }
 
     func testDeliveryFailureLogsExcludeGatewaysAndErrorDetails() async {
-        let logged = XCTestExpectation(description: "both delivery failures were logged")
-        logged.expectedFulfillmentCount = 2
+        let logged = XCTestExpectation(description: "both runtime attempts and the test failure were logged")
+        logged.expectedFulfillmentCount = 3
         let operations = MacNotificationOperations(
             permissionState: { .authorized },
             requestAuthorization: { true },
@@ -890,6 +890,45 @@ final class MacNotificationDispatcherTests: XCTestCase {
         await fixture.close()
     }
 
+    func testGatewayWhileUnauthorizedIsNotAnnouncedWhenPermissionChanges() async throws {
+        for state in [NotificationPermissionState.denied, .notDetermined] {
+            let fixture = try NotificationModelFixture(alertTypes: [.networkChange])
+            let model = try XCTUnwrap(fixture.model)
+            await fixture.center.resetPermission(to: state)
+            let first = HostConfig.defaultGatewayHost(address: "192.168.1.1")
+            let second = HostConfig.defaultGatewayHost(address: "192.168.2.1")
+            model.handleGatewayObservation(.detected(first), resolvedHost: nil)
+            model.handleGatewayObservation(.detected(second), resolvedHost: nil)
+            await model.gatewayDeliveryTask?.value
+            await fixture.center.resetPermission(to: .authorized)
+            model.handleGatewayObservation(.detected(second), resolvedHost: nil)
+            await model.gatewayDeliveryTask?.value
+            let stale = await fixture.center.addAttempts
+            let prompts = await fixture.center.requestCount
+            XCTAssertEqual(stale, 0)
+            XCTAssertEqual(prompts, 0)
+            model.handleGatewayObservation(.detected(first), resolvedHost: nil)
+            await model.gatewayDeliveryTask?.value
+            let total = await fixture.center.addAttempts
+            XCTAssertEqual(total, 1)
+            await fixture.close()
+        }
+    }
+
+    func testRejectedHostAlertRetriesOnceWithTheSameRequest() async {
+        let center = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let host = HostConfig.defaultInternet
+        await center.failNextAdd()
+        await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
+        let attempts = await center.addAttempts
+        let titles = await center.deliveredTitles
+        let ids = await center.requestIDs
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(Set(ids).count, 1)
+        XCTAssertEqual(titles.count, 1)
+    }
+
     func testGatewayTimeoutDoesNotRetryAnUnconfirmedChange() async throws {
         let fixture = try NotificationModelFixture(alertTypes: [.networkChange], scheduleTimeout: .milliseconds(50))
         let model = try XCTUnwrap(fixture.model)
@@ -981,7 +1020,7 @@ private actor NotificationOperationProbe {
         MacNotificationOperations(
             permissionState: { await self.readPermission() },
             requestAuthorization: { try await self.request() },
-            add: { try await self.record($0.content.title) }
+            add: { try await self.record($0.content.title, identifier: $0.identifier) }
         )
     }
 
@@ -1046,7 +1085,9 @@ private actor NotificationOperationProbe {
         pendingAdd = nil
     }
 
-    private func record(_ title: String) async throws {
+    private(set) var requestIDs: [String] = []
+    private func record(_ title: String, identifier: String) async throws {
+        requestIDs.append(identifier)
         addAttempts += 1
         if shouldHoldAdd {
             shouldHoldAdd = false

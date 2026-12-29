@@ -2,20 +2,52 @@ import XCTest
 @testable import PingScopeCore
 
 final class RuntimeBehaviorTests: XCTestCase {
+    func testRetargetingClearsHostCooldownAndLatencyStreakForLocalAndCloudEdits() async {
+        for remote in [false, true] {
+            let host = HostConfig(
+                displayName: "Probe", address: "original.example",
+                thresholds: LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+            )
+            let runtime = PingRuntime(
+                hostStore: HostStore(defaultHosts: [host]),
+                scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
+                notificationRules: NotificationRuleSet(
+                    cooldown: .seconds(300), alertTypes: [.highLatency, .hostDown],
+                    latencyThreshold: .milliseconds(100), highLatencyConsecutiveSamples: 2
+                )
+            )
+            let stream = await runtime.alerts()
+            await runtime.ingest(.failure(hostID: host.id, reason: .timeout))
+            await runtime.ingest(.success(hostID: host.id, latency: .milliseconds(400)))
+            var changed = host
+            changed.address = "replacement.example"
+            if remote {
+                _ = await runtime.reconcileAcceptedHostState(SharedHostStoreState(hosts: [changed]))
+            } else {
+                await runtime.upsertHost(changed)
+            }
+            await runtime.ingest(.success(hostID: host.id, latency: .milliseconds(400)))
+            await runtime.ingest(.failure(hostID: host.id, reason: .timeout))
+            await runtime.stop()
+            let alerts = await collectDecisions(from: stream)
+            XCTAssertEqual(alerts, [.hostDown(hostID: host.id), .hostDown(hostID: host.id)], "remote edit: \(remote)")
+        }
+    }
+
     func testPreResetNetworkChangeDeliveryCannotCommitToTheNewSession() async {
         let factory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
         let runtime = PingRuntime(
             scheduler: MeasurementScheduler(probeFactory: factory),
             notificationRules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.networkChange])
         )
-        let delivered = await runtime.deliverNetworkChange(previousGateway: "a", currentGateway: "b") { _ in
+        let delivered = await runtime.attemptNetworkChange(previousGateway: "a", currentGateway: "b") { _ in
             await runtime.reset()
-            return true
+            return .delivered
         }
-        let next = await runtime.deliverNetworkChange(previousGateway: "b", currentGateway: "c") { _ in true }
+        let next = await runtime.attemptNetworkChange(previousGateway: "b", currentGateway: "c") { _ in .delivered }
         await runtime.stop()
-        XCTAssertTrue(delivered)
-        XCTAssertTrue(next, "the previous session must not consume the new cooldown")
+        XCTAssertEqual(delivered, .delivered)
+        XCTAssertEqual(next, .delivered, "the previous session must not consume the new cooldown")
     }
 
     func testNetworkChangeCooldownStartsOnlyAfterSuccessfulDelivery() async {
@@ -24,12 +56,12 @@ final class RuntimeBehaviorTests: XCTestCase {
             scheduler: MeasurementScheduler(probeFactory: factory),
             notificationRules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.networkChange])
         )
-        let failed = await runtime.deliverNetworkChange(previousGateway: "a", currentGateway: "b") { _ in false }
-        let delivered = await runtime.deliverNetworkChange(previousGateway: "b", currentGateway: "c") { _ in true }
-        let suppressed = await runtime.deliverNetworkChange(previousGateway: "c", currentGateway: "d") { _ in true }
-        XCTAssertFalse(failed)
-        XCTAssertTrue(delivered)
-        XCTAssertFalse(suppressed)
+        let failed = await runtime.attemptNetworkChange(previousGateway: "a", currentGateway: "b") { _ in .retry }
+        let delivered = await runtime.attemptNetworkChange(previousGateway: "b", currentGateway: "c") { _ in .delivered }
+        let suppressed = await runtime.attemptNetworkChange(previousGateway: "c", currentGateway: "d") { _ in .delivered }
+        XCTAssertEqual(failed, .retry)
+        XCTAssertEqual(delivered, .delivered)
+        XCTAssertEqual(suppressed, .suppressed)
     }
 
     func testConfirmedDownProbeBackoffUsesBaseForDetectionThenDoublesToCap() {

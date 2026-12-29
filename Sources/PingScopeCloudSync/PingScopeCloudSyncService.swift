@@ -339,7 +339,11 @@ public actor PingScopeCloudSyncService {
     private var sampleDeletionRetryTask: Task<Void, Never>?
     private var sampleDeletionRetryGeneration: UInt = 0
     private var sampleDeletionConsecutiveRetryCount = 0
-    private typealias DeletionUploadResult = (confirmedIDs: Set<UUID>?, retryAfter: Duration?)
+    private struct DeletionUploadResult {
+        let confirmedIDs: Set<UUID>?
+        var retryAfter: Duration?
+        var needsSampleRetry = true
+    }
     private var hostDeletionUploadTail: Task<DeletionUploadResult, Never>?
     private var hostDeletionUploadTailID: UUID?
     private var hostDeletionRetryTask: Task<Void, Never>?
@@ -1453,15 +1457,15 @@ public actor PingScopeCloudSyncService {
         let tailID = UUID()
         let task = Task {
             _ = await previous?.value
-            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return (nil, nil) as DeletionUploadResult }
+            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return DeletionUploadResult(confirmedIDs: nil) }
             resumeHostDeletionRetryIfNeeded()
-            guard !hostDeletionRetryBlocksAll else { return (nil, nil) as DeletionUploadResult }
+            guard !hostDeletionRetryBlocksAll else { return DeletionUploadResult(confirmedIDs: nil) }
             // Re-check after the tail wait as well as inside the coordinator.
             // An earlier confirmation or remote acceptance may retire D1.
             let currentIDs = await versions.pendingDeletions(matching: orders)
-            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return (nil, nil) as DeletionUploadResult }
+            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return DeletionUploadResult(confirmedIDs: nil) }
             let eligible = ids.filter { currentIDs.contains($0) && !hostDeletionDeferredIDs.contains($0) }
-            guard !eligible.isEmpty else { return ([], nil) as DeletionUploadResult }
+            guard !eligible.isEmpty else { return DeletionUploadResult(confirmedIDs: []) }
             let result = await uploadDeletions(eligible, hostDeletionOrders: orders)
             guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return result }
             let unconfirmed = Set(eligible).subtracting(result.confirmedIDs ?? [])
@@ -1560,7 +1564,7 @@ public actor PingScopeCloudSyncService {
         _ ids: [UUID],
         hostDeletionOrders: [UUID: CloudSyncHostSnapshotOrder]? = nil
     ) async -> DeletionUploadResult {
-        guard !ids.isEmpty else { return ([], nil) }
+        guard !ids.isEmpty else { return DeletionUploadResult(confirmedIDs: []) }
         let recordIDs = ids.map {
             CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
         }
@@ -1581,17 +1585,41 @@ public actor PingScopeCloudSyncService {
         do {
             guard let confirmation = try await coordinator.uploadWithConfirmation(
                 samples: [], hosts: [], deletions: recordIDs, deletionsValidator: deletionValidator
-            ) else { return (nil, nil) }
+            ) else { return DeletionUploadResult(confirmedIDs: nil) }
             let confirmedIDs = Set(zip(ids, recordIDs).compactMap { id, recordID in
                 confirmation.confirmedRecordIDs.contains(recordID) ? id : nil
             })
             let retryAfter = confirmation.failedRecordDeleteErrors.values
                 .compactMap(Self.serverRetryDelay).max()
-            return (confirmedIDs, retryAfter)
+            let needsSampleRetry = recordIDs.contains { id in
+                guard !confirmation.confirmedRecordIDs.contains(id) else { return false }
+                return Self.shouldRetrySampleDeletion(confirmation.failedRecordDeleteErrors[id])
+            }
+            return DeletionUploadResult(
+                confirmedIDs: confirmedIDs, retryAfter: retryAfter, needsSampleRetry: needsSampleRetry
+            )
         } catch {
             // CloudKit deletions are idempotent, but only the boundary's
             // per-record acknowledgement proves a particular ID is absent.
-            return (nil, (error as? CKError).flatMap(Self.serverRetryDelay))
+            let cloudError = error as? CKError
+            return DeletionUploadResult(
+                confirmedIDs: nil, retryAfter: cloudError.flatMap(Self.serverRetryDelay),
+                needsSampleRetry: Self.shouldRetrySampleDeletion(cloudError)
+            )
+        }
+    }
+
+    private static func shouldRetrySampleDeletion(_ error: CKError?) -> Bool {
+        // Keep durable tombstones until a positive acknowledgement. Do not
+        // wake the radio every minute for a policy or validation rejection.
+        // A new drain, account recovery or server hint can resume the work.
+        guard let error, serverRetryDelay(error) == nil else { return true }
+        switch error.code {
+        case .permissionFailure, .serverRejectedRequest, .invalidArguments, .constraintViolation,
+             .notAuthenticated, .missingEntitlement, .badContainer, .badDatabase:
+            return false
+        default:
+            return true
         }
     }
 
@@ -1735,7 +1763,7 @@ public actor PingScopeCloudSyncService {
                     serverRetryDelay = max(serverRetryDelay ?? .zero, retryAfter)
                 }
                 guard let confirmedIDs = result.confirmedIDs else {
-                    needsRetry = true
+                    needsRetry = needsRetry || result.needsSampleRetry
                     return
                 }
                 guard drainLifecycle == lifecycleGeneration, isSyncEnabled, requestedSyncEnabled else { return }
@@ -1743,7 +1771,7 @@ public actor PingScopeCloudSyncService {
                 // Deferred confirmations keep the durable queue intact. Use
                 // the existing backoff if an apply stays suspended or its
                 // eventual storage clear fails, rather than spinning here.
-                if !cleared || confirmedIDs.count < batch.count { needsRetry = true }
+                if !cleared || result.needsSampleRetry { needsRetry = true }
                 cursor = batch.last
             }
         } catch {

@@ -1307,16 +1307,6 @@ public actor PingRuntime {
         alertEngine.rules = rules
     }
 
-    @discardableResult
-    public func deliverNetworkChange(
-        previousGateway: String, currentGateway: String,
-        deliver: @Sendable (AlertDecision) async -> Bool
-    ) async -> Bool {
-        await attemptNetworkChange(previousGateway: previousGateway, currentGateway: currentGateway) { decision in
-            await deliver(decision) ? .delivered : .retry
-        } == .delivered
-    }
-
     public enum AlertDelivery: Sendable {
         case delivered, suppressed, retry, unconfirmed
     }
@@ -1340,6 +1330,7 @@ public actor PingRuntime {
         return outcome
     }
 
+    @available(*, deprecated, message: "Use attemptNetworkChange to commit cooldown only on confirmed delivery")
     public func evaluateNetworkChange(previousGateway: String?, currentGateway: String?, at date: Date = Date()) -> AlertDecision? {
         alertEngine.evaluateNetworkChange(previousGateway: previousGateway, currentGateway: currentGateway, at: date)
     }
@@ -1429,14 +1420,18 @@ public actor PingRuntime {
         let configuration = await hostStore.configuration()
         cachedHosts = HostConfig.sanitizedHosts(configuration.hosts)
         let updatedHosts = Dictionary(uniqueKeysWithValues: cachedHosts.map { ($0.id, $0) })
+        // Host IDs survive endpoint edits, but their cooldowns, streaks
+        // and broad outage membership belong to the old endpoint.
+        var retainedIDs = Set(updatedHosts.keys)
         for (id, previous) in hostByID where updatedHosts[id]?.measurementEndpoint != previous.measurementEndpoint {
             broadOutageCoordinator.retireEndpoint(id)
+            retainedIDs.remove(id)
         }
         hostByID = updatedHosts
         let primaryID = configuration.primaryID
         cachedPrimaryHostID = cachedHosts.contains { $0.id == primaryID } ? primaryID : HostConfig.preferredPrimary(in: cachedHosts)?.id
         cachedPrimaryIsExplicit = configuration.primaryIsExplicit && cachedPrimaryHostID == primaryID
-        alertEngine.prune(activeHostIDs: Set(cachedHosts.map(\.id)))
+        alertEngine.prune(activeHostIDs: retainedIDs)
     }
 
     private func publishSnapshot() {

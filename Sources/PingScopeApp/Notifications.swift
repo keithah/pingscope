@@ -136,7 +136,13 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
                 let request = Self.notificationRequest(for: decision, hosts: hosts)
                 group.addTask { [self] in
                     guard !Task.isCancelled else { return }
-                    _ = await add(request, using: operations, category: decision.logCategory)
+                    let outcome = await add(request, using: operations, category: decision.logCategory)
+                    // Runtime transitions have already consumed their cooldown.
+                    // One definite rejection gets one immediate retry with the
+                    // same identifier. Never replay an unconfirmed request.
+                    if outcome == .retry, !Task.isCancelled {
+                        _ = await add(request, using: operations, category: decision.logCategory)
+                    }
                 }
             }
         }
@@ -145,8 +151,9 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     /// Background gateway changes must not wait for or open a consent sheet.
     func deliverIfAuthorized(_ decision: AlertDecision, hosts: [HostConfig]) async -> PingRuntime.AlertDelivery {
         let permission = await authorizationForDelivery(waitForPendingAuthorization: false)
+        // A later permission grant must not announce an old network change.
         guard permission.allowed, !Task.isCancelled, let operations = notificationOperationsIfAvailable() else {
-            return .retry
+            return .suppressed
         }
         let request = Self.notificationRequest(for: decision, hosts: hosts)
         return await add(request, using: operations, category: decision.logCategory)

@@ -783,6 +783,37 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testPermanentSampleDeletionFailuresWaitForAnotherSyncSignal() async throws {
+        for wholeBatch in [false, true] {
+            let history = DrainHardeningOutbox()
+            let boundary = DrainHardeningBoundary()
+            let sleeper = GatedBackoffRecordingSleeper()
+            defer { sleeper.cancelAll() }
+            let service = makeService(history: history, boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+            await service.setEnabled(true, hosts: [])
+            await service.drainPendingSampleDeletions()
+            let id = UUID()
+            let recordID = CKRecord.ID(recordName: id.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+            if wholeBatch {
+                await boundary.failWholeUploads(count: 1, error: CKError(.permissionFailure))
+            } else {
+                await boundary.setDeletionFailures([recordID: CKError(.invalidArguments)])
+            }
+            try await service.markSampleDeletions([id])
+            await service.drainPendingSampleDeletions()
+            try await Task.sleep(for: .milliseconds(50))
+            let pending = try await history.pendingSampleDeletions()
+            XCTAssertEqual(pending, [id])
+            XCTAssertTrue(sleeper.backoffDelays().isEmpty)
+            sleeper.cancelAll()
+            await boundary.setDeletionFailures([:])
+            await service.drainPendingSampleDeletions()
+            let cleared = try await history.pendingSampleDeletions()
+            XCTAssertTrue(cleared.isEmpty)
+            await service.setEnabled(false, hosts: [])
+        }
+    }
+
     func testPartialDeletionFailuresRetainLongestServerDelayAndOnlyFailedTombstones() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()

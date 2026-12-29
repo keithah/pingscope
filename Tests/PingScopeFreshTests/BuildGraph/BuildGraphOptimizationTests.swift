@@ -289,7 +289,7 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertTrue(macApp.contains("hostConfigPersistence.resolveAcceptedHostState(state)"))
         XCTAssertTrue(macApp.contains("await hostMutationCommits.perform"))
         XCTAssertTrue(macApp.contains("runtime.reconcileAcceptedHostState("))
-        XCTAssertTrue(macApp.contains("hostConfigPersistence.commitAcceptedHostState(resolvedState)"))
+        XCTAssertTrue(macApp.contains("hostConfigPersistence.commitAcceptedHostState(resolvedState, primaryIsExplicit: acceptedSnapshot.primaryIsExplicit)"))
         XCTAssertEqual(
             macEndpoints.components(separatedBy: "performAutomaticHostMutation").count - 1,
             3,

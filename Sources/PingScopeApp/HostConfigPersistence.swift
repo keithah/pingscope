@@ -185,13 +185,16 @@ final class HostConfigPersistence {
             ?? Self.sanitizedSharedState(captured)
     }
 
-    func commitAcceptedHostState(_ state: SharedHostStoreState) {
+    func commitAcceptedHostState(_ state: SharedHostStoreState, primaryIsExplicit: Bool) {
         let accepted = Self.sanitizedSharedState(state)
         lastObservedSharedState = accepted
         preservedSelectedHostID = accepted.selectedHostID
+        let explicitID = primaryIsExplicit ? accepted.primaryHostID : nil
+        defaults.set(explicitID?.uuidString ?? "", forKey: explicitPrimaryKey)
         lastPersistedHostState = PersistedHostState(
             hosts: accepted.hosts,
-            primaryHostID: accepted.primaryHostID
+            primaryHostID: accepted.primaryHostID,
+            primaryIsExplicit: explicitID != nil
         )
     }
 

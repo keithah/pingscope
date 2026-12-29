@@ -1768,7 +1768,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 )
             )
 
-            hostConfigPersistence.commitAcceptedHostState(resolvedState)
+            hostConfigPersistence.commitAcceptedHostState(resolvedState, primaryIsExplicit: acceptedSnapshot.primaryIsExplicit)
             cloudHostSyncCache.recordAccepted(hosts: acceptedHosts)
             processRuntimeSnapshot(acceptedSnapshot)
         }
