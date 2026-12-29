@@ -44,6 +44,20 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
         // samples whose recorded endpoint still matches, including for peers
         // without a live snapshot. Mixed rows cannot prove their health came
         // from that endpoint, but their matching samples remain usable.
+        var matchingFailureOnlyHosts = Set<UUID>()
+        var cachedSeriesByHostID: [UUID: [PingResult]] = [:]
+        for series in cachedSeries {
+            guard let host = hostsByID[series.hostID] else { continue }
+            let matchingSamples = series.samples.filter { matchesEndpoint($0, host: host) }
+            if cachedSeriesByHostID[series.hostID] == nil, !matchingSamples.isEmpty {
+                cachedSeriesByHostID[series.hostID] = matchingSamples
+                // A failure-only row has no graph points. Only trust the
+                // complete series if every probe used this endpoint.
+                if matchingSamples.count == series.samples.count, matchingSamples.allSatisfy({ !$0.isSuccess }) {
+                    matchingFailureOnlyHosts.insert(series.hostID)
+                }
+            }
+        }
         var cachedRowsByHostID: [UUID: PingScopeIOSHostRowSnapshot] = [:]
         var cachedRowSamplesByHostID: [UUID: [PingResult]] = [:]
         for row in cachedRows {
@@ -54,21 +68,13 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
                 cachedRowSamplesByHostID[row.hostID] = matchingSamples
             }
             guard !staleLiveHostIDs.contains(row.hostID),
-                  !matchingSamples.isEmpty,
+                  !matchingSamples.isEmpty || (row.hasMeasurements && matchingFailureOnlyHosts.contains(row.hostID)),
                   matchingSamples.count == row.samples.count,
                   // Focused cached rows display saved metadata, while their
                   // samples must all prove the effective probe endpoint.
                   row.endpointCaption == "\(host.method.displayName) \(host.address)"
                     || row.endpointCaption == "\(savedHost.method.displayName) \(savedHost.address)" else { continue }
             if cachedRowsByHostID[row.hostID] == nil { cachedRowsByHostID[row.hostID] = row }
-        }
-        var cachedSeriesByHostID: [UUID: [PingResult]] = [:]
-        for series in cachedSeries {
-            guard let host = hostsByID[series.hostID] else { continue }
-            let matchingSamples = series.samples.filter { matchesEndpoint($0, host: host) }
-            if cachedSeriesByHostID[series.hostID] == nil, !matchingSamples.isEmpty {
-                cachedSeriesByHostID[series.hostID] = matchingSamples
-            }
         }
         let primaryHostID = rememberedPrimaryHostID.flatMap { candidate in
             hosts.contains { $0.id == candidate } ? candidate : nil

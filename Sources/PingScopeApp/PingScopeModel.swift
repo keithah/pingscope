@@ -1051,13 +1051,14 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                     if savedHost.address == gatewayEndpointBaseline.address {
                         committedHost.address = gateway.address
                     }
-                    if savedHost.method == gatewayEndpointBaseline.method,
+                    if savedHost.probeConfigurationMethodKey == gatewayEndpointBaseline.probeConfigurationMethodKey,
                        (savedHost.port ?? savedHost.method.defaultPort ?? 0)
                         == (gatewayEndpointBaseline.port ?? gatewayEndpointBaseline.method.defaultPort ?? 0) {
                         committedHost.method = gateway.method
                         committedHost.port = gateway.port
                     }
-                    if savedHost.tier == gatewayEndpointBaseline.tier {
+                    if savedHost.tier == gatewayEndpointBaseline.tier,
+                       savedHost.preservedForeignTierRawValue == gatewayEndpointBaseline.preservedForeignTierRawValue {
                         committedHost.tier = gateway.tier
                     }
                 }
@@ -1070,7 +1071,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 if savedHost.address == starlinkEndpointBaseline.address {
                     committedHost.address = current.address
                 }
-                if savedHost.method == starlinkEndpointBaseline.method,
+                if savedHost.probeConfigurationMethodKey == starlinkEndpointBaseline.probeConfigurationMethodKey,
                    (savedHost.port ?? savedHost.method.defaultPort ?? 0)
                     == (starlinkEndpointBaseline.port ?? starlinkEndpointBaseline.method.defaultPort ?? 0) {
                     committedHost.method = current.method

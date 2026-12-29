@@ -46,6 +46,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     private var networkRevision: UInt64 = 0
     private var fixUpdateRevision: UInt64 = 0
     private var updatesSessionStartedAt: Date?
+    private var fixCutoff: Date?
 
     public init(snapshot: PingScopeIOSHistoryLocationSnapshot = .init()) {
         value = snapshot
@@ -114,12 +115,16 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     }
 
     public func markLocationUpdatesSessionStarted(_ date: Date) {
-        lock.withLock { updatesSessionStartedAt = date }
+        lock.withLock {
+            updatesSessionStartedAt = date
+            fixCutoff = date
+        }
     }
 
     public func endLocationUpdatesSession() {
         lock.withLock {
             updatesSessionStartedAt = nil
+            fixCutoff = nil
             fixUpdateRevision &+= 1
             value.fix = nil
             value.fixTimestamp = nil
@@ -135,11 +140,19 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     ) -> Bool {
         lock.withLock {
             guard updatesSessionStartedAt == start else { return false }
-            let valid = PingScopeIOSHistoryLocationFixReducer.sessionCandidates(candidates, sessionStartedAt: start)
+            let now = Date()
+            // A wall-clock rollback can put the original cutoff in the future.
+            // Keep the session identity intact for late callbacks, but admit
+            // fresh measurements on the corrected clock.
+            if let cutoff = fixCutoff, cutoff.timeIntervalSince(now) > 60 {
+                fixCutoff = now.addingTimeInterval(-60)
+            }
+            let valid = PingScopeIOSHistoryLocationFixReducer.sessionCandidates(candidates, sessionStartedAt: fixCutoff)
             let resolved = PingScopeIOSHistoryLocationFixReducer.latestValidFixWithTimestamp(
                 from: valid,
                 preserving: value.fix,
-                preservingTimestamp: value.fixTimestamp
+                preservingTimestamp: value.fixTimestamp,
+                now: now
             )
             guard resolved.timestamp != value.fixTimestamp else { return false }
             fixUpdateRevision &+= 1

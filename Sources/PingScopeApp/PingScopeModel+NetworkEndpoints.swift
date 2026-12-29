@@ -221,10 +221,8 @@ extension PingScopeModel {
             } else {
                 DebugLog.write("default gateway host added address=\(DebugLog.redacted(resolvedHost.address)) method=\(resolvedHost.method.rawValue) port=\(resolvedHost.port.map(String.init) ?? "nil")")
             }
-            // Decide inside the queued mutation: capturing isPrimary at
-            // enqueue time would steal the primary back from a user who
-            // explicitly selected another host while this was queued.
-            let wasPrimary = await runtime.currentSnapshot().primaryHost?.id == updated.id
+            // HostStore already preserves the selected ID on an upsert.
+            // Re-selecting it would turn an automatic fallback into a user choice.
             await runtime.upsertHost(updated)
             self.completedAutomaticGatewayObservation = (UUID(), updated.id)
             // Deliberately no loadDraft for an in-progress edit of this host:
@@ -235,9 +233,6 @@ extension PingScopeModel {
                 self.updateDetectedHostDraftEndpoint(from: updated, replacing: existing)
             }
             self.reconcilePendingGatewayDraft(with: updated)
-            if wasPrimary {
-                await runtime.selectPrimaryHost(updated.id)
-            }
         }
     }
 
@@ -266,14 +261,20 @@ extension PingScopeModel {
         }
         // Method and port form one endpoint; changing either preserves both.
         if draftMethod == baseline.method,
+           draftPreservedForeignMethodRawValue == baseline.preservedForeignMethodRawValue,
            draftPort == Int(baseline.port ?? baseline.method.defaultPort ?? 0) {
             draftMethod = updated.method
             draftPort = Int(updated.port ?? updated.method.defaultPort ?? 0)
+            draftPreservedForeignMethodRawValue = updated.preservedForeignMethodRawValue
+            draftPreservedForeignPortWasNil = updated.preservedForeignMethodRawValue != nil && updated.port == nil
             baseline.method = updated.method
+            baseline = baseline.preservingForeignMethodRawValue(updated.preservedForeignMethodRawValue)
             baseline.port = updated.port
         }
-        if draftNetworkTier == baseline.tier {
+        if draftNetworkTier == baseline.tier,
+           draftPreservedForeignTierRawValue == baseline.preservedForeignTierRawValue {
             draftNetworkTier = updated.tier
+            draftPreservedForeignTierRawValue = updated.preservedForeignTierRawValue
             baseline.tier = updated.tier
         }
         detectedDraftEndpointBaseline = baseline

@@ -2274,6 +2274,23 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         )
     }
 
+    func testLocationFixCanRecoverAfterClockRollbackWithinSameSession() {
+        let store = PingScopeIOSHistoryLocationSnapshotStore()
+        let now = Date()
+        let start = now.addingTimeInterval(180)
+        store.markLocationUpdatesSessionStarted(start)
+        store.updateFix(SampleLocation(latitude: 10, longitude: 20), timestamp: start.addingTimeInterval(1))
+        let fresh = PingScopeIOSHistoryLocationFixCandidate(latitude: 15, longitude: 25, timestamp: now)
+        let stale = PingScopeIOSHistoryLocationFixCandidate(
+            latitude: 1, longitude: 2, timestamp: now.addingTimeInterval(-600)
+        )
+        XCTAssertFalse(store.acceptLocationCandidates([stale], sessionStartedAt: start))
+        XCTAssertTrue(store.acceptLocationCandidates([fresh], sessionStartedAt: start))
+        XCTAssertEqual(store.snapshot().fixTimestamp, now)
+        store.endLocationUpdatesSession()
+        XCTAssertFalse(store.acceptLocationCandidates([fresh], sessionStartedAt: start))
+    }
+
     func testHistoryLocationRefreshRetainsLastFixUntilANewStationaryFixArrives() {
         let store = PingScopeIOSHistoryLocationSnapshotStore()
         let refresh = Date()

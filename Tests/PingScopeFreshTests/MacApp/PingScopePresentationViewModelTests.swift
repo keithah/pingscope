@@ -1029,6 +1029,46 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         )
     }
 
+    func testAutomaticGatewayRefreshKeepsPrimarySelectionIntent() async throws {
+        for explicit in [false, true] {
+            try await withDetectedHostFixture(isStarlink: false) { model, runtime, gateway in
+                if explicit { await runtime.selectPrimaryHost(gateway.id) }
+                var updated = gateway
+                updated.address = "192.168.2.1"
+                model.syncDefaultGatewayHost(updated)
+                await model.waitForHostMutationCommits()
+                let internet = HostConfig.defaultInternet
+                await runtime.upsertHost(internet)
+                let snapshot = await runtime.currentSnapshot()
+                XCTAssertEqual(snapshot.primaryHost?.id, explicit ? gateway.id : internet.id)
+            }
+        }
+    }
+
+    func testExplicitTCPSelectionSurvivesForeignGatewayRefresh() async throws {
+        try await withDetectedHostFixture(isStarlink: false) { model, _, gateway in
+            var foreign = gateway.preservingForeignMethodRawValue("quic")
+            foreign.port = 443
+            model.loadDraft(from: foreign)
+            model.applyDraftMethod(.tcp)
+            model.draftPort = 443
+            var detected = gateway
+            detected.method = .udp
+            detected.port = 53
+            model.updateDetectedHostDraftEndpoint(from: detected, replacing: foreign)
+            XCTAssertEqual(model.draftHost.probeConfigurationMethodKey, PingMethod.tcp.rawValue)
+            XCTAssertEqual(model.draftHost.port, 443)
+        }
+    }
+
+    func testSameIDGatewaySavePreservesExplicitFallbackMethod() async throws {
+        try await assertSameIDGatewaySaveWhileDetectionQueued(
+            usesManualDetection: false,
+            automaticMatchesSaved: false,
+            editedEndpoint: "foreignMethod"
+        )
+    }
+
     func testSameIDGatewaySavePreservesPartialUserEndpointEdits() async throws {
         for editedEndpoint in ["address", "method", "port", "tier"] {
             try await assertSameIDGatewaySaveWhileDetectionQueued(
@@ -1073,7 +1113,13 @@ final class PingScopePresentationViewModelTests: XCTestCase {
             manual.method = .tcp
             manual.port = 80
             manual.tier = .ispEdge
-            if usesManualDetection {
+            if editedEndpoint == "foreignMethod" {
+                var foreign = configured.preservingForeignMethodRawValue("quic")
+                foreign.port = 443
+                model.loadDraft(from: foreign)
+                model.applyDraftMethod(.tcp)
+                model.draftPort = 443
+            } else if usesManualDetection {
                 model.presentDetectedGatewayDraft(manual)
             } else {
                 model.loadDraft(from: configured)
@@ -1120,7 +1166,7 @@ final class PingScopePresentationViewModelTests: XCTestCase {
                 if editedEndpoint != "address" {
                     expected.address = automatic.address
                 }
-                if editedEndpoint != "method", editedEndpoint != "port" {
+                if editedEndpoint != "method", editedEndpoint != "port", editedEndpoint != "foreignMethod" {
                     expected.method = automatic.method
                     expected.port = automatic.port
                 }

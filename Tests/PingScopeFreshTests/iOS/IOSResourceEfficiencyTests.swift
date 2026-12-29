@@ -90,6 +90,34 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         }
     }
 
+    func testFailureOnlyRowsRepresentOutagesAndRejectMismatchedWidgetHistory() throws {
+        let host = HostConfig(displayName: "Unavailable", address: "peer.example")
+        var old = host
+        old.address = "previous.example"
+        let failure = PingResult.failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host)
+        let stale = PingResult.failure(hostID: host.id, reason: .timeout).withHostMetadata(from: old)
+        var health = HostHealth(hostID: host.id)
+        for _ in 0..<health.thresholds.downAfterFailures { health.ingest(failure) }
+        let row = PingScopeIOSHostRowSnapshot(host: host, health: health, samples: [failure])
+        XCTAssertEqual(row.status, .down)
+        XCTAssertTrue(row.hasMeasurements)
+        XCTAssertTrue(row.samples.isEmpty)
+        XCTAssertTrue(PingScopeIOSHostRowSnapshot(host: host, health: health).hasMeasurements)
+
+        for samples in [[], [stale], [stale, failure], [failure]] {
+            let snapshot = PingScopeIOSWidgetSnapshotBuilder.make(
+                savedHosts: [host], liveSnapshots: [], cachedRows: [row],
+                cachedSeries: [PingScopeIOSHostGraphSeries(host: host, samples: samples)],
+                rememberedPrimaryHostID: host.id, scope: .focused,
+                generatedAt: Date(), isMonitoringActive: true
+            )
+            let result = try XCTUnwrap(snapshot.health.first)
+            XCTAssertEqual(result.status, samples == [failure] ? .down : .noData)
+            XCTAssertEqual(result.latestResultAt, samples == [failure] ? failure.timestamp : nil)
+            XCTAssertEqual(result.failureReason, samples == [failure] ? .timeout : nil)
+        }
+    }
+
     func testIOSWidgetCachedHealthAndLegacyMirrorUseTheSameLatestResult() async throws {
         let focused = HostConfig(displayName: "Focused", address: "focused.example")
         let peer = HostConfig(displayName: "Peer", address: "peer.example")
@@ -114,12 +142,19 @@ final class IOSResourceEfficiencyTests: XCTestCase {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        for samples in [[success, failure], [success, failure, recovered]] {
+        for samples in [[failure], [success, failure], [success, failure, recovered]] {
             let latest = try XCTUnwrap(samples.last)
             let presentation = PingScopeIOSFocusedPeerPresentation(
                 hosts: [focused, peer], selectedHostID: focused.id,
                 selectedHealth: nil, samplesByHost: [peer.id: samples]
             )
+            let row = try XCTUnwrap(presentation.rows.first { $0.hostID == peer.id })
+            XCTAssertTrue(row.hasMeasurements)
+            XCTAssertFalse(try XCTUnwrap(presentation.rows.first { $0.hostID == focused.id }).hasMeasurements)
+            if samples == [failure] {
+                XCTAssertTrue(row.samples.isEmpty)
+                XCTAssertTrue(PingScopeIOSHostScopePresentation.activityRows(from: [row])[0].hasMeasurements)
+            }
             let snapshot = PingScopeIOSWidgetSnapshotBuilder.make(
                 savedHosts: [focused, peer], liveSnapshots: [],
                 cachedRows: presentation.rows, cachedSeries: presentation.graphSeries,

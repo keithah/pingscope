@@ -253,11 +253,13 @@ struct StatusPopoverView: View {
                 }
 
             VStack(alignment: .leading, spacing: 13) {
-                Text.endpointCaption(endpointCaption, underliningAddress: presentation.primaryHost?.address ?? "")
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .copyableAddress(presentation.primaryHost?.address ?? "", label: endpointCaption)
+                if !presentation.popoverShowsAllHosts {
+                    Text.endpointCaption(endpointCaption, underliningAddress: presentation.primaryHost?.address ?? "")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .copyableAddress(presentation.primaryHost?.address ?? "", label: endpointCaption)
+                }
                 statRow(["Min", "Avg", "Max"], [
                     latency(presentation.displayPresentation.primaryStats.minimumMilliseconds),
                     latency(presentation.displayPresentation.primaryStats.averageMilliseconds),

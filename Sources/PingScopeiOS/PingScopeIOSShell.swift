@@ -1725,7 +1725,7 @@ public struct PingScopeIOSRootView: View {
         showsActiveStar: Bool = false
     ) -> some View {
         let color = presentation.resolvedColor.swiftUIColor
-        let hasData = !row.samples.isEmpty
+        let hasData = row.hasMeasurements
         let graphData = allHostsGraphPresentation.graphData(for: row, scope: hostScope)
         return HStack(spacing: 10) {
             Circle()
