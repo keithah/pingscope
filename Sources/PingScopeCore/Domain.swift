@@ -294,9 +294,9 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
 
     /// Re-attaches preserved foreign raw values after an edit that did not
     /// change the corresponding field (draft round-trip), keeping safe local
-    /// fallbacks only as non-persisted runtime values. Passing nil or a known
-    /// value for a field leaves it untouched here; drafts construct a fresh
-    /// host with fallbacks and call this only for preserved values.
+    /// fallbacks only as non-persisted runtime values. A nil or known method
+    /// clears the preserved method. Nil or known tier and notification values
+    /// leave those fields unchanged.
     public func preservingForeignRawValues(
         methodRawValue: String?,
         tierRawValue: String?,

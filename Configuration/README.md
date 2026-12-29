@@ -12,7 +12,9 @@ Separates Xcode infrastructure from Swift Package Manager source code, enabling 
 
 - **PingScope-AppStore.entitlements** (created in Plan 02)
   - Sandbox enabled (`com.apple.security.app-sandbox=true`)
-  - Network client access for HTTP ping monitoring
+  - Network client access, Wi-Fi information and location access
+  - Read and write access to files the user selects
+  - CloudKit, push notifications and the shared app group
   - Used by App Store build scheme
 
 - **PingScope-DeveloperID.entitlements** (created in Plan 02)

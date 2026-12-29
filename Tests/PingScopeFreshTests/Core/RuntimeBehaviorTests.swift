@@ -1212,6 +1212,31 @@ final class RuntimeBehaviorTests: XCTestCase {
         }
     }
 
+    func testPersistentHostFailureDoesNotMaskTheNextBroadOutage() {
+        let a = HostConfig(displayName: "A", address: "a.example")
+        let b = HostConfig(displayName: "B", address: "b.example")
+        let hosts = [a, b]
+        var health = Dictionary(uniqueKeysWithValues: hosts.map {
+            ($0.id, HostHealth(hostID: $0.id, thresholds: $0.thresholds))
+        })
+        var coordinator = BroadOutageAlertCoordinator()
+        let rules = NotificationRuleSet(cooldown: .zero)
+        health[b.id]?.ingest(.failure(hostID: b.id, reason: .timeout))
+        for _ in 0..<2 {
+            health[a.id]?.ingest(.failure(hostID: a.id, reason: .timeout))
+            guard case .internetLoss = coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules) else {
+                return XCTFail("A fresh threshold crossing must be detected even when B never recovered.")
+            }
+            coordinator.recordDelivered(.internetLoss, hosts: hosts, healthByHost: health)
+            health[a.id]?.ingest(.success(hostID: a.id, latency: .milliseconds(8)))
+            XCTAssertNil(coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules))
+            XCTAssertFalse(coordinator.shouldSuppressTransition(.hostDown(hostID: a.id), diagnosisAlert: nil, aggregateAlert: nil))
+        }
+        health[b.id]?.ingest(.success(hostID: b.id, latency: .milliseconds(7)))
+        XCTAssertEqual(coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules), .pathRecovered)
+        XCTAssertNil(coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules))
+    }
+
     func testBroadOutageRetiresDisjointOwnershipBeforeCountAndMissingSampleReturns() {
         let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
         let hostA = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)

@@ -57,6 +57,13 @@ public final class PingScopeIOSAppSessionModel {
         self.coordinator = coordinator
     }
 
+    /// Editing an inactive peer must not redirect a running focused session.
+    public static func selectionAfterSave(
+        _ host: HostConfig, scope: PingScopeIOSHostScope, currentHostID: UUID
+    ) -> UUID {
+        scope == .focused && host.isEnabled ? host.id : currentHostID
+    }
+
     /// Decides the persisted host-list mutation for a gateway detection while
     /// retaining the saved host identity, settings, order, and selection.
     public func gatewayHostUpdate(

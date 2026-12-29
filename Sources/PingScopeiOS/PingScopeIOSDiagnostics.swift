@@ -44,6 +44,13 @@ public struct PingScopeIOSDiagnosticsPrivacy: Equatable, Sendable {
 }
 
 public enum PingScopeIOSDiagnosticsBundle {
+    /// History, focused probes and cached peer rows can contain the same sample.
+    public static func recentSamples(from samples: [PingResult]) -> [PingResult] {
+        var seen = Set<UUID>()
+        let unique = samples.filter { seen.insert($0.id).inserted }
+        return Array(unique.sorted { $0.timestamp < $1.timestamp }.suffix(100))
+    }
+
     private static let networkNameExpression = try! NSRegularExpression(
         // Unquoted SSIDs can contain commas and semicolons. Only a line break
         // reliably ends a free-form value.

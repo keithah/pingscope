@@ -276,7 +276,11 @@ public actor HostStore {
     /// automatic preference). Automatic fallbacks re-evaluate when hosts change.
     private var primaryIsExplicit = false
 
-    public init(defaultHosts: [HostConfig] = HostConfig.defaultHosts(), primaryHostID: UUID? = nil) {
+    public init(
+        defaultHosts: [HostConfig] = HostConfig.defaultHosts(),
+        primaryHostID: UUID? = nil,
+        primaryIsExplicit: Bool = false
+    ) {
         let normalized = Self.coalescingManagedDefaultGatewayHosts(
             defaultHosts,
             primaryID: primaryHostID ?? HostConfig.preferredPrimary(in: defaultHosts)?.id
@@ -287,7 +291,12 @@ public actor HostStore {
             normalized.hosts.contains { $0.id == candidate } ? candidate : nil
         } ?? preferredID
         self.primaryID = resolvedID
-        self.primaryIsExplicit = primaryHostID != nil && resolvedID != nil && resolvedID != preferredID
+        self.primaryIsExplicit = primaryHostID != nil && resolvedID != nil
+            && (resolvedID != preferredID || (primaryIsExplicit && resolvedID == primaryHostID))
+    }
+
+    fileprivate func configuration() -> (hosts: [HostConfig], primaryID: UUID?, primaryIsExplicit: Bool) {
+        (orderedHosts, primaryHostID(), primaryIsExplicit)
     }
 
     public func hosts() -> [HostConfig] {
@@ -751,6 +760,7 @@ public actor PingRuntime {
     private var cachedHosts: [HostConfig] = []
     private var hostByID: [UUID: HostConfig] = [:]
     private var cachedPrimaryHostID: UUID?
+    private var cachedPrimaryIsExplicit = false
     private var broadOutageCoordinator = BroadOutageAlertCoordinator()
     private var lifecycleTestEventHandler: (@Sendable (RuntimeLifecycleTestEvent) -> Void)?
 
@@ -1373,10 +1383,12 @@ public actor PingRuntime {
     }
 
     private func refreshHostCache() async {
-        cachedHosts = HostConfig.sanitizedHosts(await hostStore.hosts())
+        let configuration = await hostStore.configuration()
+        cachedHosts = HostConfig.sanitizedHosts(configuration.hosts)
         hostByID = Dictionary(uniqueKeysWithValues: cachedHosts.map { ($0.id, $0) })
-        let primaryID = await hostStore.primaryHostID()
+        let primaryID = configuration.primaryID
         cachedPrimaryHostID = cachedHosts.contains { $0.id == primaryID } ? primaryID : HostConfig.preferredPrimary(in: cachedHosts)?.id
+        cachedPrimaryIsExplicit = configuration.primaryIsExplicit && cachedPrimaryHostID == primaryID
         alertEngine.prune(activeHostIDs: Set(cachedHosts.map(\.id)))
     }
 
@@ -1388,6 +1400,7 @@ public actor PingRuntime {
         RuntimeSnapshot(
             hosts: cachedHosts,
             primaryHostID: cachedPrimaryHostID,
+            primaryIsExplicit: cachedPrimaryIsExplicit,
             healthByHost: healthByHost,
             samplesByHost: samplesByHost
         )
@@ -1594,17 +1607,20 @@ struct RuntimeAlertEventBuffer {
 public struct RuntimeSnapshot: Sendable, Equatable {
     public var hosts: [HostConfig]
     public var primaryHostID: UUID?
+    public var primaryIsExplicit: Bool
     public var healthByHost: [UUID: HostHealth]
     public var samplesByHost: [UUID: SampleSeries]
 
     public init(
         hosts: [HostConfig],
         primaryHostID: UUID?,
+        primaryIsExplicit: Bool = false,
         healthByHost: [UUID: HostHealth],
         samplesByHost: [UUID: SampleSeries]
     ) {
         self.hosts = hosts
         self.primaryHostID = primaryHostID
+        self.primaryIsExplicit = primaryIsExplicit
         self.healthByHost = healthByHost
         self.samplesByHost = samplesByHost
     }

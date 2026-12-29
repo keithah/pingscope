@@ -4,6 +4,46 @@ import PingScopeCore
 
 final class LiveMonitorSessionControllerTests: XCTestCase {
     @MainActor
+    func testHostMutationQueueReservesDeletionAndRestoreWhileFirstUploadIsBlocked() async {
+        let mutations = PingScopeIOSHostMutationQueue()
+        let gate = IOSLifecycleGate()
+        let reserved = expectation(description: "all edits reserved before first send returns")
+        let sent = expectation(description: "all sends finished")
+        var reservations: [String] = []
+        var uploads: [String] = []
+        for action in ["edit", "delete", "restore"] {
+            mutations.enqueue {
+                reservations.append(action)
+                if action == "restore" { reserved.fulfill() }
+            } upload: {
+                XCTAssertTrue(reservations.contains(action))
+                if action == "edit" { await gate.block() }
+                uploads.append(action)
+                if action == "restore" { sent.fulfill() }
+            }
+        }
+        await fulfillment(of: [reserved], timeout: 2)
+        XCTAssertEqual(reservations, ["edit", "delete", "restore"])
+        XCTAssertTrue(uploads.isEmpty)
+        await gate.release()
+        await fulfillment(of: [sent], timeout: 2)
+        XCTAssertEqual(uploads, reservations)
+    }
+
+    @MainActor
+    func testSavingDisabledPeerPreservesTheMonitoredSelection() {
+        let focused = UUID()
+        var peer = HostConfig(displayName: "Peer", address: "peer.example")
+        let selection = PingScopeIOSAppSessionModel.selectionAfterSave
+        XCTAssertEqual(selection(peer, .focused, focused), peer.id)
+        XCTAssertEqual(selection(peer, .allHosts, focused), focused)
+        peer.isEnabled = false
+        XCTAssertEqual(selection(peer, .focused, focused), focused)
+        XCTAssertEqual(selection(peer, .focused, peer.id), peer.id)
+        XCTAssertEqual(selection(peer, .allHosts, focused), focused)
+    }
+
+    @MainActor
     func testInitialContinuousLiveActivityRequestHasRollingStaleDeadline() {
         let now = Date(timeIntervalSince1970: 500)
 

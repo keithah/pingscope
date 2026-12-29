@@ -43,9 +43,8 @@ final class SoftwareUpdateController: ObservableObject {
             // The auto-check setting changes outside our control (Sparkle's
             // first-launch prompt, the user toggling it elsewhere): observe
             // it so the status text follows the real configuration instead
-            // of the value read once at init. Reassigning the transient
-            // message (even to nil) publishes, so the view re-reads the
-            // computed status.
+            // of the value read once at init. Notify the view directly so
+            // a settings change does not clear transient update feedback.
             automaticallyChecksObservation = updaterController.updater.observe(
                 \.automaticallyChecksForUpdates,
                 options: [.new]

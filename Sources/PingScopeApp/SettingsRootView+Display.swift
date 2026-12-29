@@ -75,8 +75,11 @@ extension SettingsRootView {
                 }
                 SettingsRow(systemImage: "scope", tint: .gray, title: "Position") {
                     Button("Reset Overlay Position") {
-                        model.resetOverlayFrame()
-                        AppDelegate.shared?.resetOverlayFrame()
+                        if let delegate = AppDelegate.shared {
+                            delegate.resetOverlayFrame()
+                        } else {
+                            model.resetOverlayFrame()
+                        }
                     }
                 }
             }

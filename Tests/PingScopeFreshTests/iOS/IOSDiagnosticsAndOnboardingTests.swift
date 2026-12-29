@@ -33,6 +33,20 @@ final class IOSDiagnosticsAndOnboardingTests: XCTestCase {
         XCTAssertTrue(first); XCTAssertTrue(changed); XCTAssertTrue(returned); XCTAssertFalse(repeated); XCTAssertTrue(elapsed)
     }
 
+    func testDiagnosticsKeepsNewestUniqueSamplesAcrossHosts() {
+        let now = Date()
+        let failure = PingResult.failure(hostID: UUID(), reason: .timeout, timestamp: now)
+        let peer = UUID()
+        let older = (1...100).map { age in
+            PingResult.success(hostID: peer, latency: .milliseconds(8), timestamp: now.addingTimeInterval(-Double(age)))
+        }
+        let selected = PingScopeIOSDiagnosticsBundle.recentSamples(from: [failure, failure] + older)
+        XCTAssertEqual(selected.count, 100)
+        XCTAssertEqual(selected.last?.id, failure.id)
+        XCTAssertEqual(selected.first?.id, older[98].id)
+        XCTAssertEqual(Set(selected.map(\.id)).count, 100)
+    }
+
     func testDiagnosticsBundleContainsAppMetadataConfigurationAndLog() {
         let bundle = PingScopeIOSDiagnosticsBundle.text(
             metadata: .init(appName: "PingScope", version: "2.0", build: "200", buildFlavor: "App Store"),

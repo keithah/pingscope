@@ -398,6 +398,29 @@ final class HostConfigPersistenceTests: XCTestCase {
         XCTAssertEqual(reloaded.hosts.first?.method, .tcp)
     }
 
+    func testExplicitGatewayMatchingAutomaticChoiceSurvivesRelaunch() async throws {
+        let suite = "PrimaryIntent.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gateway = HostConfig.defaultGatewayHost(address: "192.168.42.1")
+        let internet = HostConfig(displayName: "Internet", address: "example.org")
+        try UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+            .save(SharedHostStoreState(hosts: [gateway], primaryHostID: gateway.id))
+        let persistence = HostConfigPersistence(defaults: defaults)
+        let store = persistence.loadInitialConfiguration { _ in }.makeHostStore()
+        let runtime = PingRuntime(hostStore: store, scheduler: MeasurementScheduler(probeFactory: DefaultProbeFactory()))
+        for explicit in [false, true, false] {
+            if explicit { await store.selectPrimaryHost(gateway.id) }
+            else { await store.reset(defaultHosts: [gateway]) }
+            let snapshot = await runtime.currentSnapshot()
+            XCTAssertNotNil(persistence.persist(snapshot) { _ in })
+            let relaunched = HostConfigPersistence(defaults: defaults).loadInitialConfiguration { _ in }.makeHostStore()
+            await relaunched.upsert(internet)
+            let primary = await relaunched.primaryHostID()
+            XCTAssertEqual(primary, explicit ? gateway.id : internet.id)
+        }
+    }
+
     func testPersistedDefaultGatewayPrimaryMovesToInternetHostOnce() throws {
         let suiteName = "HostConfigPersistenceTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

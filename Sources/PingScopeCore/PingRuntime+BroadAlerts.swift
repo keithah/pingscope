@@ -8,6 +8,7 @@ enum BroadOutageAggregateCandidate: Equatable {
 struct BroadOutageAlertCoordinator {
     private var aggregateInternetOutageActive = false
     private var pathAlertActive = false
+    private var pendingAggregateRecovery = false
     private var outageHostIDs: Set<UUID> = []
     private var recoverySuppressionHostIDs: Set<UUID> = []
 
@@ -27,6 +28,7 @@ struct BroadOutageAlertCoordinator {
         outageHostIDs.formIntersection(alertableHostIDs)
         if outageHostIDs.isEmpty {
             aggregateInternetOutageActive = false
+            pendingAggregateRecovery = false
             pathAlertActive = false
         }
         guard rules.isEnabled, alertableHostIDs.count > 1 else {
@@ -40,8 +42,9 @@ struct BroadOutageAlertCoordinator {
             // lose that recovery. Disjoint ownership was already retired above.
             if !rules.isEnabled {
                 pathAlertActive = false
+                pendingAggregateRecovery = false
             }
-            if !pathAlertActive {
+            if !pathAlertActive && !pendingAggregateRecovery {
                 outageHostIDs.removeAll()
             }
             return nil
@@ -72,16 +75,22 @@ struct BroadOutageAlertCoordinator {
             return .internetLoss(latestResults)
         }
 
-        if aggregateInternetOutageActive, failedHostIDs.isEmpty {
+        // Below the threshold, a remaining failure must not suppress a new
+        // outage. Keep the recovery notification pending until all hosts reply.
+        if aggregateInternetOutageActive {
             aggregateInternetOutageActive = false
+            pendingAggregateRecovery = pendingAggregateRecovery || pathAlertActive
+            pathAlertActive = false
+        }
+        if pendingAggregateRecovery, failedHostIDs.isEmpty {
             // The path has been observed recovered, so clear the flag whether
             // or not a recovery notification is currently deliverable.
             // Leaving it set would black out all alerts for a later outage
             // that begins while recovery delivery is disabled.
-            let wasPathAlertActive = pathAlertActive
+            pendingAggregateRecovery = false
             pathAlertActive = false
             outageHostIDs.removeAll()
-            if wasPathAlertActive, shouldDeliverPathRecovered(rules: rules) {
+            if shouldDeliverPathRecovered(rules: rules) {
                 return .pathRecovered
             }
         }
@@ -91,7 +100,8 @@ struct BroadOutageAlertCoordinator {
     /// Called only when the path has been observed fully reachable. Clearing
     /// is unconditional; delivery depends on the current rules.
     mutating func pathRecoveredAlertIfNeeded(rules: NotificationRuleSet) -> AlertDecision? {
-        let wasPathAlertActive = pathAlertActive
+        let wasPathAlertActive = pathAlertActive || pendingAggregateRecovery
+        pendingAggregateRecovery = false
         pathAlertActive = false
         outageHostIDs.removeAll()
         guard wasPathAlertActive, shouldDeliverPathRecovered(rules: rules) else { return nil }
@@ -121,6 +131,7 @@ struct BroadOutageAlertCoordinator {
             recoverySuppressionHostIDs.formUnion(Self.currentFailingAlertableHostIDs(hosts: hosts, healthByHost: healthByHost))
         case .pathRecovered:
             aggregateInternetOutageActive = false
+            pendingAggregateRecovery = false
             pathAlertActive = false
             outageHostIDs.removeAll()
         default:
@@ -155,6 +166,7 @@ struct BroadOutageAlertCoordinator {
 
     mutating func reset() {
         aggregateInternetOutageActive = false
+        pendingAggregateRecovery = false
         pathAlertActive = false
         outageHostIDs.removeAll()
         recoverySuppressionHostIDs.removeAll()

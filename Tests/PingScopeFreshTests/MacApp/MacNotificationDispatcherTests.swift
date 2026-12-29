@@ -143,6 +143,21 @@ final class MacNotificationDispatcherTests: XCTestCase {
         await waitUntil("denial overrides the grant") { @MainActor in model.notificationPermissionState == .denied }
     }
 
+    func testEnablingNotificationsRequestsPermissionFromUnknownState() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        let suite = "tests.permission.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let model = PingScopeModel(cloudSyncDefaultsSuiteName: suite, notificationDispatcher: dispatcher)
+        let previous = model.notificationRules
+        defer { model.notificationRules = previous }
+        XCTAssertEqual(model.notificationPermissionState, .unknown)
+        model.setNotificationsEnabled(true)
+        await waitUntil("prompt from unknown state") { await center.requestCount == 1 }
+        await center.finishRequest(state: .authorized, returned: true)
+        await waitUntil("permission granted") { @MainActor in model.notificationPermissionState == .authorized }
+    }
+
     func testModelCanRecheckPermissionAfterDeadlineAndAcceptLateAnswer() async {
         let center = NotificationOperationProbe(state: .notDetermined)
         let dispatcher = MacNotificationDispatcher(

@@ -235,7 +235,6 @@ public enum HistoryExporter {
         columns.append(number(starlink?.fractionObstructed))
         columns.append(number(starlink?.last24hObstructedSeconds))
         columns.append(starlink?.activeAlerts.joined(separator: "|") ?? "")
-        let numericColumns: Set<Int> = [4, 6, 10, 11, 12, 13, 14]
         return columns.enumerated().map { index, column in
             csvEscape(column, numeric: numericColumns.contains(index))
         }.joined(separator: ",")
@@ -348,26 +347,33 @@ public enum HistoryExporter {
         return String(value)
     }
 
-    private static var csvHeader: String {
-        [
-            "timestamp",
-            "host",
-            "address",
-            "method",
-            "port",
-            "result",
-            "latency_ms",
-            "failure_reason",
-            "note",
-            "starlink_state",
-            "starlink_drop_rate",
-            "starlink_downlink_bps",
-            "starlink_uplink_bps",
-            "starlink_fraction_obstructed",
-            "starlink_last_24h_obstructed_s",
-            "starlink_alerts"
-        ].joined(separator: ",")
-    }
+    private static let numericColumns: Set<Int> = {
+        let names: Set<String> = [
+            "port", "latency_ms", "starlink_drop_rate", "starlink_downlink_bps",
+            "starlink_uplink_bps", "starlink_fraction_obstructed", "starlink_last_24h_obstructed_s"
+        ]
+        return Set(csvFields.indices.filter { names.contains(csvFields[$0]) })
+    }()
+
+    private static let csvHeader = csvFields.joined(separator: ",")
+    private static let csvFields = [
+        "timestamp",
+        "host",
+        "address",
+        "method",
+        "port",
+        "result",
+        "latency_ms",
+        "failure_reason",
+        "note",
+        "starlink_state",
+        "starlink_drop_rate",
+        "starlink_downlink_bps",
+        "starlink_uplink_bps",
+        "starlink_fraction_obstructed",
+        "starlink_last_24h_obstructed_s",
+        "starlink_alerts"
+    ]
 
 }
 

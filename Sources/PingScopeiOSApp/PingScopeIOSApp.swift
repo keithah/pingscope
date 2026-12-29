@@ -407,8 +407,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private var pathUpdateGeneration: UInt = 0
     private var wifiFetchTask: Task<Void, Never>?
     private var wifiFetchPendingRefetch = false
-    private var cloudHostReservationTask: Task<Void, Never>?
-    private var cloudHostUploadTask: Task<Void, Never>?
+    private let cloudHostMutations = PingScopeIOSHostMutationQueue()
 
     init() {
         // Hosts live in the shared app-group suite so intent/extension
@@ -760,7 +759,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
             guard let self else { return }
             let log = await DebugLog.recentText()
             guard self.diagnosticsExportGeneration == generation else { return }
-            let samples = Array((historySamples + snapshot.series.samples + allHostRows.flatMap(\.samples)).suffix(100))
+            let samples = PingScopeIOSDiagnosticsBundle.recentSamples(
+                from: historySamples + snapshot.series.samples + allHostRows.flatMap(\.samples)
+            )
             let text = PingScopeIOSDiagnosticsBundle.text(
                 metadata: diagnosticsMetadata,
                 logText: log,
@@ -893,12 +894,15 @@ private final class PingScopeIOSAppModel: ObservableObject {
         } else {
             hosts.append(normalizedHost)
         }
-        if hostScope == .focused, normalizedHost.id != snapshot.host.id {
+        let selection = PingScopeIOSAppSessionModel.selectionAfterSave(
+            normalizedHost, scope: hostScope, currentHostID: snapshot.host.id
+        )
+        if selection != snapshot.host.id {
             hostSelectionGeneration &+= 1
         }
         let persisted = persistLocalHostState(
             hosts: hosts,
-            selectedHostID: hostScope == .focused ? normalizedHost.id : snapshot.host.id,
+            selectedHostID: selection,
             hostScope: hostScope
         )
         hosts = persisted.hosts
@@ -919,6 +923,11 @@ private final class PingScopeIOSAppModel: ObservableObject {
                             model.replaceRememberedFocusedHost(savedHost)
                         }
                         _ = await model.reconcileAllHostsAndRestorePostconditions(context: context)
+                        return
+                    }
+                    // Another selection can finish while this edit waits in the lifecycle queue.
+                    guard model.snapshot.host.id == savedHost.id else {
+                        await model.publishWidgetSnapshot()
                         return
                     }
                     model.cancelRefreshLoop()
@@ -986,22 +995,12 @@ private final class PingScopeIOSAppModel: ObservableObject {
         guard hosts.count > 1 else { return }
         hosts.removeAll { $0.id == hostID }
         if let cloudSyncService {
-            // Write the tombstone OUTSIDE the upload queue. enqueueCloudUpload
-            // waits for any in-flight upload before running its operation, and
-            // a quit during that wait would lose the tombstone — the cloud
-            // record would then resurrect the host on the next fetch. The
-            // queued deleteHost re-marks idempotently before uploading.
+            // Persist the tombstone before waiting for the network. A later
+            // restore must reserve its edit after this local deletion.
             let deletionSnapshotOrder = CloudSyncHostSnapshotOrder()
-            let previousReservation = cloudHostReservationTask
-            let tombstone = Task {
-                // A later restore must observe this tombstone before reserving
-                // its edit, without waiting for an earlier network upload.
-                await previousReservation?.value
+            cloudHostMutations.enqueue {
                 await cloudSyncService.markHostDeletion(hostID, snapshotOrder: deletionSnapshotOrder)
-            }
-            cloudHostReservationTask = tombstone
-            enqueueCloudUpload {
-                await tombstone.value
+            } upload: {
                 await cloudSyncService.deleteHost(id: hostID, snapshotOrder: deletionSnapshotOrder)
             }
         }
@@ -1952,32 +1951,14 @@ private final class PingScopeIOSAppModel: ObservableObject {
         // work; startup fetches must see its floor after a quit. This
         // reservation is separate from upload acknowledgement. Keep
         // sends serialized and off the local settings save path.
-        let previousReservation = cloudHostReservationTask
-        let reservation = Task {
-            // Separate actor hops are not FIFO; preserve local save order
-            // without waiting for any earlier network upload.
-            await previousReservation?.value
+        cloudHostMutations.enqueue {
             await cloudSyncService.reserveHostEdits(
                 [savedHost], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
             )
-        }
-        cloudHostReservationTask = reservation
-        enqueueCloudUpload {
-            await reservation.value
+        } upload: {
             await cloudSyncService.uploadHosts(
                 [savedHost], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder
             )
-        }
-    }
-
-    /// Serializes CloudKit host uploads/deletes: unordered unstructured
-    /// tasks could land an older snapshot after a newer edit (or after a
-    /// delete), resurrecting stale state until the next save.
-    private func enqueueCloudUpload(_ operation: @escaping @Sendable () async -> Void) {
-        let previous = cloudHostUploadTask
-        cloudHostUploadTask = Task {
-            await previous?.value
-            await operation()
         }
     }
 

@@ -18,14 +18,13 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertFalse(save.contains("uploadHosts("))
 
         let helperStart = try XCTUnwrap(source.range(of: "private func enqueueCloudHostEdit("))
-        let helperEnd = try XCTUnwrap(source.range(of: "private func enqueueCloudUpload(", range: helperStart.upperBound..<source.endIndex))
+        let helperEnd = try XCTUnwrap(source.range(of: "private func persistLocalHostState(", range: helperStart.upperBound..<source.endIndex))
         let helper = source[helperStart.lowerBound..<helperEnd.lowerBound]
         XCTAssertNotNil(helper.range(of: #"reserveHostEdits\(\s*\[savedHost\], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder"#, options: .regularExpression))
         XCTAssertNotNil(helper.range(of: #"uploadHosts\(\s*\[savedHost\], modifiedAt: uploadModifiedAt, snapshotOrder: uploadSnapshotOrder"#, options: .regularExpression))
-        XCTAssertTrue(helper.contains("await previousReservation?.value"))
-        XCTAssertTrue(helper.contains("cloudHostReservationTask = reservation"))
-        XCTAssertTrue(helper.contains("await reservation.value"))
-        XCTAssertTrue(source.contains("cloudHostReservationTask = tombstone"), "delete-before-restore ordering remains in the same chain")
+        XCTAssertTrue(helper.contains("cloudHostMutations.enqueue"))
+        XCTAssertTrue(source.contains("cloudHostMutations.enqueue {\n                await cloudSyncService.markHostDeletion"),
+                      "tombstones must use the same queue as host edits")
     }
 
     func testIOSAutomaticGatewayPersistenceQueuesOnlyTheResolvedUpdatedOrCreatedHost() throws {
@@ -1272,7 +1271,27 @@ final class BuildGraphOptimizationTests: XCTestCase {
             let range = try XCTUnwrap(Range(match.range(at: 1), in: anchor))
             XCTAssertEqual(String(anchor[range]), expectedURL, "The download control must use the current release fallback")
         }
-        XCTAssertTrue(publisher.contains("stamp_site_release_fallbacks"))
+        // Exercise only the stamping function on a copy. The publisher itself
+        // has signing, release and deployment side effects.
+        let start = try XCTUnwrap(publisher.range(of: "stamp_site_release_fallbacks() {"))
+        let end = try XCTUnwrap(publisher.range(of: "\n}", range: start.upperBound..<publisher.endIndex))
+        let stamp = publisher[start.lowerBound..<end.upperBound]
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let copy = directory.appendingPathComponent("index.html")
+        try site.write(to: copy, atomically: true, encoding: .utf8)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.arguments = ["-c", "\(stamp)\nstamp_site_release_fallbacks \"$1\" 9.8.7", "test", directory.path]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let stamped = try String(contentsOf: copy, encoding: .utf8)
+        XCTAssertEqual(stamped.components(separatedBy: "releases/download/v9.8.7/PingScope-v9.8.7.dmg").count - 1, 2)
+        XCTAssertTrue(stamped.contains(#"id="release-asset">PingScope-v9.8.7.dmg"#))
+        XCTAssertTrue(stamped.contains("Latest Developer ID release: v9.8.7. Download information"))
         XCTAssertTrue(publisher.contains("stamp_site_release_fallbacks \"${pages_dir}\" \"${version}\""))
     }
 

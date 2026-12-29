@@ -403,6 +403,27 @@ public final class PingScopeIOSLifecycleOperationQueue {
     }
 }
 
+/// Keep local edits and tombstones in order even when the network stalls.
+/// Every send waits for its own durable reservation and the previous send.
+@MainActor
+public final class PingScopeIOSHostMutationQueue {
+    private let reservations = PingScopeIOSLifecycleOperationQueue()
+    private let uploads = PingScopeIOSLifecycleOperationQueue()
+
+    public init() {}
+
+    public func enqueue(
+        reserve: @escaping @MainActor () async -> Void,
+        upload: @escaping @MainActor () async -> Void
+    ) {
+        let reservation = reservations.enqueue(reserve)
+        uploads.enqueue {
+            await reservation.value
+            await upload()
+        }
+    }
+}
+
 public struct PingScopeIOSActivityOwnershipLease: Equatable, Sendable {
     fileprivate let generation: UInt64
 }

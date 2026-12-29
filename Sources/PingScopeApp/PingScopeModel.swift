@@ -557,7 +557,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 samplesByHost: [:]
             )
         )
-        let hostStore = HostStore(defaultHosts: loadedHosts.hosts, primaryHostID: loadedHosts.primaryHostID)
+        let hostStore = loadedHosts.makeHostStore()
         let probeFactory = DefaultProbeFactory()
         let networkCaptureStore = NetworkCaptureSnapshotStore()
         self.networkCaptureStore = networkCaptureStore
@@ -660,7 +660,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // On enable, the service fetches remote state before publishing its
         // reconciled initial snapshot and recovering unacknowledged versions.
         self.cloudHostSyncCache = CloudHostSyncCache(loadedHosts: loadedHosts.hosts)
-        self.overlayFrame = UITestingEnvironment.defaults.overlayFrame ?? NSRect(x: 80, y: 620, width: 240, height: 96)
+        self.overlayFrame = UITestingEnvironment.defaults.overlayFrame ?? Self.defaultOverlayFrame
         // The property defaults are factory hosts; the loaded configuration
         // must be installed before anything reads configuredHosts (Settings
         // list, CloudKit activation below) or it would act on phantom hosts
@@ -1213,7 +1213,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     func setNotificationsEnabled(_ isEnabled: Bool) {
         notificationRules.isEnabled = isEnabled
-        guard isEnabled, notificationPermissionState == .notDetermined else { return }
+        guard isEnabled else { return }
         requestNotificationPermission()
     }
 
@@ -1447,11 +1447,13 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         persistOverlayFrame(notification)
     }
 
+    private static let defaultOverlayFrame = NSRect(x: 80, y: 620, width: 240, height: 96)
+
     func resetOverlayFrame() {
         // Cancel any pending debounced persist so a drag just before Reset
         // cannot write the pre-reset frame back over it.
         cancelPendingOverlayFramePersist()
-        overlayFrame = NSRect(x: 80, y: 620, width: 240, height: 96)
+        overlayFrame = Self.defaultOverlayFrame
         UITestingEnvironment.defaults.overlayFrame = overlayFrame
     }
 

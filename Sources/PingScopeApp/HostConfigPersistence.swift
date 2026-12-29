@@ -4,11 +4,17 @@ import PingScopeCore
 struct PersistedHostState: Equatable {
     var hosts: [HostConfig]
     var primaryHostID: UUID?
+    var primaryIsExplicit = false
 }
 
 struct LoadedHostConfiguration {
     var hosts: [HostConfig]
     var primaryHostID: UUID?
+    var primaryIsExplicit = false
+
+    func makeHostStore() -> HostStore {
+        HostStore(defaultHosts: hosts, primaryHostID: primaryHostID, primaryIsExplicit: primaryIsExplicit)
+    }
 }
 
 enum StoredHostConfigs {
@@ -26,6 +32,8 @@ final class HostConfigPersistence {
     private var preservesUndecodableData = false
     private var pendingMigratedPrimaryID: UUID?
     private let seededDefaultsKey = "didSeedDefaultHosts"
+    // Selection intent belongs to this Mac and must match the persisted host.
+    private let explicitPrimaryKey = "PingScope.ExplicitPrimaryHostID"
     static let cloudflareMigrationKey = "didMigrateCloudflareTCPToHTTPS"
     static let undecodableBackupKey = "hostConfigsUndecodableBackup"
     static let movedPrimaryOffGatewayKey = "didMovePrimaryOffDefaultGateway"
@@ -74,7 +82,11 @@ final class HostConfigPersistence {
         let hosts = sanitizedHosts
         lastObservedSharedState = sharedStore.load().state.map(Self.sanitizedSharedState)
         let resolvedPrimaryID = movePrimaryOffDefaultGatewayIfNeeded(primaryHostID, hosts: hosts, logger: logger)
-        return LoadedHostConfiguration(hosts: hosts, primaryHostID: resolvedPrimaryID)
+        return LoadedHostConfiguration(
+            hosts: hosts,
+            primaryHostID: resolvedPrimaryID,
+            primaryIsExplicit: resolvedPrimaryID != nil && defaults.string(forKey: explicitPrimaryKey) == resolvedPrimaryID?.uuidString
+        )
     }
 
     /// Earlier builds could leave the router as the primary host (adding the
@@ -108,7 +120,10 @@ final class HostConfigPersistence {
         guard !preservesUndecodableData else { return nil }
         let hosts = HostConfig.sanitizedHosts(snapshot.hosts)
         let primaryHostID = hosts.contains { $0.id == snapshot.primaryHostID } ? snapshot.primaryHostID : HostConfig.preferredPrimary(in: hosts)?.id
-        let hostState = PersistedHostState(hosts: hosts, primaryHostID: primaryHostID)
+        let hostState = PersistedHostState(
+            hosts: hosts, primaryHostID: primaryHostID,
+            primaryIsExplicit: snapshot.primaryIsExplicit && snapshot.primaryHostID == primaryHostID
+        )
         let latest = sharedStore.load().state.map(Self.sanitizedSharedState)
         let desired = SharedHostStoreState(
             hosts: hosts,
@@ -138,6 +153,11 @@ final class HostConfigPersistence {
         // the app yet, and must not look like a local deletion next time.
         let persisted = sharedStore.load().state.map(Self.sanitizedSharedState) ?? resolved
         lastPersistedHostState = hostState
+        if hostState.primaryIsExplicit, let primaryHostID, persisted.primaryHostID == primaryHostID {
+            defaults.set(primaryHostID.uuidString, forKey: explicitPrimaryKey)
+        } else {
+            defaults.removeObject(forKey: explicitPrimaryKey)
+        }
         // One-time migration gate: the first successful save with no
         // legacy-shape host latches it (a host synced from another device
         // was already migrated there; a legacy host deliberately re-added

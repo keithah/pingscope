@@ -80,20 +80,36 @@ struct OverlayView: View {
             }
     }
 
+    @ViewBuilder
+    private func focusedRingReading(size: CGFloat) -> some View {
+        let presentation = viewModel.presentation
+        if !presentation.showsAllHosts {
+            Text(presentation.menuBarState.text)
+                .font(.system(size: size, weight: .semibold, design: .monospaced))
+                .foregroundStyle(focusedRingColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+                .padding(.horizontal, 7)
+        }
+    }
+
     private var ringCompact: some View {
         let presentation = viewModel.presentation
         return HStack(spacing: 10) {
             PulseHealthRing(progress: ringProgress, color: focusedRingColor, lineWidth: 6)
                 .frame(width: 58, height: 58)
+                .overlay { focusedRingReading(size: 14) }
             VStack(alignment: .leading, spacing: 2) {
                 if presentation.showsAllHosts {
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
                         Text(latencyNumberText)
                             .font(.system(size: 24, weight: .semibold, design: .monospaced))
                             .foregroundStyle(focusedRingColor)
-                        Text("ms")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                        if presentation.menuBarState.text.hasSuffix("ms") {
+                            Text("ms")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 } else {
                     Text(presentation.primaryHostAddress)
@@ -125,6 +141,7 @@ struct OverlayView: View {
         return HStack(spacing: 12) {
             PulseHealthRing(progress: ringProgress, color: focusedRingColor, lineWidth: 8)
                 .frame(width: 76, height: 76)
+                .overlay { focusedRingReading(size: 18) }
             VStack(alignment: .leading, spacing: 5) {
                 if presentation.showsAllHosts {
                     HStack(alignment: .firstTextBaseline, spacing: 2) {

@@ -1270,6 +1270,7 @@ public actor PingScopeCloudSyncService {
     private var hostDeletionRetryWindow: (startedAt: ContinuousClock.Instant, delay: Duration)?
     private var hostDeletionDeferredIDs: Set<UUID> = []
     private var hostDeletionRetryBlocksAll = false
+    private var hostDeletionRetryFailures = 0
 
     /// A scan is settled only after both its worker and any continuation end.
     var isSampleDrainIdle: Bool {
@@ -1503,9 +1504,15 @@ public actor PingScopeCloudSyncService {
         zoneReplayTask = Task { [weak self] in await self?.replayPendingHosts() }
     }
 
+    /// Compatibility entry point for callers that have already persisted samples.
+    /// The durable outbox is authoritative, including any intervening deletions.
     @discardableResult
-    public func uploadSamples(_ samples: [PingResult]) async -> Bool {
-        _ = samples
+    public func uploadSamples(_: [PingResult]) async -> Bool {
+        await flushPendingChanges()
+    }
+
+    @discardableResult
+    public func flushPendingChanges() async -> Bool {
         let drained = await flushSampleDrain()
         if isSyncEnabled {
             // Pending deletions must progress even if the sample queue never
@@ -1678,12 +1685,15 @@ public actor PingScopeCloudSyncService {
             let revision = hostStore.revision()
             let snapshot = hostStore.load()
             guard snapshot.source != .unreadable else { throw CloudSyncHostSnapshotUnstableError() }
-            let hosts = snapshot.state?.hosts ?? requestedHosts
+            // A legacy NaN threshold compares unequal across two decodes.
+            // Plan and validate the same normalized hosts the app can persist.
+            let hosts = HostConfig.sanitizedHosts(snapshot.state?.hosts ?? requestedHosts)
             let planned = await versions.initialVersions(
                 for: hosts, capturedAt: Date(), snapshotOrder: order, skipUnchanged: canSkip
             )
             let check = hostStore.load()
-            if check.source == snapshot.source, check.state?.hosts == snapshot.state?.hosts,
+            if check.source == snapshot.source,
+               HostConfig.sanitizedHosts(check.state?.hosts ?? requestedHosts) == hosts,
                hostStore.revision() == revision {
                 return planned
             }
@@ -2306,10 +2316,17 @@ public actor PingScopeCloudSyncService {
             let eligible = ids.filter { currentIDs.contains($0) && !hostDeletionDeferredIDs.contains($0) }
             guard !eligible.isEmpty else { return ([], nil) as DeletionUploadResult }
             let result = await uploadDeletions(eligible, hostDeletionOrders: orders)
-            if let delay = result.retryAfter {
-                let unconfirmed = Set(eligible).subtracting(result.confirmedIDs ?? [])
-                if !unconfirmed.isEmpty {
+            guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return result }
+            let unconfirmed = Set(eligible).subtracting(result.confirmedIDs ?? [])
+            if !unconfirmed.isEmpty {
+                if let delay = result.retryAfter {
                     recordHostDeletionRetry(after: delay, ids: unconfirmed, blocksAll: result.confirmedIDs == nil)
+                } else if hostDeletionRetryTask == nil {
+                    // An offline send may have no server hint. Wake the drain
+                    // without blocking explicit retries or subsequent pages.
+                    let delay = Self.hostReplayDelay(previousFailures: hostDeletionRetryFailures, serverDelay: nil)
+                    hostDeletionRetryFailures = min(hostDeletionRetryFailures + 1, 6)
+                    armHostDeletionRetry(after: delay)
                 }
             }
             return result
@@ -2374,6 +2391,7 @@ public actor PingScopeCloudSyncService {
         // Reload IDs and capture orders after the delay; never replay the
         // failed batch after a newer delete, recreation, or remote acceptance.
         await drainPendingHostDeletions()
+        if hostDeletionRetryTask == nil { hostDeletionRetryFailures = 0 }
     }
 
     private func clearHostDeletionRetryWindow() {
@@ -2386,6 +2404,7 @@ public actor PingScopeCloudSyncService {
         hostDeletionRetryGeneration &+= 1
         hostDeletionRetryTask?.cancel()
         hostDeletionRetryTask = nil
+        hostDeletionRetryFailures = 0
         // Keep the remaining monotonic delay across same-session toggles and
         // account recovery. Opt-out cancels work without retrying early later.
     }

@@ -6,6 +6,42 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testInitialHostUploadNormalizesNonfiniteThresholdBeforeCheckingSnapshotStability() async throws {
+        let boundary = DrainHardeningBoundary()
+        var host = HostConfig(displayName: "Legacy", address: "example.org")
+        host.thresholds.degradedMilliseconds = .nan
+        let suite = "NonfiniteThreshold.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(try SharedHostStoreCodec.encode(.init(hosts: [host])), forKey: SharedHostStoreKeys.current)
+        let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        let service = makeService(history: DrainHardeningOutbox(), boundary: boundary, hostStore: store)
+        await service.setEnabled(true, hosts: [host])
+        let uploaded = await boundary.hostConfigs()
+        XCTAssertEqual(uploaded, [try XCTUnwrap(host.sanitizedForStorage())])
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testOfflineHostDeletionRetriesWithoutHintOrNewSample() async throws {
+        let boundary = DrainHardeningBoundary()
+        let sleeper = GatedBackoffRecordingSleeper()
+        defer { sleeper.cancelAll() }
+        let service = makeService(history: DrainHardeningOutbox(), boundary: boundary, sleep: { try await sleeper.sleep(for: $0) })
+        await service.setEnabled(true, hosts: [])
+        let id = UUID()
+        await boundary.failWholeUploads(count: 2, error: CKError(.networkUnavailable))
+        await service.deleteHost(id: id)
+        for attempt in 1...2 {
+            try await sleeper.waitForBackoffCount(attempt)
+            XCTAssertTrue(sleeper.releaseNext())
+        }
+        try await waitForDrain { await boundary.deletionBatches().count == 3 }
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches, [[id], [id], [id]])
+        XCTAssertEqual(sleeper.backoffDelays(), [.seconds(5), .seconds(10)])
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testHostReplayBacksOffAndHonorsLongerCloudKitDelays() {
         let schedule = (0...8).map {
             PingScopeCloudSyncService.hostReplayDelay(previousFailures: $0, serverDelay: nil)
@@ -509,8 +545,9 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
             _ = await service.uploadSamples([])
             let initial = await boundary.deletionBatches()
             XCTAssertEqual(initial, [Array(ids.prefix(200)), Array(ids.suffix(1))])
-            XCTAssertTrue(sleeper.backoffDelays().isEmpty, "a missing or invalid hint does not create a new host retry policy")
-            _ = await service.uploadSamples([])
+            try await sleeper.waitForBackoffCount(1)
+            XCTAssertEqual(sleeper.backoffDelays(), [.seconds(5)])
+            _ = await service.flushPendingChanges()
             let retried = await boundary.deletionBatches()
             XCTAssertEqual(retried.count, 3)
             XCTAssertEqual(retried.last, Array(ids.prefix(200)))

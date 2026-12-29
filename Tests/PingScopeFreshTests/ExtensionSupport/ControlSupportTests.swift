@@ -57,6 +57,16 @@ final class ControlSupportTests: XCTestCase {
         }
     }
 
+    func testFutureActiveSnapshotWithinWidgetToleranceReportsMonitoringOff() async throws {
+        try await withDefaults { suite in
+            try await saveSnapshot(in: suite, generatedAt: Date().addingTimeInterval(30), isActive: true)
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let projection = PingScopeExtensionControlStateProjection.load(from: defaults)
+            XCTAssertFalse(projection.isMonitoring)
+            XCTAssertEqual(projection.statusText, "Monitoring Off")
+        }
+    }
+
     func testStaleActiveSnapshotReportsMonitoringOff() async throws {
         try await withDefaults { suite in
             let staleDate = Date().addingTimeInterval(-WidgetTimelineSchedule.staleInterval - 60)
