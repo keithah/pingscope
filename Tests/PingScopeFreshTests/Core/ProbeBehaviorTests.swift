@@ -222,6 +222,9 @@ final class ProbeBehaviorTests: XCTestCase {
             return result
         }
 
+        // Exercise cancellation during a measurement. A pre-cancelled
+        // TimeoutRace never starts the probe, so there is nothing to join.
+        await wrapped.started.wait()
         task.cancel()
         await wrapped.waitUntilCleanupStarts()
         try? await Task.sleep(for: .milliseconds(30))
@@ -388,6 +391,7 @@ private actor CancellableSlowProbe: PingProbe {
 }
 
 private actor GatedCancellationCleanupProbe: PingProbe {
+    let started = ProbeTestGate()
     private let cleanupGate: ProbeTestGate
     private var cleanupStarted = false
     private var cleanupStartWaiters: [CheckedContinuation<Void, Never>] = []
@@ -398,6 +402,7 @@ private actor GatedCancellationCleanupProbe: PingProbe {
     }
 
     func measure(_ host: HostConfig) async -> PingResult {
+        await started.open()
         do {
             try await Task.sleep(for: .seconds(60))
         } catch {

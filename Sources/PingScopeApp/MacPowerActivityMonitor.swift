@@ -71,15 +71,23 @@ final class MacPowerActivityMonitor {
         }
     }
 
-    static func isUIVisible(overlay: Bool, popover: Bool, primaryWindow: Bool) -> Bool {
-        overlay || popover || primaryWindow
+    struct WindowState {
+        var detachedVisible: Bool
+        var settingsVisible: Bool
+        var historyVisible: Bool
+        var popoverShown: Bool
+        var overlayVisible: Bool
+        var overlayIsKey: Bool
+
+        private var primaryVisible: Bool { detachedVisible || settingsVisible || historyVisible }
+        var isVisible: Bool { primaryVisible || popoverShown || overlayVisible }
+        // A persistent overlay should not prevent focus returning to the
+        // previously frontmost app unless the user focused it.
+        var holdsFocus: Bool { primaryVisible || overlayIsKey }
     }
 
-    static func holdsFocus(primaryWindow: Bool, overlayIsKey: Bool) -> Bool {
-        primaryWindow || overlayIsKey
-    }
-
-    func setUIVisible(_ visible: Bool) {
+    func updateWindows(_ windows: WindowState) {
+        let visible = windows.isVisible
         guard uiVisible != visible else { return }
         uiVisible = visible
         report()

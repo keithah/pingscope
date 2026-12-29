@@ -1531,6 +1531,61 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertEqual(candidate(at: 3)?.type, .highLatency)
     }
 
+    func testCooldownDefersSecondOngoingOutageUntilNextEligibleSample() async {
+        let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        let a = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)
+        let b = HostConfig(displayName: "B", address: "b.example", thresholds: thresholds)
+        let clock = TestMonotonicClock()
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [a, b]),
+            scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
+            notificationRules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.internetLoss]),
+            alertClock: { clock.now }
+        )
+        let stream = await runtime.alerts()
+        var previous = 0
+        for second in [0, 10, 60, 299, 301, 650] {
+            clock.advance(by: .seconds(second - previous))
+            previous = second
+            let now = Date(timeIntervalSince1970: 10_000 + Double(second))
+            for host in [a, b] {
+                await runtime.ingest(second == 10
+                    ? .success(hostID: host.id, latency: .milliseconds(1), timestamp: now)
+                    : .failure(hostID: host.id, reason: .timeout, timestamp: now))
+            }
+        }
+        await runtime.stop()
+        let decisions = await collectDecisions(from: stream)
+        XCTAssertEqual(decisions.filter { $0 == .internetLoss }.count, 2)
+    }
+
+    func testNewEndpointCanRecoverAfterSharingAnEarlierOutage() async {
+        let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        let a = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)
+        var b = HostConfig(displayName: "B", address: "b.example", thresholds: thresholds)
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: [a, b]),
+            scheduler: MeasurementScheduler(probeFactory: HangingProbeFactory()),
+            notificationRules: NotificationRuleSet(cooldown: .zero, alertTypes: [.internetLoss])
+        )
+        let stream = await runtime.alerts()
+        await runtime.ingest(.failure(hostID: a.id, reason: .timeout))
+        await runtime.ingest(.failure(hostID: b.id, reason: .timeout))
+        b.address = "replacement.example"
+        await runtime.upsertHost(b)
+        await runtime.ingest(.success(hostID: a.id, latency: .milliseconds(5)))
+        await runtime.ingest(.success(hostID: b.id, latency: .milliseconds(5)))
+        await runtime.updateNotificationRules(NotificationRuleSet(
+            cooldown: .zero, alertTypes: [.hostDown, .recovered], notifyOnRecovery: true
+        ))
+        await runtime.ingest(.failure(hostID: b.id, reason: .timeout))
+        await runtime.ingest(.success(hostID: b.id, latency: .milliseconds(5)))
+        await runtime.stop()
+        let decisions = await collectDecisions(from: stream)
+        XCTAssertTrue(decisions.contains(.internetLoss))
+        XCTAssertEqual(Array(decisions.suffix(2)), [.hostDown(hostID: b.id), .recovered(hostID: b.id)])
+    }
+
     func testRuntimeRepeatInternetOutageInsideCooldownStillSuppressesHostDownTransitions() async throws {
         let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
         let hostA = HostConfig(displayName: "Cloudflare DNS", address: "1.1.1.1", thresholds: thresholds)

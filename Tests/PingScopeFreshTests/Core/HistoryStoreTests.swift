@@ -1620,7 +1620,8 @@ final class HistoryStoreTests: XCTestCase {
             )
             let text = try String(contentsOf: url, encoding: .utf8)
             XCTAssertEqual(count, expected)
-            XCTAssertTrue(text.contains("Samples: \(expected)"))
+            let header = try XCTUnwrap(text.components(separatedBy: "\n\n").first)
+            XCTAssertTrue(header.contains("Samples: \(expected)"))
             XCTAssertFalse(text.contains("Samples: Unknown"))
         }
     }

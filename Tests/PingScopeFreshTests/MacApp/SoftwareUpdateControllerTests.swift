@@ -6,6 +6,36 @@ final class SoftwareUpdateControllerTests: XCTestCase {
     private let validFeed = "https://updates.example.org/appcast.xml"
 
     @MainActor
+    func testBusyAndRequestedFeedbackReturnToLiveUpdaterSettings() async throws {
+        final class Updater: SoftwareUpdating {
+            var acceptsUpdateChecks = false
+            var automaticChecksEnabled = false
+            var requests = 0
+            func requestUpdateCheck() { requests += 1 }
+        }
+        let updater = Updater()
+        let controller = SoftwareUpdateController(updater: updater, feedbackDuration: .milliseconds(20))
+        XCTAssertTrue(controller.isAvailable)
+        XCTAssertFalse(controller.canCheckForUpdates)
+        XCTAssertTrue(controller.statusMessage.contains("are off"))
+        controller.checkForUpdates()
+        XCTAssertNil(controller.lastCheckRequestedAt)
+        XCTAssertEqual(updater.requests, 0)
+        XCTAssertEqual(controller.statusMessage, "An update check or download is already in progress.")
+        updater.acceptsUpdateChecks = true
+        controller.checkForUpdates()
+        XCTAssertNotNil(controller.lastCheckRequestedAt)
+        XCTAssertEqual(updater.requests, 1)
+        updater.automaticChecksEnabled = true
+        XCTAssertEqual(controller.statusMessage, "Update check requested.")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while controller.transientStatusMessage != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(controller.statusMessage, "Automatic update checks are enabled.")
+    }
+
+    @MainActor
     func testUnconfiguredControllerRecordsTheRequestWithoutStartingAnUpdate() {
         let controller = SoftwareUpdateController(bundle: Bundle(for: SoftwareUpdateControllerTests.self))
         XCTAssertFalse(controller.isAvailable)

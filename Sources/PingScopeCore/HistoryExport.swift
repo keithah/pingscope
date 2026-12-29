@@ -130,20 +130,19 @@ public enum HistoryExporter {
         return escaped
     }
 
-    private static func textHeaderLines(host: HostConfig, samplesLabel: String?) -> [String] {
+    private static func textHeaderLines(host: HostConfig, samplesLabel: String) -> [String] {
         // Mirror CSV: preserve the raw spelling of a newer build's method
         // instead of presenting the coerced TCP fallback as the truth, and
         // keep every header value on one line even for hostile synced text.
         let method = host.preservedForeignMethodRawValue ?? host.method.rawValue.uppercased()
-        var lines = [
+        return [
             "PingScope History",
             "Host: \(textEscapedSingleLine(host.displayName))",
             "Address: \(textEscapedSingleLine(host.address))",
             "Method: \(textEscapedSingleLine(method))",
+            "Samples: \(samplesLabel)",
+            ""
         ]
-        if let samplesLabel { lines.append("Samples: \(samplesLabel)") }
-        lines.append("")
-        return lines
     }
 
     private static func latencyText(_ duration: Duration) -> String {
@@ -288,6 +287,7 @@ public enum HistoryExporter {
             let output = BufferedFileWriter(handle: handle)
             let writer: HistoryExportSampleWriter
             var jsonWriter: HistoryJSONStreamWriter?
+            var countLineOffset: UInt64?
             switch format {
             case .csv:
                 try output.writeLine(csvHeader)
@@ -305,7 +305,14 @@ public enum HistoryExporter {
                     try streamingJSONWriter.writeArrayElement(redactedForExport(sample))
                 }
             case .text:
-                for line in textHeaderLines(host: host, samplesLabel: sampleCount.map(String.init)) {
+                // Reserve room for the widest count so the real count can
+                // replace it without buffering or rereading all sample rows.
+                let label = sampleCount.map(String.init) ?? String(repeating: " ", count: String(Int.max).count)
+                for line in textHeaderLines(host: host, samplesLabel: label) {
+                    if sampleCount == nil, line.hasPrefix("Samples: ") {
+                        try output.flush()
+                        countLineOffset = try handle.offset()
+                    }
                     try output.writeLine(line)
                 }
                 writer = HistoryExportSampleWriter { sample in
@@ -313,17 +320,16 @@ public enum HistoryExporter {
                 }
             }
             let count = try writeSamples(writer)
-            if format == .text, sampleCount == nil {
-                // Count only rows the streaming decoder actually exported.
-                try output.writeLine("")
-                try output.writeLine("Samples: \(count)")
-            }
             if let jsonWriter {
                 try output.writeLine("")
                 try jsonWriter.endArray()
                 try jsonWriter.endObject()
             }
             try output.flush()
+            if let countLineOffset {
+                try handle.seek(toOffset: countLineOffset)
+                try handle.write(contentsOf: Data("Samples: \(count)".utf8))
+            }
             try handle.close()
             return count
         } catch {

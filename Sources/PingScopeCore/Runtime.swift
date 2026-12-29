@@ -1428,7 +1428,11 @@ public actor PingRuntime {
     private func refreshHostCache() async {
         let configuration = await hostStore.configuration()
         cachedHosts = HostConfig.sanitizedHosts(configuration.hosts)
-        hostByID = Dictionary(uniqueKeysWithValues: cachedHosts.map { ($0.id, $0) })
+        let updatedHosts = Dictionary(uniqueKeysWithValues: cachedHosts.map { ($0.id, $0) })
+        for (id, previous) in hostByID where updatedHosts[id]?.measurementEndpoint != previous.measurementEndpoint {
+            broadOutageCoordinator.retireEndpoint(id)
+        }
+        hostByID = updatedHosts
         let primaryID = configuration.primaryID
         cachedPrimaryHostID = cachedHosts.contains { $0.id == primaryID } ? primaryID : HostConfig.preferredPrimary(in: cachedHosts)?.id
         cachedPrimaryIsExplicit = configuration.primaryIsExplicit && cachedPrimaryHostID == primaryID

@@ -419,38 +419,17 @@ public struct TimeoutProbe: PingProbe {
         guard host.hasSupportedMethod else {
             return .unsupportedMethod(for: host)
         }
-        let race = SynchronousFirstResult<PingResult>()
-        let measurementTask = BoundedTaskLifetime {
-            race.finish(await wrapped.measure(host))
+        // TimeoutRace claims cancellation before signalling the wrapped
+        // probe and bounds cleanup even if the probe ignores cancellation.
+        switch await TimeoutRace.run(host.timeout, operation: { await wrapped.measure(host) }) {
+        case .success(let result):
+            return result
+        case .timeout:
+            return .failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host)
+        case .cancelled, .failure:
+            // PingProbe.measure cannot throw.
+            return .failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host)
         }
-        let timeoutTask = BoundedTaskLifetime {
-            do {
-                try await Task.sleep(for: host.timeout)
-                race.finish(.failure(hostID: host.id, reason: .timeout).withHostMetadata(from: host))
-            } catch {
-                race.finish(.failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host))
-            }
-        }
-
-        let result = await withTaskCancellationHandler {
-            await race.value()
-        } onCancel: {
-            // Claim cancellation before propagating it to either child. A
-            // wrapped probe may synchronously return from its own cancellation
-            // handler, but it must not publish success for a cancelled owner.
-            race.finish(.failure(hostID: host.id, reason: .cancelled).withHostMetadata(from: host))
-            measurementTask.task.cancel()
-            timeoutTask.task.cancel()
-        }
-        // The result is already decided (measurement, timeout, or cancel).
-        // Joining a probe that ignores cancellation without a bound would
-        // make this timeout advisory only and wedge stop/restart behind it.
-        await BoundedTaskLifetime.cancelAndJoin(
-            [measurementTask, timeoutTask],
-            within: .seconds(2),
-            log: DebugLog.write
-        )
-        return result
     }
 }
 

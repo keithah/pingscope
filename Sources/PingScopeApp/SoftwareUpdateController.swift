@@ -7,6 +7,21 @@ import Sparkle
 #endif
 
 @MainActor
+protocol SoftwareUpdating: AnyObject {
+    var automaticChecksEnabled: Bool { get }
+    var acceptsUpdateChecks: Bool { get }
+    func requestUpdateCheck()
+}
+
+#if canImport(Sparkle) && !APPSTORE
+extension SPUStandardUpdaterController: SoftwareUpdating {
+    var automaticChecksEnabled: Bool { updater.automaticallyChecksForUpdates }
+    var acceptsUpdateChecks: Bool { updater.canCheckForUpdates }
+    func requestUpdateCheck() { checkForUpdates(nil) }
+}
+#endif
+
+@MainActor
 final class SoftwareUpdateController: ObservableObject {
     /// Transient action feedback ("Update check requested.", feed errors).
     /// Nil means: report the updater's live configuration instead.
@@ -18,20 +33,30 @@ final class SoftwareUpdateController: ObservableObject {
     let bundleShortVersion: String
     let bundleVersion: String
 
+    private let updaterController: (any SoftwareUpdating)?
+    private let feedbackDuration: Duration
     #if canImport(Sparkle) && !APPSTORE
-    private let updaterController: SPUStandardUpdaterController?
     private var automaticallyChecksObservation: NSKeyValueObservation?
     private var canCheckForUpdatesObservation: NSKeyValueObservation?
     #endif
     private var transientClearTask: Task<Void, Never>?
 
-    init(bundle: Bundle = .main) {
+    init(
+        bundle: Bundle = .main,
+        updater: (any SoftwareUpdating)? = nil,
+        feedbackDuration: Duration = .seconds(4)
+    ) {
+        self.feedbackDuration = feedbackDuration
         feedURL = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
         let publicKey = bundle.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
         publicKeyConfigured = Self.publicKeyIsConfigured(publicKey)
         bundleShortVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
         bundleVersion = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "Unknown"
 
+        if let updater {
+            updaterController = updater
+            return
+        }
         #if canImport(Sparkle) && !APPSTORE
         if !UITestingEnvironment.isActive, Self.isConfigured(feedURL: feedURL, publicKey: publicKey) {
             let updaterController = SPUStandardUpdaterController(
@@ -64,64 +89,49 @@ final class SoftwareUpdateController: ObservableObject {
         } else {
             updaterController = nil
         }
+        #else
+        updaterController = nil
         #endif
     }
 
     /// Live status: transient action feedback while it lasts, otherwise
     /// derived from the updater's current automatic-check configuration.
     var statusMessage: String {
-        #if canImport(Sparkle) && !APPSTORE
         if let transientStatusMessage { return transientStatusMessage }
         if let updaterController {
-            return updaterController.updater.automaticallyChecksForUpdates
+            return updaterController.automaticChecksEnabled
                 ? "Automatic update checks are enabled."
                 : "Automatic update checks are off; check manually anytime."
         }
+        #if canImport(Sparkle) && !APPSTORE
         return "Set SUFeedURL and SUPublicEDKey before publishing Developer ID updates."
         #elseif APPSTORE
-        return transientStatusMessage ?? ""
+        return ""
         #else
-        return transientStatusMessage ?? "Update checks are unavailable in this build."
+        return "Update checks are unavailable in this build."
         #endif
     }
 
-    var isAvailable: Bool {
-        #if canImport(Sparkle) && !APPSTORE
-        updaterController != nil
-        #else
-        false
-        #endif
-    }
-
-    var canCheckForUpdates: Bool {
-        #if canImport(Sparkle) && !APPSTORE
-        updaterController?.updater.canCheckForUpdates ?? false
-        #else
-        false
-        #endif
-    }
+    var isAvailable: Bool { updaterController != nil }
+    var canCheckForUpdates: Bool { updaterController?.acceptsUpdateChecks ?? false }
 
     func checkForUpdates() {
-        #if canImport(Sparkle) && !APPSTORE
         guard let updaterController else {
             lastCheckRequestedAt = Date()
+            #if canImport(Sparkle) && !APPSTORE
             setTransientStatusMessage("Software update feed is not configured for this build.")
+            #elseif !APPSTORE
+            setTransientStatusMessage("Update checks are unavailable in this build.")
+            #endif
             return
         }
-        guard updaterController.updater.canCheckForUpdates else {
+        guard updaterController.acceptsUpdateChecks else {
             setTransientStatusMessage("An update check or download is already in progress.")
             return
         }
         lastCheckRequestedAt = Date()
         setTransientStatusMessage("Update check requested.")
-        updaterController.checkForUpdates(nil)
-        #elseif APPSTORE
-        lastCheckRequestedAt = Date()
-        return
-        #else
-        lastCheckRequestedAt = Date()
-        setTransientStatusMessage("Update checks are unavailable in this build.")
-        #endif
+        updaterController.requestUpdateCheck()
     }
 
     private func setTransientStatusMessage(_ message: String) {
@@ -130,8 +140,8 @@ final class SoftwareUpdateController: ObservableObject {
         // change, clear it after a short timeout so the live configuration
         // status returns instead of being hidden for the rest of the session.
         transientClearTask?.cancel()
-        transientClearTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4))
+        transientClearTask = Task { [weak self, feedbackDuration] in
+            try? await Task.sleep(for: feedbackDuration)
             guard !Task.isCancelled else { return }
             self?.clearTransientStatusMessage(onlyIf: message)
         }

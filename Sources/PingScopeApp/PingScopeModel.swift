@@ -962,6 +962,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         overlayFramePersistTask = nil
         UITestingEnvironment.defaults.overlayFrame = overlayFrame
         cancelModelTasks()
+        // The last host commit can enqueue a new local edit reservation.
+        // Wait for both in order, without waiting for any network uploads.
+        await hostMutationCommits.waitForIdle()
+        await cloudHostReservationTask?.value
         await runtime.stop()
     }
 

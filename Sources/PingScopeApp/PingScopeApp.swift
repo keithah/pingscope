@@ -501,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             makeContent: { [unowned self] in makeStatusContentController() },
             contentSize: { [unowned self] screen in preferredStatusContentSize(on: screen) }
         )
-        controller.hasOtherVisibleWindow = { [unowned self] in hasFocusHoldingWindow }
+        controller.hasOtherVisibleWindow = { [unowned self] in windowState.holdsFocus }
         controller.makeDetachedWindow = { [unowned self] in
             let window = makeDetachedStatusWindow()
             detachedPopoverWindow = window
@@ -630,31 +630,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Other windows that can hold keyboard focus, independent of the overlay.
-    private var hasVisiblePrimaryWindow: Bool {
-        detachedPopoverWindow?.isVisible == true
-            || settingsWindowController?.window?.isVisible == true
-            || historyWindowController?.window?.isVisible == true
-    }
-
-    /// A window currently holding keyboard focus. The persistent overlay is
-    /// only counted when it is actually key (the user clicked/tabbed into it),
-    /// so an always-on overlay does not stop a closing popover from returning
-    /// focus to the previously frontmost app.
-    private var hasFocusHoldingWindow: Bool {
-        MacPowerActivityMonitor.holdsFocus(
-            primaryWindow: hasVisiblePrimaryWindow,
+    private var windowState: MacPowerActivityMonitor.WindowState {
+        .init(
+            detachedVisible: detachedPopoverWindow?.isVisible == true,
+            settingsVisible: settingsWindowController?.window?.isVisible == true,
+            historyVisible: historyWindowController?.window?.isVisible == true,
+            popoverShown: statusPopover.isShown,
+            overlayVisible: overlayController?.window?.isVisible == true,
             overlayIsKey: overlayController?.window?.isKeyWindow == true
         )
     }
 
     private func updatePowerMonitorUIVisibility() {
-        let isVisible = MacPowerActivityMonitor.isUIVisible(
-            overlay: overlayController?.window?.isVisible == true,
-            popover: statusPopover.isShown,
-            primaryWindow: hasVisiblePrimaryWindow
-        )
-        powerMonitor?.setUIVisible(isVisible)
+        powerMonitor?.updateWindows(windowState)
     }
 
     @objc private func showContextMenuFromStatusItem() {

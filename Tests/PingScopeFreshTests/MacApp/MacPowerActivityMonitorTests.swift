@@ -59,49 +59,42 @@ final class MacPowerActivityMonitorTests: XCTestCase {
 
     @MainActor
     func testAnyVisibleSurfaceKeepsTheMonitorInTheForeground() {
-        for mask in 0..<8 {
-            let visible = MacPowerActivityMonitor.isUIVisible(
-                overlay: mask & 1 != 0, popover: mask & 2 != 0, primaryWindow: mask & 4 != 0
-            )
-            XCTAssertEqual(visible, mask != 0)
-            for key in [false, true] {
-                let holdsFocus = MacPowerActivityMonitor.holdsFocus(primaryWindow: mask & 4 != 0, overlayIsKey: key)
-                XCTAssertEqual(holdsFocus, key || mask & 4 != 0)
+        var reported: CadenceInputs?
+        let monitor = MacPowerActivityMonitor(
+            screenLockedProvider: { false }, screenAsleepProvider: { false }
+        ) { reported = $0 }
+        for mask in 0..<32 {
+            for overlayIsKey in [false, true] where !overlayIsKey || mask & 16 != 0 {
+                let state = MacPowerActivityMonitor.WindowState(
+                    detachedVisible: mask & 1 != 0, settingsVisible: mask & 2 != 0,
+                    historyVisible: mask & 4 != 0, popoverShown: mask & 8 != 0,
+                    overlayVisible: mask & 16 != 0, overlayIsKey: overlayIsKey
+                )
+                monitor.updateWindows(state)
+                XCTAssertEqual(reported?.visibility, mask == 0 ? .idleForeground : .activeUI)
+                XCTAssertEqual(state.holdsFocus, mask & 7 != 0 || overlayIsKey)
             }
         }
     }
 
-    func testCadenceVisibilityTracksSettingsAndHistoryWindows() throws {
-        let source = try String(
-            contentsOf: repositoryRoot().appendingPathComponent("Sources/PingScopeApp/PingScopeApp.swift"),
-            encoding: .utf8
+    @MainActor
+    func testCadenceVisibilityTracksSettingsAndHistoryWindows() {
+        var changes: [MonitoringVisibility] = []
+        let monitor = MacPowerActivityMonitor { changes.append($0.visibility) }
+        var state = MacPowerActivityMonitor.WindowState(
+            detachedVisible: false, settingsVisible: false, historyVisible: false,
+            popoverShown: false, overlayVisible: false, overlayIsKey: false
         )
-        let settingsStart = try XCTUnwrap(source.range(of: "func openSettings()"))
-        let historyStart = try XCTUnwrap(source.range(of: "func openHistory()"))
-        let showOverlayStart = try XCTUnwrap(source.range(of: "func showOverlay()"))
-        let settings = source[settingsStart.lowerBound..<historyStart.lowerBound]
-        let history = source[historyStart.lowerBound..<showOverlayStart.lowerBound]
-        // The window checks live in `hasVisiblePrimaryWindow`, which sits
-        // directly above `updatePowerMonitorUIVisibility()`.
-        let updateStart = try XCTUnwrap(source.range(of: "private var hasVisiblePrimaryWindow: Bool"))
-        let updateEnd = try XCTUnwrap(
-            source.range(
-                of: "private func showContextMenu(",
-                range: updateStart.upperBound..<source.endIndex
-            )
-        )
-        let update = source[updateStart.lowerBound..<updateEnd.lowerBound]
-
-        XCTAssertTrue(settings.contains("window.delegate = self"))
-        XCTAssertTrue(history.contains("window.delegate = self"))
-        XCTAssertTrue(settings.contains("updatePowerMonitorUIVisibility()"))
-        XCTAssertTrue(history.contains("updatePowerMonitorUIVisibility()"))
-        XCTAssertTrue(update.contains("primaryWindow: hasVisiblePrimaryWindow"))
-        XCTAssertTrue(update.contains("overlayController?.window?.isKeyWindow == true"))
-        let primaryEnd = try XCTUnwrap(update.range(of: "private var hasFocusHoldingWindow: Bool"))
-        XCTAssertFalse(update[..<primaryEnd.lowerBound].contains("overlayController"))
-        XCTAssertTrue(update.contains("settingsWindowController?.window?.isVisible == true"))
-        XCTAssertTrue(update.contains("historyWindowController?.window?.isVisible == true"))
+        monitor.updateWindows(state)
+        state.settingsVisible = true
+        monitor.updateWindows(state)
+        state.historyVisible = true
+        monitor.updateWindows(state)
+        state.settingsVisible = false
+        monitor.updateWindows(state)
+        state.historyVisible = false
+        monitor.updateWindows(state)
+        XCTAssertEqual(changes, [.idleForeground, .activeUI, .idleForeground])
     }
 
     func testPowerMonitorOwnsAndTearsDownItsCallbackLifecycle() throws {

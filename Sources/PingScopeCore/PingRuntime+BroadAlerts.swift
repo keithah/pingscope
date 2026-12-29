@@ -65,7 +65,16 @@ struct BroadOutageAlertCoordinator {
         let isOutage = failureRatio >= rules.internetLossFailureRatio
 
         if isOutage {
-            guard !aggregateInternetOutageActive, !pathAlertActive || pendingAggregateRecovery else { return nil }
+            if aggregateInternetOutageActive {
+                // A separate outage can start inside the previous cooldown.
+                // Keep trying until its first alert. A partial recovery still
+                // belongs to the original incident and needs no reminder.
+                guard !pathAlertActive, !pendingAggregateRecovery, rules.alertTypes.contains(.internetLoss) else {
+                    return nil
+                }
+                return .internetLoss(latestResults)
+            }
+            guard !pathAlertActive || pendingAggregateRecovery else { return nil }
             // Detection owns host-transition suppression even when the broad
             // notification is inside its cooldown. Keep disabled alert types
             // independent so users who opt out of internet-loss alerts still
@@ -174,6 +183,14 @@ struct BroadOutageAlertCoordinator {
         default:
             return false
         }
+    }
+
+    // A new endpoint starts with fresh health. The old endpoint can no
+    // longer produce the recovery that would normally retire these markers.
+    mutating func retireEndpoint(_ id: UUID) {
+        recoverySuppressionHostIDs.remove(id)
+        remainingFailures.remove(id)
+        outageHostIDs.remove(id)
     }
 
     mutating func reset() {

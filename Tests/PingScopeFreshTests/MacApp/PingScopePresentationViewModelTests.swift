@@ -7,6 +7,28 @@ import PingScopeCloudSync
 
 @MainActor
 final class PingScopePresentationViewModelTests: XCTestCase {
+    func testQuitWaitsForPendingHostMutationBeforeStopping() async {
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: []),
+            scheduler: MeasurementScheduler(probeFactory: PresentationNoopProbeFactory())
+        )
+        let model = PingScopeModel(runtimeForTesting: runtime)
+        let gate = PresentationHostMutationGate()
+        var finished = false
+        model.performAutomaticHostMutation { _ in
+            await gate.wait()
+            finished = true
+        }
+        let release = Task {
+            try? await Task.sleep(for: .milliseconds(75))
+            await gate.release()
+        }
+        await model.stopAndFlush()
+        XCTAssertTrue(finished)
+        await release.value
+        await model.waitForHostMutationCommits()
+    }
+
     func testStartedMacModelDoesNotRetainItselfThroughRuntimeStreams() async {
         let runtime = PingRuntime(
             hostStore: HostStore(defaultHosts: []),
