@@ -11,6 +11,10 @@ enum NotificationPermissionState: String, Sendable {
     case provisional
     case unknown
 
+    var isIndeterminate: Bool {
+        self == .notDetermined || self == .unknown
+    }
+
     var displayName: String {
         switch self {
         case .notDetermined: "Not Requested"
@@ -61,7 +65,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     private let requestTimeout: Duration
 
     init(
-        logger: (@Sendable (String) -> Void)? = DebugLog.write,
+        logger: (@Sendable (String) -> Void)? = { DebugLog.write($0) },
         operations: MacNotificationOperations? = nil,
         settingsTimeout: Duration = .seconds(2),
         requestTimeout: Duration = .seconds(120)
@@ -159,7 +163,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
             let beforeRead = authorizationState()
             let state = await Self.readSettings(operations, timeout: settingsTimeout)
             guard !Task.isCancelled else { return .unknown }
-            guard state == .notDetermined || state == .unknown else { return state }
+            guard state.isIndeterminate else { return state }
             guard let request = authorizationState().overlappingRequest(since: beforeRead) ?? sharedAuthorizationRequest(
                 using: operations,
                 expectedRevision: beforeRead.revision
@@ -215,13 +219,13 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
             let overlappedRequest = beforeRead.request != nil || beforeRead.revision != afterRead.revision
             return (true, waitForPendingAuthorization && overlappedRequest)
         }
-        if waitForPendingAuthorization, state == .notDetermined,
+        if waitForPendingAuthorization, state.isIndeterminate,
            let request = afterRead.overlappingRequest(since: beforeRead) {
             guard let confirmed = try? await request.result.value() else { return (false, true) }
             guard !Task.isCancelled else { return (false, true) }
             let latest = await permissionState()
             guard !Task.isCancelled else { return (false, true) }
-            if Self.isAuthorized(latest) || (latest == .notDetermined && Self.isAuthorized(confirmed)) {
+            if Self.isAuthorized(latest) || (latest.isIndeterminate && Self.isAuthorized(confirmed)) {
                 return (true, true)
             }
             logger?("notification delivery skipped authorization=\(latest.rawValue)")
@@ -259,9 +263,9 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
                 switch outcome {
                 case let .success(granted):
                     let state = await Self.readSettings(operations, timeout: settingsTimeout)
-                    // Settings may still be undecided just after Allow. An explicit
-                    // denial always takes precedence over the prompt's return value.
-                    result = granted && state == .notDetermined ? .authorized : state
+                    // A missing or stale settings reply cannot undo a confirmed
+                    // grant. An explicit denial always takes precedence.
+                    result = granted && state.isIndeterminate ? .authorized : state
                 case .timeout:
                     logger?("notification authorization timed out")
                     result = .unknown
@@ -290,7 +294,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         switch await permissionState() {
         case .authorized, .provisional:
             return true
-        case .notDetermined:
+        case .notDetermined, .unknown:
             return await requestAuthorization()
         default:
             return false

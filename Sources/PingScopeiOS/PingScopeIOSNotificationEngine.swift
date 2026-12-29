@@ -164,21 +164,30 @@ public actor PingScopeIOSNotificationEngine {
     public func requestAuthorizationStatusIfNeeded() async -> PingScopeIOSNotificationAuthorization {
         let status = await refreshAuthorization()
         guard status == .notDetermined, !Task.isCancelled else { return status }
-        _ = await center.requestAuthorization()
-        return await refreshAuthorization()
+        let granted = await center.requestAuthorization()
+        return await readAuthorization(confirmedGrant: granted && cachedAuthorization != .denied)
     }
 
     @discardableResult
     public func refreshAuthorization() async -> PingScopeIOSNotificationAuthorization {
+        await readAuthorization(confirmedGrant: false)
+    }
+
+    private func readAuthorization(confirmedGrant: Bool) async -> PingScopeIOSNotificationAuthorization {
         authorizationLookup &+= 1
         let lookup = authorizationLookup
-        let authorization = await center.authorizationStatus()
+        let status = await center.authorizationStatus()
         // Foreground refresh and the consent task can overlap. An older
         // completion must not undo a newer grant or revocation in the UI or cache.
         guard lookup > appliedAuthorizationLookup else { return cachedAuthorization ?? .unknown }
         appliedAuthorizationLookup = lookup
+        // Use a successful prompt while settings catch up, but recheck it on
+        // the same schedule as a timed-out read. Never override a denial.
+        let pendingConfirmation = confirmedGrant && status.needsConsentCheck
+        let authorization = pendingConfirmation ? PingScopeIOSNotificationAuthorization.authorized : status
         cachedAuthorization = authorization
-        retryAuthorizationAt = authorization == .unknown ? monotonicNow().advanced(by: .seconds(30)) : nil
+        retryAuthorizationAt = status == .unknown || pendingConfirmation
+            ? monotonicNow().advanced(by: .seconds(30)) : nil
         return authorization
     }
 

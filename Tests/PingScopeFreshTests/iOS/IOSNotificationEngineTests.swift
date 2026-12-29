@@ -166,6 +166,28 @@ final class IOSNotificationEngineTests: XCTestCase {
         }
     }
 
+    func testConfirmedGrantSurvivesMissingReplyButRechecksAndHonorsDenial() async {
+        let center = RecordingIOSNotificationCenter(
+            authorization: .notDetermined, requestAuthorizationResult: true, authorizationAfterRequest: .unknown
+        )
+        let host = makeHost()
+        let clock = NotificationTestMonotonicClock()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(cooldown: .zero, alertTypes: [.hostDown]),
+            hosts: [host], monotonicNow: { clock.now }
+        )
+        let status = await engine.requestAuthorizationStatusIfNeeded()
+        XCTAssertEqual(status, .authorized)
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        await center.setAuthorization(.denied)
+        clock.advance(by: .seconds(30))
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        let attempts = await center.requests()
+        let lookups = await center.authorizationStatusCallCount()
+        XCTAssertEqual(attempts.count, 1)
+        XCTAssertEqual(lookups, 3)
+    }
+
     func testHighLatencyUsesCoreConsecutiveSampleRule() async {
         let center = RecordingIOSNotificationCenter(authorization: .authorized)
         let host = makeHost()

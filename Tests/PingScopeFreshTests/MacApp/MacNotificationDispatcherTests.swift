@@ -5,6 +5,41 @@ import PingScopeCore
 
 @MainActor
 final class MacNotificationDispatcherTests: XCTestCase {
+    func testGrantAndWaitingAlertSurviveTimedOutConfirmationWithoutAuthorizingFutureAlerts() async {
+        let center = NotificationOperationProbe(state: .notDetermined)
+        let dispatcher = MacNotificationDispatcher(
+            logger: nil, operations: center.operations, settingsTimeout: .milliseconds(100)
+        )
+        let request = Task { await dispatcher.requestAuthorizationState() }
+        await waitUntil("prompt started") { await center.requestCount == 1 }
+        let alert = Task { await dispatcher.deliver(.internetLoss, hosts: []) }
+        await waitUntil("delivery checked permission") { await center.permissionReadCount >= 2 }
+        let gate = await center.holdNextPermissionRead()
+        await center.finishRequest(state: .unknown, returned: true)
+        let status = await request.value
+        await gate.finish(())
+        await alert.value
+        XCTAssertEqual(status, .authorized)
+        await dispatcher.deliver(.internetLoss, hosts: [])
+        let titles = await center.deliveredTitles
+        XCTAssertEqual(titles, ["Internet connection lost"])
+    }
+
+    func testExplicitTestNotificationRetriesTimedOutReadWithoutPromptingAnAuthorizedUser() async {
+        let center = NotificationOperationProbe(state: .authorized)
+        let dispatcher = MacNotificationDispatcher(
+            logger: nil, operations: center.operations, settingsTimeout: .milliseconds(100)
+        )
+        let gate = await center.holdNextPermissionRead()
+        let sent = await dispatcher.sendTestNotification()
+        await gate.finish(())
+        let prompts = await center.requestCount
+        let titles = await center.deliveredTitles
+        XCTAssertTrue(sent)
+        XCTAssertEqual(prompts, 0)
+        XCTAssertEqual(titles, ["PingScope Notifications"])
+    }
+
     func testStalledSettingsReadTimesOutWithoutPromptingAndCanRecover() async {
         let center = NotificationOperationProbe(state: .authorized)
         let dispatcher = MacNotificationDispatcher(
