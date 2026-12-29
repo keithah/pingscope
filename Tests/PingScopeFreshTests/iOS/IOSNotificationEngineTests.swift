@@ -260,6 +260,61 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(requests.map(\.title), ["High latency on Test Host", "Test Host recovered"])
     }
 
+    func testUnavailableAuthorizationRetriesWithoutQueryingOnEverySample() async {
+        let center = RecordingIOSNotificationCenter(authorization: .unknown)
+        let host = makeHost()
+        let clock = NotificationTestMonotonicClock()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(cooldown: .zero, alertTypes: [.hostDown]),
+            hosts: [host],
+            monotonicNow: { clock.now }
+        )
+        let initial = await engine.refreshAuthorization()
+        XCTAssertEqual(initial, .unknown)
+        await center.setAuthorization(.authorized)
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        let initialCount = await center.authorizationStatusCallCount()
+        let suppressed = await center.requests()
+        XCTAssertEqual(initialCount, 1)
+        XCTAssertTrue(suppressed.isEmpty)
+        clock.advance(by: .seconds(30))
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        let finalCount = await center.authorizationStatusCallCount()
+        let delivered = await center.requests()
+        XCTAssertEqual(finalCount, 2)
+        XCTAssertEqual(delivered.count, 1)
+    }
+
+    func testLateAuthorizationLookupCannotUndoANewerRefresh() async throws {
+        for (older, newer) in [
+            (PingScopeIOSNotificationAuthorization.unknown, PingScopeIOSNotificationAuthorization.authorized),
+            (.notDetermined, .authorized),
+            (.authorized, .denied)
+        ] {
+            let center = RecordingIOSNotificationCenter(authorization: newer)
+            let first = AsyncFirstResult<PingScopeIOSNotificationAuthorization>()
+            let started = AsyncFirstResult<Bool>()
+            await center.delayNextLookup(started: started, result: first)
+            let host = makeHost()
+            let engine = PingScopeIOSNotificationEngine(
+                center: center,
+                rules: NotificationRuleSet(cooldown: .zero, alertTypes: [.hostDown]),
+                hosts: [host]
+            )
+            let delayed = Task { await engine.refreshAuthorization() }
+            _ = try await started.value()
+            let latest = await engine.refreshAuthorization()
+            XCTAssertEqual(latest, newer)
+            await first.finish(older)
+            let resolved = await delayed.value
+            XCTAssertEqual(resolved, newer)
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+            let requests = await center.requests()
+            XCTAssertEqual(requests.count, newer == .authorized ? 1 : 0)
+        }
+    }
+
     func testAuthorizationIsCachedAcrossSamplesAndRefreshObservesDenialAndGrant() async {
         let center = RecordingIOSNotificationCenter(authorization: .authorized)
         let host = makeHost()
@@ -1265,6 +1320,7 @@ final class IOSNotificationEngineTests: XCTestCase {
 }
 
 private actor RecordingIOSNotificationCenter: PingScopeIOSNotificationScheduling {
+    private var delayedLookup: (AsyncFirstResult<Bool>, AsyncFirstResult<PingScopeIOSNotificationAuthorization>)?
     private var authorization: PingScopeIOSNotificationAuthorization
     private let authorizationAfterRequest: PingScopeIOSNotificationAuthorization?
     private let requestAuthorizationResult: Bool
@@ -1284,8 +1340,17 @@ private actor RecordingIOSNotificationCenter: PingScopeIOSNotificationScheduling
             ?? (requestAuthorizationResult == true ? .authorized : nil)
     }
 
+    func delayNextLookup(started: AsyncFirstResult<Bool>, result: AsyncFirstResult<PingScopeIOSNotificationAuthorization>) {
+        delayedLookup = (started, result)
+    }
+
     func authorizationStatus() async -> PingScopeIOSNotificationAuthorization {
         authorizationStatusCount += 1
+        if let (started, result) = delayedLookup {
+            delayedLookup = nil
+            await started.finish(true)
+            return (try? await result.value()) ?? .unknown
+        }
         return authorization
     }
 

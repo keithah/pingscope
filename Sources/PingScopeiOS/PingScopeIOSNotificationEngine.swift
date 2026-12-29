@@ -122,6 +122,10 @@ public actor PingScopeIOSNotificationEngine {
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
+    private let monotonicNow: @Sendable () -> ContinuousClock.Instant
+    private var retryAuthorizationAt: ContinuousClock.Instant?
+    private var authorizationLookup: UInt64 = 0
+    private var appliedAuthorizationLookup: UInt64 = 0
     /// A removal followed by re-adding the same UUID starts a new lifetime.
     private var hostLifetimeByID: [UUID: UUID]
     /// Decisions with a schedule currently in flight. Commit happens after
@@ -139,6 +143,7 @@ public actor PingScopeIOSNotificationEngine {
     ) {
         let sanitizedHosts = HostConfig.sanitizedHosts(hosts)
         self.center = center
+        self.monotonicNow = monotonicNow
         self.decisionEngine = AlertDecisionEngine(rules: rules, monotonicNow: monotonicNow)
         self.hosts = sanitizedHosts
         self.hostByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
@@ -161,8 +166,15 @@ public actor PingScopeIOSNotificationEngine {
 
     @discardableResult
     public func refreshAuthorization() async -> PingScopeIOSNotificationAuthorization {
+        authorizationLookup &+= 1
+        let lookup = authorizationLookup
         let authorization = await center.authorizationStatus()
+        // Foreground refresh and the consent task can overlap. An older
+        // completion must not undo a newer grant or revocation in the UI or cache.
+        guard lookup > appliedAuthorizationLookup else { return cachedAuthorization ?? .unknown }
+        appliedAuthorizationLookup = lookup
         cachedAuthorization = authorization
+        retryAuthorizationAt = authorization == .unknown ? monotonicNow().advanced(by: .seconds(30)) : nil
         return authorization
     }
 
@@ -280,6 +292,12 @@ public actor PingScopeIOSNotificationEngine {
     }
 
     private func permitsScheduling() async -> Bool {
+        // A missing system reply is transient. Retry on a later sample without
+        // requesting consent or starting a lookup for every host on each tick.
+        if let deadline = retryAuthorizationAt, monotonicNow() >= deadline {
+            retryAuthorizationAt = nil
+            return await refreshAuthorization().permitsScheduling
+        }
         if let cachedAuthorization {
             return cachedAuthorization.permitsScheduling
         }
@@ -295,6 +313,8 @@ public actor PingScopeIOSNotificationEngine {
             // Authorization may have been revoked since it was cached;
             // force a re-read on the next ingest instead of trusting it.
             cachedAuthorization = nil
+            appliedAuthorizationLookup = authorizationLookup
+            retryAuthorizationAt = nil
             notificationLogger.error(
                 "Notification delivery failed category=\(Self.category(for: decision), privacy: .public) error=\(error.localizedDescription, privacy: .private)"
             )

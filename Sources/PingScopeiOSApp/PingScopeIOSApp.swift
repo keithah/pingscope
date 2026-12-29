@@ -2074,7 +2074,10 @@ private final class PingScopeIOSAppModel: ObservableObject {
             includesAllHosts: hostScope == .allHosts
         )
         notificationAuthorization = await notificationEngine.refreshAuthorization()
-        guard requestAuthorization, notificationAuthorization == .notDetermined,
+        // On timeout, let the off-queue task recheck consent. The engine only
+        // presents the system prompt after a confirmed .notDetermined reply.
+        guard requestAuthorization, !Task.isCancelled,
+              notificationAuthorization == .notDetermined || notificationAuthorization == .unknown,
               !notificationPromptInFlight else { return }
 
         // The permission sheet can stay open indefinitely. Keep it off the
