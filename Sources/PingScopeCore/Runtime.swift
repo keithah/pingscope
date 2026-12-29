@@ -1451,7 +1451,10 @@ public actor PingRuntime {
     private func publishAlerts(_ decisions: [AlertDecision]) {
         guard !decisions.isEmpty else { return }
         latestAlertSequence += 1
-        let event = RuntimeAlertEvent(decisions: decisions, hosts: cachedHosts, sequence: latestAlertSequence)
+        let event = RuntimeAlertEvent(
+            decisions: decisions, hosts: cachedHosts, sequence: latestAlertSequence,
+            pathOutageID: broadOutageCoordinator.pathOutageID
+        )
         pendingAlertEvents.append(event)
         if let waiter = alertWaiter, let next = pendingAlertEvents.popFirst() {
             alertWaiter = nil
@@ -1503,7 +1506,12 @@ public struct RuntimeAlertEvent: Sendable, Equatable {
     /// Runtime publication order. Zero preserves synthetic event construction.
     public let sequence: UInt64
 
-    public init(decisions: [AlertDecision], hosts: [HostConfig], sequence: UInt64 = 0) {
+    /// Repeated diagnoses share this ID until the path recovers, even
+    /// when the user's rules suppress the recovery notification.
+    public let pathOutageID: UUID?
+
+    public init(decisions: [AlertDecision], hosts: [HostConfig], sequence: UInt64 = 0, pathOutageID: UUID? = nil) {
+        self.pathOutageID = pathOutageID
         self.decisions = decisions
         self.hosts = hosts
         self.sequence = sequence
@@ -1533,6 +1541,7 @@ struct RuntimeAlertEventBuffer {
         let decision: AlertDecision
         let hosts: [HostConfig]
         let sequence: UInt64
+        let pathOutageID: UUID?
     }
 
     let capacity: Int
@@ -1553,7 +1562,10 @@ struct RuntimeAlertEventBuffer {
     mutating func append(_ event: RuntimeAlertEvent) {
         let eventID = UUID()
         for decision in event.decisions {
-            entries.append(Entry(eventID: eventID, decision: decision, hosts: event.hosts, sequence: event.sequence))
+            entries.append(Entry(
+                eventID: eventID, decision: decision, hosts: event.hosts,
+                sequence: event.sequence, pathOutageID: event.pathOutageID
+            ))
         }
         if entries.count > capacity {
             isCoalescingUnderPressure = true
@@ -1579,7 +1591,8 @@ struct RuntimeAlertEventBuffer {
         return RuntimeAlertEvent(
             decisions: matchingEntries.map(\.decision),
             hosts: matchingEntries.last?.hosts ?? first.hosts,
-            sequence: first.sequence
+            sequence: first.sequence,
+            pathOutageID: first.pathOutageID
         )
     }
 

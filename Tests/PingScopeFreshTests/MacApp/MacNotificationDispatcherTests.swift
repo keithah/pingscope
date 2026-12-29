@@ -785,6 +785,35 @@ final class MacNotificationDispatcherTests: XCTestCase {
         XCTAssertFalse(tracker.admit(.pathRecovered, recoveryOnly: false))
     }
 
+    func testPathConfirmationEndsAtSilentRecoveryEvenWhenNextOutageLooksIdentical() {
+        let tracker = MacOutageReceipts()
+        let id = UUID()
+        let first = tracker.begin(RuntimeAlertEvent(decisions: [.internetLoss], hosts: [], pathOutageID: id))
+        XCTAssertNil(tracker.accept(.internetLoss, tickets: first))
+        let update = tracker.begin(RuntimeAlertEvent(decisions: [.ispPathDown], hosts: [], pathOutageID: id))
+        XCTAssertEqual(first, update)
+        let next = tracker.begin(RuntimeAlertEvent(decisions: [.internetLoss], hosts: [], pathOutageID: UUID()))
+        XCTAssertNotEqual(first, next)
+        XCTAssertFalse(tracker.admit(.pathRecovered, recoveryOnly: false))
+        XCTAssertNil(tracker.accept(.internetLoss, tickets: first))
+        XCTAssertEqual(tracker.accept(.internetLoss, tickets: next), .pathRecovered)
+    }
+
+    func testUnpublishedHostRecoveryCannotCarryAcceptanceIntoNextOutage() {
+        let tracker = MacOutageReceipts()
+        let host = HostConfig.defaultInternet
+        let down = AlertDecision.hostDown(hostID: host.id)
+        let up = AlertDecision.recovered(hostID: host.id)
+        let event = RuntimeAlertEvent(decisions: [down], hosts: [host])
+        let first = tracker.begin(event)
+        XCTAssertNil(tracker.accept(down, tickets: first))
+        // The core can omit recovery during cooldown or an aggregate outage.
+        let second = tracker.begin(event)
+        XCTAssertFalse(tracker.admit(up, recoveryOnly: false))
+        XCTAssertNil(tracker.accept(down, tickets: first))
+        XCTAssertEqual(tracker.accept(down, tickets: second), up)
+    }
+
     func testRetargetedHostDoesNotInheritReceiptAndRecoveryOnlyRulesWork() {
         let tracker = MacOutageReceipts()
         var host = HostConfig.defaultInternet
@@ -796,6 +825,27 @@ final class MacNotificationDispatcherTests: XCTestCase {
         _ = tracker.begin(RuntimeAlertEvent(decisions: [up], hosts: [host]))
         XCTAssertFalse(tracker.admit(up, recoveryOnly: false))
         XCTAssertTrue(tracker.admit(up, recoveryOnly: true))
+    }
+
+    func testSwitchToRecoveryOnlyAfterDeniedOutageUsesCurrentRules() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered],
+            didDeliver: { Task { await completions.record() } }
+        )
+        await fixture.center.resetPermission(to: .denied)
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("host alert checked") { await completions.count == 1 }
+        fixture.model?.notificationRules.alertTypes.remove(.hostDown)
+        await fixture.model?.notificationRulesTask?.value
+        await fixture.center.resetPermission(to: .authorized)
+        await fixture.ingestRecovery()
+        await waitUntil("host recovery checked") { await completions.count == 2 }
+        let titles = await fixture.center.deliveredTitles
+        XCTAssertEqual(titles.count, 1)
+        XCTAssertTrue(titles.first?.hasSuffix(" recovered") == true)
+        await fixture.close()
     }
 
     func testDeniedHostDownDoesNotAnnounceRecoveryAfterLaterGrant() async throws {

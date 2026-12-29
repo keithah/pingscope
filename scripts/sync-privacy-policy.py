@@ -46,11 +46,15 @@ TEMPLATE = """<!DOCTYPE html>
 """
 
 
+INLINE = re.compile(
+    r"`(?P<code>[^`\n]+)`|(?<!!)\[(?P<label>[^\[\]\n*`]+)\]\((?P<url>https?://[^)\s]+)\)"
+)
+
+
 def render_inline(text: str) -> str:
     parts: list[str] = []
     last = 0
-    tokens = r"`(?P<code>[^`]+)`|\[(?P<label>[^\]]+)\]\((?P<url>https?://[^)\s]+)\)"
-    for match in re.finditer(tokens, text):
+    for match in INLINE.finditer(text):
         parts.append(html.escape(text[last:match.start()], quote=False))
         if match["code"] is not None:
             code = html.escape(match["code"], quote=False)
@@ -68,12 +72,17 @@ def render() -> str:
     blocks = [b.strip() for b in re.split(r"\n\s*\n", MARKDOWN.read_text(encoding="utf-8")) if b.strip()]
     title = "PingScope Privacy Policy"
     paragraphs = []
-    for block in blocks:
-        # Only a title, paragraphs, inline code and HTTP(S) links are rendered.
-        prose = re.sub(r"`[^`\n]+`", "", block)
-        if re.search(r"(?m)^\s*(?:#{2,}\s|[-*+]\s|\d+[.)]\s|>|`{3}|~{3})|\*\*|__", prose):
+    for index, block in enumerate(blocks):
+        # Strip only the exact spans the renderer recognizes. Unsupported
+        # Markdown must fail the release check before it reaches the website.
+        is_title = index == 0 and block.startswith("# ") and "\n" not in block
+        prose = INLINE.sub("", block[2:] if is_title else block)
+        if re.search(
+            r"(?m)^\s*(?:#+\s|[-+]\s|\d+[.)]\s|>|~{3})|[`*\[\]]|~~|__|(?<!\w)_(?=\S)",
+            prose,
+        ):
             raise SystemExit("Unsupported Markdown in PRIVACY.md. Use plain paragraphs, inline code or links.")
-        if block.startswith("# "):
+        if is_title:
             title = render_inline(block[2:].strip())
             continue
         text = " ".join(line.strip() for line in block.splitlines())

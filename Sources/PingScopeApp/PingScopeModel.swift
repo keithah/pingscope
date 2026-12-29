@@ -903,7 +903,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 // Neither the wait nor its validator retains the model.
                 // The core knows which events it published. Only the
                 // dispatcher knows whether the system accepted an outage.
-                let tickets = receipts.begin(event)
+                let buffered = event.sequence > 0 && event.sequence <= (self?.permissionDelaySequenceLimit ?? 0)
+                let tickets = receipts.begin(
+                    event, admittedDuringPrompt: buffered ? (self?.admittedPermissionHostDownIDs ?? []) : []
+                )
                 let authorized = await notificationDispatcher.deliver(
                     event.decisions,
                     hosts: event.hosts,
@@ -1922,7 +1925,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
         return alerts.filter { alert in
             if case let .recovered(hostID) = alert,
-               suppressedPermissionHostDownIDs.remove(hostID) != nil {
+               suppressedPermissionHostDownIDs.remove(hostID) != nil,
+               notificationRules.alertTypes.contains(.hostDown) {
                 // The core stream records handoff to this subscriber, not OS
                 // notification delivery. Omit the recovery paired with a down
                 // that became stale while the permission prompt was open.

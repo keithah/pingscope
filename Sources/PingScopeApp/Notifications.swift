@@ -62,13 +62,14 @@ final class MacOutageReceipts {
 
     private var active: [Key: Receipt] = [:]
     private var endpoints: [UUID: HostConfig] = [:]
+    private var pathOutageID: UUID?
 
     static func sameTarget(_ lhs: HostConfig, _ rhs: HostConfig) -> Bool {
         lhs.id == rhs.id && lhs.address == rhs.address && lhs.port == rhs.port
             && lhs.probeConfigurationMethodKey == rhs.probeConfigurationMethodKey
     }
 
-    func begin(_ event: RuntimeAlertEvent) -> [Key: UUID] {
+    func begin(_ event: RuntimeAlertEvent, admittedDuringPrompt: Set<UUID> = []) -> [Key: UUID] {
         let current = Dictionary(event.hosts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for (id, host) in endpoints where current[id].map({ Self.sameTarget($0, host) }) != true {
             active[.host(id)] = nil
@@ -77,9 +78,18 @@ final class MacOutageReceipts {
         var tickets: [Key: UUID] = [:]
         for alert in event.decisions {
             guard let key = Key(outage: alert) else { continue }
-            // A second diagnosis can describe the same ongoing outage.
-            // A rejected update must not erase an earlier acceptance.
-            if active[key] == nil || active[key]?.pendingRecovery != nil {
+            // The core can suppress recovery entirely. Only repeated
+            // diagnoses of this path outage and duplicate host edges in
+            // the same permission backlog may inherit a confirmation.
+            let continuing: Bool
+            switch key {
+            case .path:
+                continuing = pathOutageID == event.pathOutageID
+                pathOutageID = event.pathOutageID
+            case let .host(id):
+                continuing = admittedDuringPrompt.contains(id)
+            }
+            if !continuing || active[key] == nil || active[key]?.pendingRecovery != nil {
                 active[key] = Receipt()
             }
             tickets[key] = active[key]?.id
@@ -89,7 +99,13 @@ final class MacOutageReceipts {
 
     func admit(_ alert: AlertDecision, recoveryOnly: Bool) -> Bool {
         guard let key = Key(recovery: alert) else { return true }
-        guard let receipt = active[key] else { return key != .path && recoveryOnly }
+        if recoveryOnly, case .host = key {
+            // The user can opt into independent recoveries mid-outage.
+            // Retire any earlier attempt so late replies cannot replay it.
+            active[key] = nil
+            return true
+        }
+        guard let receipt = active[key] else { return false }
         if receipt.accepted {
             active[key] = nil
             return true

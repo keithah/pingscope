@@ -1309,6 +1309,34 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertFalse(decisions.contains(.upstreamDown), "\(decisions)")
     }
 
+    func testDisablingAggregateAlertsPreservesIndependentTierRecovery() {
+        let hosts = ["a", "b"].map { HostConfig(displayName: $0, address: $0 + ".example") }
+        var rules = NotificationRuleSet(alertTypes: [.internetLoss, .ispPathDown, .recovered])
+        var health = Dictionary(uniqueKeysWithValues: hosts.map { host in
+            var state = HostHealth(hostID: host.id, thresholds: host.thresholds)
+            state.ingest(.failure(hostID: host.id, reason: .timeout))
+            return (host.id, state)
+        })
+        var coordinator = BroadOutageAlertCoordinator()
+        guard case .internetLoss = coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules)
+            else { return XCTFail("Expected aggregate loss") }
+        // Internet-loss cooldown suppressed the aggregate. The tier diagnosis
+        // was delivered and still owns a recovery when settings change.
+        coordinator.recordDelivered(.ispPathDown, hosts: hosts, healthByHost: health)
+        let original = coordinator.pathOutageID
+        XCTAssertNotNil(original)
+        rules.alertTypes.remove(.internetLoss)
+        XCTAssertNil(coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules))
+        for host in hosts {
+            health[host.id]?.ingest(.success(hostID: host.id, latency: .milliseconds(10)))
+        }
+        XCTAssertNil(coordinator.aggregateCandidate(hosts: hosts, healthByHost: health, rules: rules))
+        XCTAssertEqual(coordinator.pathOutageID, original)
+        XCTAssertEqual(coordinator.pathRecoveredAlertIfNeeded(rules: rules), .pathRecovered)
+        XCTAssertNil(coordinator.pathOutageID)
+        XCTAssertNil(coordinator.pathRecoveredAlertIfNeeded(rules: rules))
+    }
+
     func testDisablingAggregateAlertsReleasesNewHostDownDuringOutage() {
         let hosts = ["A", "B", "C", "D"].map { HostConfig(displayName: $0, address: "\($0).example") }
         var rules = NotificationRuleSet(cooldown: .zero, alertTypes: [.internetLoss, .hostDown])
