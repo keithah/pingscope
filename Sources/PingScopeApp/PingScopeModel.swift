@@ -1270,7 +1270,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             self?.finishNotificationRequest(state)
             if state == .requesting {
                 await notificationDispatcher.observePendingAuthorization { [weak self] answer in
-                    Task { @MainActor in self?.finishNotificationRequest(answer) }
+                    Task { @MainActor [weak self] in self?.finishNotificationRequest(answer) }
                 }
             }
         }
