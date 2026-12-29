@@ -749,6 +749,102 @@ final class MacNotificationDispatcherTests: XCTestCase {
         await fixture.close()
     }
 
+    func testBufferedDiagnosesRequireCurrentMatchAndEnabledType() {
+        let id = UUID()
+        let cases: [(NetworkPerspectiveDiagnosis.Verdict, AlertDecision, AlertType)] = [
+            (.remoteServiceDown(hostIDs: [id]), .remoteServiceDown(hostIDs: [id]), .remoteServiceDown),
+            (.localNetworkDown, .localNetworkDown, .localNetworkDown),
+            (.ispPathDown, .ispPathDown, .ispPathDown),
+            (.upstreamDown, .upstreamDown, .upstreamDown),
+            (.partialDegradation(tier: .upstream), .pathDegraded(tier: .upstream), .pathDegraded)
+        ]
+        for (verdict, alert, type) in cases {
+            var diagnosis = NetworkPerspectiveDiagnosis(scope: .upstream, title: "", detail: "", verdict: verdict)
+            let rules = NotificationRuleSet(alertTypes: [type])
+            XCTAssertTrue(PingScopeModel.diagnosisStillApplies(alert, diagnosis: diagnosis, rules: rules))
+            XCTAssertFalse(PingScopeModel.diagnosisStillApplies(
+                alert, diagnosis: diagnosis, rules: NotificationRuleSet(alertTypes: [])
+            ))
+            diagnosis.verdict = .allReachable
+            XCTAssertFalse(PingScopeModel.diagnosisStillApplies(alert, diagnosis: diagnosis, rules: rules))
+        }
+    }
+
+    func testUnconfirmedSecondDiagnosisPreservesFirstAcceptanceAndLateReceiptsStayScoped() {
+        let tracker = MacOutageReceipts()
+        let first = tracker.begin(RuntimeAlertEvent(decisions: [.internetLoss], hosts: []))
+        XCTAssertNil(tracker.accept(.internetLoss, tickets: first))
+        _ = tracker.begin(RuntimeAlertEvent(decisions: [.upstreamDown], hosts: []))
+        XCTAssertTrue(tracker.admit(.pathRecovered, recoveryOnly: false))
+        let second = tracker.begin(RuntimeAlertEvent(decisions: [.internetLoss], hosts: []))
+        XCTAssertFalse(tracker.admit(.pathRecovered, recoveryOnly: false))
+        XCTAssertNil(tracker.accept(.internetLoss, tickets: first))
+        XCTAssertEqual(tracker.accept(.internetLoss, tickets: second), .pathRecovered)
+        _ = tracker.begin(RuntimeAlertEvent(decisions: [.internetLoss], hosts: []))
+        XCTAssertFalse(tracker.consumeDeferred(.pathRecovered, tickets: second))
+        XCTAssertFalse(tracker.admit(.pathRecovered, recoveryOnly: false))
+    }
+
+    func testRetargetedHostDoesNotInheritReceiptAndRecoveryOnlyRulesWork() {
+        let tracker = MacOutageReceipts()
+        var host = HostConfig.defaultInternet
+        let down = AlertDecision.hostDown(hostID: host.id)
+        let up = AlertDecision.recovered(hostID: host.id)
+        let tickets = tracker.begin(RuntimeAlertEvent(decisions: [down], hosts: [host]))
+        XCTAssertNil(tracker.accept(down, tickets: tickets))
+        host.address = "other.example"
+        _ = tracker.begin(RuntimeAlertEvent(decisions: [up], hosts: [host]))
+        XCTAssertFalse(tracker.admit(up, recoveryOnly: false))
+        XCTAssertTrue(tracker.admit(up, recoveryOnly: true))
+    }
+
+    func testDeniedHostDownDoesNotAnnounceRecoveryAfterLaterGrant() async throws {
+        let completions = NotificationCompletionCounter()
+        let fixture = try NotificationModelFixture(
+            alertTypes: [.hostDown, .recovered],
+            didDeliver: { Task { await completions.record() } }
+        )
+        await fixture.center.resetPermission(to: .denied)
+        fixture.model?.startRuntimeSubscriptions()
+        await fixture.ingestDown()
+        await waitUntil("host alert checked") { await completions.count == 1 }
+        await fixture.center.resetPermission(to: .authorized)
+        await fixture.ingestRecovery()
+        await waitUntil("host recovery checked") { await completions.count == 2 }
+        let titles = await fixture.center.deliveredTitles
+        XCTAssertTrue(titles.isEmpty)
+        await fixture.close()
+    }
+
+    func testLateOutageAcceptanceStillPairsRecoveryBeforeOrAfterReceipt() async throws {
+        for recoverFirst in [false, true] {
+            let completions = NotificationCompletionCounter()
+            let fixture = try NotificationModelFixture(
+                alertTypes: [.internetLoss, .recovered], hasSecondHost: true, scheduleTimeout: .milliseconds(50),
+                didDeliver: { Task { await completions.record() } }
+            )
+            let peer = try XCTUnwrap(fixture.peer)
+            await fixture.center.resetPermission(to: .authorized)
+            await fixture.center.holdNextAdd()
+            fixture.model?.startRuntimeSubscriptions()
+            await fixture.ingestDown()
+            await fixture.runtime.ingest(.failure(hostID: peer.id, reason: .timeout))
+            await waitUntil("delivery wait is bounded") { await completions.count == 1 }
+            if !recoverFirst {
+                await fixture.center.releaseAdd()
+                await waitUntil("outage accepted") { await fixture.center.deliveredTitles.count == 1 }
+            }
+            await fixture.ingestRecovery()
+            await fixture.runtime.ingest(.success(hostID: peer.id, latency: .milliseconds(10)))
+            await waitUntil("recovery checked") { await completions.count == 2 }
+            if recoverFirst { await fixture.center.releaseAdd() }
+            await waitUntil("late acceptance pairs recovery") { await fixture.center.deliveredTitles.count == 2 }
+            let titles = await fixture.center.deliveredTitles
+            XCTAssertEqual(titles, ["Internet connection lost", "Network path recovered"])
+            await fixture.close()
+        }
+    }
+
     func testSkippedBroadOutageDoesNotAnnounceRecoveryAfterLaterGrant() async throws {
         let completions = NotificationCompletionCounter()
         let fixture = try NotificationModelFixture(

@@ -50,7 +50,8 @@ struct PingScopeExportValidate {
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
         let store = SQLiteHistoryStore(url: databaseURL)
-        let samples = await store.samples(hostID: hostID, since: Date().addingTimeInterval(-rangeSeconds), limit: 10_000)
+        let since = Date().addingTimeInterval(-rangeSeconds)
+        let samples = await store.samples(hostID: hostID, since: since, limit: 10_000)
         guard !samples.isEmpty else {
             throw ValidationError("No samples found for \(hostID) in the selected range")
         }
@@ -58,9 +59,12 @@ struct PingScopeExportValidate {
         let host = HostConfig(id: hostID, displayName: displayName, address: address, method: method, port: port)
         for format in HistoryExportFormat.allCases {
             let url = outputDirectory.appendingPathComponent("pingscope-export-smoke.\(format.fileExtension)")
-            // Exercise the same staged-temp-file writer the app uses, not just
-            // Data.write, so a regression in the staging path fails validation.
-            try HistoryExporter.write(samples: samples, host: host, format: format, to: url)
+            // Exercise SQLite streaming and staged replacement with the same
+            // range and cap as the independent count check above.
+            let count = try await store.exportSamples(host: host, since: since, format: format, to: url, limit: 10_000)
+            guard count == samples.count else {
+                throw ValidationError("\(format.displayName) export count mismatch: \(count) != \(samples.count)")
+            }
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             let size = attributes[.size] as? UInt64 ?? 0
             guard size > 0 else {

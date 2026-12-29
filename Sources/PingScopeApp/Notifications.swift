@@ -28,6 +28,97 @@ enum NotificationPermissionState: String, Sendable {
     }
 }
 
+/// One receipt per active outage, scoped to a single runtime subscription.
+/// A scheduling timeout leaves the request in flight. Its eventual reply
+/// can complete this generation, but must never confirm a later outage.
+@MainActor
+final class MacOutageReceipts {
+    enum Key: Hashable, Sendable {
+        case path
+        case host(UUID)
+
+        init?(outage: AlertDecision) {
+            switch outage {
+            case let .hostDown(id): self = .host(id)
+            case .internetLoss, .localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded: self = .path
+            default: return nil
+            }
+        }
+
+        init?(recovery: AlertDecision) {
+            switch recovery {
+            case let .recovered(id): self = .host(id)
+            case .pathRecovered: self = .path
+            default: return nil
+            }
+        }
+    }
+
+    private struct Receipt {
+        let id = UUID()
+        var accepted = false
+        var pendingRecovery: AlertDecision?
+    }
+
+    private var active: [Key: Receipt] = [:]
+    private var endpoints: [UUID: HostConfig] = [:]
+
+    static func sameTarget(_ lhs: HostConfig, _ rhs: HostConfig) -> Bool {
+        lhs.id == rhs.id && lhs.address == rhs.address && lhs.port == rhs.port
+            && lhs.probeConfigurationMethodKey == rhs.probeConfigurationMethodKey
+    }
+
+    func begin(_ event: RuntimeAlertEvent) -> [Key: UUID] {
+        let current = Dictionary(event.hosts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for (id, host) in endpoints where current[id].map({ Self.sameTarget($0, host) }) != true {
+            active[.host(id)] = nil
+        }
+        endpoints = current
+        var tickets: [Key: UUID] = [:]
+        for alert in event.decisions {
+            guard let key = Key(outage: alert) else { continue }
+            // A second diagnosis can describe the same ongoing outage.
+            // A rejected update must not erase an earlier acceptance.
+            if active[key] == nil || active[key]?.pendingRecovery != nil {
+                active[key] = Receipt()
+            }
+            tickets[key] = active[key]?.id
+        }
+        return tickets
+    }
+
+    func admit(_ alert: AlertDecision, recoveryOnly: Bool) -> Bool {
+        guard let key = Key(recovery: alert) else { return true }
+        guard let receipt = active[key] else { return key != .path && recoveryOnly }
+        if receipt.accepted {
+            active[key] = nil
+            return true
+        }
+        active[key]?.pendingRecovery = alert
+        return false
+    }
+
+    func discardRecoveries(_ alerts: [AlertDecision]) {
+        for alert in alerts {
+            if let key = Key(recovery: alert) { active[key] = nil }
+        }
+    }
+
+    func accept(_ alert: AlertDecision, tickets: [Key: UUID]) -> AlertDecision? {
+        guard let key = Key(outage: alert), let id = tickets[key], active[key]?.id == id,
+              active[key]?.accepted == false else { return nil }
+        active[key]?.accepted = true
+        return active[key]?.pendingRecovery
+    }
+
+    func consumeDeferred(_ alert: AlertDecision, tickets: [Key: UUID]) -> Bool {
+        guard let key = Key(recovery: alert), let id = tickets[key], active[key]?.id == id,
+              active[key]?.accepted == true, active[key]?.pendingRecovery == alert else { return false }
+        active[key] = nil
+        return true
+    }
+}
+
 struct MacNotificationOperations: Sendable {
     var permissionState: @Sendable () async -> NotificationPermissionState
     var requestAuthorization: @Sendable () async throws -> Bool
@@ -115,9 +206,10 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         _ decisions: [AlertDecision],
         hosts: [HostConfig],
         waitForPendingAuthorization: Bool = true,
+        onAccepted: (@Sendable (AlertDecision) async -> Void)? = nil,
         validate: MacNotificationValidation? = nil
-    ) async -> [AlertDecision] {
-        guard !decisions.isEmpty, !Task.isCancelled else { return [] }
+    ) async -> Bool {
+        guard !decisions.isEmpty, !Task.isCancelled else { return false }
         // Never fire a system permission prompt from a background
         // alert path (it can appear at arbitrary moments, e.g. a fresh
         // install's first host-down seconds after launch). The launch refresh
@@ -126,39 +218,37 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         // (settings toggle/test). An already-open request may be awaited, but
         // delivery still requires an allowed permission state after it finishes.
         let authorization = await authorizationForDelivery(waitForPendingAuthorization: waitForPendingAuthorization)
-        guard authorization.allowed, !Task.isCancelled else { return [] }
+        guard authorization.allowed, !Task.isCancelled else { return false }
         let currentDecisions = await validate?(decisions, authorization.waited) ?? decisions
-        guard !Task.isCancelled else { return [] }
-        guard let operations = notificationOperationsIfAvailable() else { return [] }
+        guard !Task.isCancelled else { return false }
+        guard let operations = notificationOperationsIfAvailable() else { return false }
 
-        return await withTaskGroup(of: AlertDecision?.self) { group in
+        await withTaskGroup(of: Void.self) { group in
             for decision in currentDecisions {
                 guard !Task.isCancelled else { break }
                 let request = Self.notificationRequest(for: decision, hosts: hosts)
                 group.addTask { [self] in
-                    let outcome = await addRuntimeRequest(request, using: operations, category: decision.logCategory)
-                    return outcome == .delivered ? decision : nil
+                    _ = await addRuntimeRequest(request, using: operations, category: decision.logCategory) {
+                        await onAccepted?(decision)
+                    }
                 }
             }
-            var delivered: [AlertDecision] = []
-            for await decision in group {
-                if let decision { delivered.append(decision) }
-            }
-            return delivered
         }
+        return true
     }
 
     private func addRuntimeRequest(
         _ request: UNNotificationRequest,
         using operations: MacNotificationOperations,
-        category: String
+        category: String,
+        accepted: (@Sendable () async -> Void)? = nil
     ) async -> PingRuntime.AlertDelivery {
         guard !Task.isCancelled else { return .suppressed }
-        let outcome = await add(request, using: operations, category: category)
+        let outcome = await add(request, using: operations, category: category, accepted: accepted)
         // Retry a definite rejection once with the same identifier. A
         // timeout has an unknown outcome and must never be retried here.
         guard outcome == .retry, !Task.isCancelled else { return outcome }
-        return await add(request, using: operations, category: category)
+        return await add(request, using: operations, category: category, accepted: accepted)
     }
 
     /// Background gateway changes must not wait for or open a consent sheet.
@@ -177,10 +267,14 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     private func add(
         _ request: UNNotificationRequest,
         using operations: MacNotificationOperations,
-        category: String
+        category: String,
+        accepted: (@Sendable () async -> Void)? = nil
     ) async -> PingRuntime.AlertDelivery {
         let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) {
             try await operations.add(request)
+            // Keep this inside the operation. The bounded wait can end
+            // before Notification Center returns its definitive result.
+            await accepted?()
         }
         switch result {
         case .success: return .delivered

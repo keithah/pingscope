@@ -102,7 +102,7 @@ scripts/release-github.sh \
 You can instead export `PING_SCOPE_DEVELOPER_ID_PROFILE` and
 `PING_SCOPE_WIDGET_DEVELOPER_ID_PROFILE` with those profile paths.
 
-The release driver checks GitHub auth, the notary profile, the Developer ID Application certificate, and the Sparkle private key before publishing. It verifies the local feed, manual update cutoff, DMG checksum and signature before creating a tag. Add `--dry-run` to stop after these checks. It uploads the DMG and checksums to GitHub Releases, then publishes the Sparkle appcast, DMG, release notes, and a plain-text copy of the canonical `PRIVACY.md` to GitHub Pages so non-App-Store updates and the privacy policy stay reachable if the source repo is later made private.
+The release driver checks GitHub auth, the notary profile, the Developer ID Application certificate, and the Sparkle private key before publishing. It verifies the local feed, manual update cutoff, DMG checksum and signature before creating a tag. A `--dry-run` skips GitHub authentication, runs the local checks and stops before tagging or publishing. It uploads the DMG and checksums to GitHub Releases, then publishes the Sparkle appcast, DMG, release notes, and a plain-text copy of the canonical `PRIVACY.md` to GitHub Pages so non-App-Store updates and the privacy policy stay reachable if the source repo is later made private.
 
 ## Notes
 

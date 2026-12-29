@@ -360,10 +360,14 @@ public actor PingScopeCloudSyncService {
 
     public init(
         historyStore: any PingHistoryStore,
-        hostStore: any SharedHostStoring
+        hostStore: any SharedHostStoring,
+        registrySuiteName: String? = nil
     ) {
-        self.syncDefaults = .standard
-        let versions = CloudSyncHostVersionRegistry(metadataStore: historyStore as? any CloudSyncHistoryMetadataStoring)
+        self.syncDefaults = registrySuiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+        let versions = CloudSyncHostVersionRegistry(
+            suiteName: registrySuiteName,
+            metadataStore: historyStore as? any CloudSyncHistoryMetadataStoring
+        )
         let tombstoneStore = (historyStore as? any PendingSampleDeletionStoring) ?? versions
         let receiver = CloudSyncRemoteReceiver(
             historyStore: historyStore,

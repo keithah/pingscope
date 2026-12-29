@@ -1616,6 +1616,14 @@ final class HistoryStoreTests: XCTestCase {
             .failure(hostID: host.id, reason: .timeout, timestamp: now.addingTimeInterval(-10)),
             .failure(hostID: UUID(), reason: .timeout, timestamp: now)
         ])
+        for limit in [0, 1, 3] {
+            let count = try await store.exportSamples(
+                host: host, since: now.addingTimeInterval(-11), format: .text, to: url, limit: limit
+            )
+            let text = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertEqual(count, min(limit, 2))
+            XCTAssertTrue(text.contains("Samples: \(count)"))
+        }
         for (offset, expected) in [(1, 0), (-1, 1), (-11, 2)] {
             let count = try await store.exportSamples(
                 host: host, since: now.addingTimeInterval(Double(offset)), format: .text, to: url

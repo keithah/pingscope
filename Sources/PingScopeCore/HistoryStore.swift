@@ -434,6 +434,14 @@ public final class SQLiteHistoryStore: PingHistoryStore, CloudSyncHistoryMetadat
         try await worker.sampleIDs(olderThan: cutoff, limit: limit)
     }
 
+    /// Uses the same streaming writer as an unrestricted export, with a
+    /// bound on the number of source rows read for export validation.
+    public func exportSamples(
+        host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL, limit: Int
+    ) async throws -> Int {
+        try await worker.exportSamples(host: host, since: since, format: format, to: url, limit: max(0, limit))
+    }
+
     /// Installs the handler fired after append-driven retention pruning
     /// commits (see worker documentation). Sync compositions use this to
     /// mirror retention deletions to CloudKit.
@@ -852,7 +860,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         (try? await perform { self.mutationRevision }) ?? 0
     }
 
-    func exportSamples(host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL) async throws -> Int {
+    func exportSamples(
+        host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL, limit: Int? = nil
+    ) async throws -> Int {
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
             return try HistoryExporter.writeStreaming(
@@ -861,7 +871,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 sampleCount: nil,
                 to: url
             ) { writer in
-                try self.streamSamples(hostID: host.id, since: since, to: writer)
+                try self.streamSamples(hostID: host.id, since: since, limit: limit, to: writer)
             }
         }
     }
@@ -1544,19 +1554,21 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         return results
     }
 
-    private func streamSamples(hostID: UUID, since: Date, to writer: HistoryExportSampleWriter) throws -> Int {
+    private func streamSamples(hostID: UUID, since: Date, limit: Int?, to writer: HistoryExportSampleWriter) throws -> Int {
         let sql = """
         SELECT id, host_id, address, method, port, timestamp, latency_ms, failure_reason, metadata_note, metadata_json,
                latitude, longitude, horizontal_accuracy, network_name, network_interface,
                network_interface_top, network_name_top, is_vpn
         FROM ping_samples
         WHERE host_id = ? AND timestamp >= ?
-        ORDER BY timestamp ASC;
+        ORDER BY timestamp ASC LIMIT ?;
         """
         var count = 0
         try withStatement(sql) { statement in
             bindText(hostID.uuidString, to: 1, in: statement)
             sqlite3_bind_double(statement, 2, since.timeIntervalSince1970)
+            // A negative SQLite LIMIT preserves the app's full history export.
+            sqlite3_bind_int64(statement, 3, Int64(limit ?? -1))
 
             var stepResult = sqlite3_step(statement)
             while stepResult == SQLITE_ROW {

@@ -602,7 +602,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             } else {
                 let service = PingScopeCloudSyncService(
                     historyStore: sqliteHistoryStore,
-                    hostStore: UserDefaultsSharedHostStore(legacyPlatform: .macOS)
+                    hostStore: UserDefaultsSharedHostStore(defaults: cloudSyncDefaults, legacyPlatform: .macOS),
+                    registrySuiteName: cloudSyncDefaultsSuiteName
                 )
                 sqliteHistoryStore.setRetentionPruneHandler(
                     shouldMirrorDeletions: {
@@ -893,7 +894,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         alertTask?.cancel()
         alertTask = Task { [weak self, runtime, notificationDispatcher, notificationDeliveryObserver] in
             let events = await runtime.alerts()
-            var announcedPathOutage = false
+            let receipts = MacOutageReceipts()
             for await event in events {
                 guard self != nil else { return }
                 guard self?.notificationRules.isEnabled == true else { continue }
@@ -902,11 +903,25 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 // Neither the wait nor its validator retains the model.
                 // The core knows which events it published. Only the
                 // dispatcher knows whether the system accepted an outage.
-                let eligible = event.decisions.filter { $0 != .pathRecovered || announcedPathOutage }
-                let delivered = await notificationDispatcher.deliver(
-                    eligible,
+                let tickets = receipts.begin(event)
+                let authorized = await notificationDispatcher.deliver(
+                    event.decisions,
                     hosts: event.hosts,
-                    waitForPendingAuthorization: event.decisions.contains(where: Self.isHostScopedAlert)
+                    waitForPendingAuthorization: event.decisions.contains(where: Self.isHostScopedAlert),
+                    onAccepted: { [weak self, weak receipts] decision in
+                        guard let recovery = await receipts?.accept(decision, tickets: tickets) else { return }
+                        // The timed-out add task may already be cancelled.
+                        Task { @MainActor [weak self, weak receipts] in
+                            let current = await runtime.currentSnapshot()
+                            guard let self, let receipts,
+                                  receipts.consumeDeferred(recovery, tickets: tickets),
+                                  self.recoveryStillApplies(recovery, original: event.hosts, current: current)
+                            else { return }
+                            await notificationDispatcher.deliver(
+                                recovery, hosts: current.hosts, waitForPendingAuthorization: false
+                            )
+                        }
+                    }
                 ) { [weak self, runtime] alerts, waited in
                     let latestSequence = waited ? await runtime.latestAlertSequence : nil
                     let needsValidation = await self?.needsPermissionDelayValidation(
@@ -914,12 +929,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                         latestSequence: latestSequence
                     ) ?? false
                     let current = needsValidation ? await runtime.currentSnapshot() : nil
-                    return await self?.validatedRuntimeAlerts(alerts, current: current) ?? []
+                    return await self?.validatedRuntimeAlerts(alerts, current: current, receipts: receipts) ?? []
                 }
-                if event.decisions.contains(.pathRecovered) { announcedPathOutage = false }
-                if event.decisions.contains(where: Self.isPathOutage) {
-                    announcedPathOutage = delivered.contains(where: Self.isPathOutage)
-                }
+                if !authorized { receipts.discardRecoveries(event.decisions) }
                 notificationDeliveryObserver?()
             }
         }
@@ -1848,11 +1860,36 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private static func isPathOutage(_ alert: AlertDecision) -> Bool {
-        switch alert {
-        case .internetLoss, .localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded: true
-        default: false
+    private func recoveryStillApplies(
+        _ alert: AlertDecision, original: [HostConfig], current: RuntimeSnapshot
+    ) -> Bool {
+        guard notificationRules.isEnabled, notificationRules.notifyOnRecovery,
+              notificationRules.alertTypes.contains(.recovered) else { return false }
+        let active = current.hosts.filter { $0.isEnabled && $0.hasSupportedMethod && $0.notifications != .muted }
+        func unchanged(_ host: HostConfig) -> Bool {
+            original.contains { MacOutageReceipts.sameTarget($0, host) }
         }
+        switch alert {
+        case let .recovered(id):
+            let state = current.healthByHost[id]?.status
+            return active.contains { $0.id == id && unchanged($0) } && (state == .healthy || state == .degraded)
+        case .pathRecovered:
+            return !active.isEmpty && active.allSatisfy {
+                unchanged($0) && current.healthByHost[$0.id]?.latestResult?.isConnectivityFailure == false
+            }
+        default: return false
+        }
+    }
+
+    static func diagnosisStillApplies(
+        _ alert: AlertDecision, diagnosis: NetworkPerspectiveDiagnosis, rules: NotificationRuleSet
+    ) -> Bool {
+        // The runtime already qualified the streak. Recheck the present
+        // diagnosis and preferences without requiring a second streak.
+        var currentRules = rules
+        currentRules.pathDegradedConsecutiveSamples = 1
+        var engine = AlertDecisionEngine(rules: currentRules)
+        return engine.diagnosisAlertCandidate(diagnosis)?.decision == alert
     }
 
     private static func isHostScopedAlert(_ alert: AlertDecision) -> Bool {
@@ -1876,7 +1913,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         return latestSequence != nil || (sequence > 0 && sequence <= permissionDelaySequenceLimit)
     }
 
-    private func validatedRuntimeAlerts(_ alerts: [AlertDecision], current: RuntimeSnapshot?) -> [AlertDecision] {
+    private func validatedRuntimeAlerts(
+        _ alerts: [AlertDecision], current: RuntimeSnapshot?, receipts: MacOutageReceipts
+    ) -> [AlertDecision] {
         if let current {
             suppressedPermissionHostDownIDs.formIntersection(current.hosts.map(\.id))
             admittedPermissionHostDownIDs.formIntersection(current.hosts.map(\.id))
@@ -1921,12 +1960,13 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 let engine = AlertDecisionEngine(rules: notificationRules)
                 permitted = active.count > 1 && latest.count == active.count
                     && engine.internetLossCandidate(results: latest) != nil
-            case .localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded:
+            case .localNetworkDown, .ispPathDown, .upstreamDown, .pathDegraded, .remoteServiceDown:
                 let diagnosis = NetworkPerspectiveDiagnoser().diagnose(
                     hosts: current.hosts.filter { eligibleHost($0.id) }, healthByHost: current.healthByHost
                 )
-                var engine = AlertDecisionEngine(rules: notificationRules)
-                permitted = engine.diagnosisAlertCandidate(diagnosis)?.decision == alert
+                permitted = Self.diagnosisStillApplies(alert, diagnosis: diagnosis, rules: notificationRules)
+            case .pathRecovered:
+                permitted = recoveryStillApplies(alert, original: current.hosts, current: current)
             default:
                 permitted = false
             }
@@ -1946,7 +1986,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
                 admittedPermissionHostDownIDs.remove(hostID)
             }
             return shouldDeliver
-        }
+        }.filter { receipts.admit($0, recoveryOnly: !notificationRules.alertTypes.contains(.hostDown)) }
     }
 
     private func startNetworkMonitoring() {

@@ -69,6 +69,10 @@ def render() -> str:
     title = "PingScope Privacy Policy"
     paragraphs = []
     for block in blocks:
+        # Only a title, paragraphs, inline code and HTTP(S) links are rendered.
+        prose = re.sub(r"`[^`\n]+`", "", block)
+        if re.search(r"(?m)^\s*(?:#{2,}\s|[-*+]\s|\d+[.)]\s|>|`{3}|~{3})|\*\*|__", prose):
+            raise SystemExit("Unsupported Markdown in PRIVACY.md. Use plain paragraphs, inline code or links.")
         if block.startswith("# "):
             title = render_inline(block[2:].strip())
             continue
