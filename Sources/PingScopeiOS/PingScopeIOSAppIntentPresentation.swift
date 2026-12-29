@@ -80,7 +80,9 @@ public struct PingScopeIOSStatusIntentProjection: Equatable, Sendable {
     public let outputText: String
 
     public init(snapshot: WidgetSnapshot?, now: Date = Date()) {
-        guard let snapshot, !snapshot.hosts.isEmpty, !snapshot.isStale(at: now) else {
+        // Widgets tolerate clock skew, but controls must never report a future state.
+        guard let snapshot, !snapshot.hosts.isEmpty,
+              snapshot.generatedAt <= now, !snapshot.isStale(at: now) else {
             mode = .empty
             title = "PingScope"
             summary = "No monitoring data"
