@@ -2169,7 +2169,7 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         let invalid = PingScopeIOSHistoryLocationFixCandidate(latitude: .nan, longitude: 2, timestamp: start)
         let errorRevision = store.currentFixUpdateRevision()
         XCTAssertTrue(store.acceptLocationCandidates([valid], sessionStartedAt: start))
-        XCTAssertFalse(store.clearFix(ifRevision: errorRevision))
+        XCTAssertFalse(store.recordLocationFailure(ifRevision: errorRevision, transient: false))
         XCTAssertEqual(store.snapshot().fix?.latitude, valid.latitude)
         let delivered = store.currentFixUpdateRevision()
         XCTAssertFalse(store.acceptLocationCandidates([invalid], sessionStartedAt: start))

@@ -125,6 +125,9 @@ public actor PingScopeIOSNotificationEngine {
     private var hostByID: [UUID: HostConfig]
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
+    // An aggregate request may suspend across additional samples. The
+    // original down edge remains valid until this particular outage ends.
+    private var downEdgeByHostID: [UUID: UUID] = [:]
     // Consent, rejection and a late reply can all span multiple samples.
     // Keep one delivery attempt per outage until acceptance or recovery.
     private struct DeferredOutage: Sendable {
@@ -144,7 +147,7 @@ public actor PingScopeIOSNotificationEngine {
     /// Decisions with a schedule currently in flight. Commit happens after
     /// scheduling, so an overlapping ingest could otherwise generate and
     /// schedule the same transition twice before the first commits.
-    private var pendingScheduleKeys: Set<PendingScheduleKey> = []
+    private var pendingTransitions: [PendingScheduleKey: PendingDelivery] = [:]
     private enum NetworkAlert: Hashable, Sendable { case change, internetLoss }
 
     private struct PendingDelivery: Sendable {
@@ -232,6 +235,9 @@ public actor PingScopeIOSNotificationEngine {
         // stale results must not make the first new failure look like an
         // all-host internet outage.
         latestResultByHostID.removeAll(keepingCapacity: true)
+        downEdgeByHostID.removeAll(keepingCapacity: true)
+        let lifetimes = Set(hostLifetimeByID.values)
+        pendingTransitions = pendingTransitions.filter { lifetimes.contains($0.key.hostLifetime) }
         decisionEngine.prune(activeHostIDs: activeHostIDs)
     }
 
@@ -263,6 +269,9 @@ public actor PingScopeIOSNotificationEngine {
             } else {
                 deferredOutages[result.hostID] = nil
             }
+        }
+        if currentStatus != .down || previousStatus != .down {
+            downEdgeByHostID[result.hostID] = currentStatus == .down ? result.id : nil
         }
         let deferred = deferredOutages[result.hostID]
         guard authorized else {
@@ -308,12 +317,13 @@ public actor PingScopeIOSNotificationEngine {
             // internet-loss request was awaiting without changing its UUID.
             let highLatencyStillQualifies = transitionCandidate.type != .highLatency
                 || (result.latency.map { $0 >= decisionEngine.rules.latencyThreshold } ?? false)
+            let sameOutage = transitionCandidate.type == .hostDown && downEdgeByHostID[result.hostID] == result.id
             guard hostLifetimeByID[result.hostID] == hostLifetime,
                   let currentHost = hostByID[transitionCandidate.hostID],
                   currentHost.hasSupportedMethod,
                   currentHost.isEnabled,
                   currentHost.notifications != .muted,
-                  latestResultByHostID[transitionCandidate.hostID]?.id == result.id,
+                  sameOutage || latestResultByHostID[transitionCandidate.hostID]?.id == result.id,
                   highLatencyStillQualifies,
                   decisionEngine.rules.isEnabled,
                   decisionEngine.rules.alertTypes.contains(transitionCandidate.type),
@@ -333,18 +343,34 @@ public actor PingScopeIOSNotificationEngine {
                 highLatencyStreakID: transitionCandidate.type == .highLatency
                     ? transitionCandidate.highLatencyStreakID : nil
             )
-            guard !pendingScheduleKeys.contains(pendingKey) else { return }
-            pendingScheduleKeys.insert(pendingKey)
-            defer { pendingScheduleKeys.remove(pendingKey) }
-            // Commit only after successful scheduling: committing first
-            // would burn the cooldown for a notification that never landed.
-            // Removal may prune this host while scheduling suspends. Its old
-            // delivery must not recreate the cooldown after a same-ID re-add.
-            // Unrelated host or scope changes preserve this host's lifetime.
-            if await schedule(transitionCandidate.decision), hostLifetimeByID[result.hostID] == hostLifetime {
-                decisionEngine.commit(transitionCandidate)
+            guard canAttemptDelivery(after: pendingTransitions[pendingKey]) else { return }
+            // Distinct streaks may both be in flight. Retain their replies
+            // until the timeout grace period expires, even if the newer
+            // streak was delivered first.
+            pendingTransitions = pendingTransitions.filter { !canAttemptDelivery(after: $0.value) }
+            let attempt = PendingDelivery()
+            pendingTransitions[pendingKey] = attempt
+            let candidate = transitionCandidate
+            await schedule(candidate.decision) { [weak self] accepted in
+                await self?.finishTransition(candidate, key: pendingKey, attemptID: attempt.id, accepted: accepted)
+            }
+            if pendingTransitions[pendingKey]?.id == attempt.id {
+                pendingTransitions[pendingKey]?.timedOutAt = monotonicNow()
             }
         }
+    }
+
+    private func finishTransition(
+        _ candidate: AlertDecisionEngine.TransitionAlertCandidate,
+        key: PendingScheduleKey,
+        attemptID: UUID,
+        accepted: Bool
+    ) {
+        guard pendingTransitions[key]?.id == attemptID else { return }
+        pendingTransitions[key] = nil
+        // Only a confirmed schedule consumes cooldown, even for a late reply.
+        guard accepted, hostLifetimeByID[candidate.hostID] == key.hostLifetime else { return }
+        decisionEngine.commit(candidate)
     }
 
     private func scheduleDeferredOutage(

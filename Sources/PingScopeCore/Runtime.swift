@@ -1312,19 +1312,19 @@ public actor PingRuntime {
         previousGateway: String, currentGateway: String,
         deliver: @Sendable (AlertDecision) async -> Bool
     ) async -> Bool {
-        await attemptNetworkChange(
-            previousGateway: previousGateway, currentGateway: currentGateway, deliver: deliver
-        ) == .delivered
+        await attemptNetworkChange(previousGateway: previousGateway, currentGateway: currentGateway) { decision in
+            await deliver(decision) ? .delivered : .retry
+        } == .delivered
     }
 
-    public enum NetworkChangeDelivery: Sendable {
-        case delivered, suppressed, retry
+    public enum AlertDelivery: Sendable {
+        case delivered, suppressed, retry, unconfirmed
     }
 
     public func attemptNetworkChange(
         previousGateway: String, currentGateway: String,
-        deliver: @Sendable (AlertDecision) async -> Bool
-    ) async -> NetworkChangeDelivery {
+        deliver: @Sendable (AlertDecision) async -> AlertDelivery
+    ) async -> AlertDelivery {
         guard !isDestructiveReset else { return .suppressed }
         guard networkChangeDeliveryID == nil else { return .retry }
         guard let decision = alertEngine.networkChangeCandidate(
@@ -1332,12 +1332,12 @@ public actor PingRuntime {
               ) else { return .suppressed }
         let deliveryID = UUID()
         networkChangeDeliveryID = deliveryID
-        let delivered = await deliver(decision)
+        let outcome = await deliver(decision)
         // A reset may have retired this delivery and admitted a new one.
-        guard networkChangeDeliveryID == deliveryID else { return delivered ? .delivered : .suppressed }
+        guard networkChangeDeliveryID == deliveryID else { return outcome == .delivered ? .delivered : .suppressed }
         networkChangeDeliveryID = nil
-        if delivered { alertEngine.commitNetworkChange() }
-        return delivered ? .delivered : .retry
+        if outcome == .delivered { alertEngine.commitNetworkChange() }
+        return outcome
     }
 
     public func evaluateNetworkChange(previousGateway: String?, currentGateway: String?, at date: Date = Date()) -> AlertDecision? {

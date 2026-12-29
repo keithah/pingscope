@@ -602,7 +602,7 @@ public enum FailureReason: String, Codable, Equatable, Sendable {
 
     /// CloudKit wire value for compatibility with older builds, whose enum
     /// cannot decode cases added later. Detail for the new cases remains in
-    /// the probe metadata note; local JSON/SQLite keep the concrete raw case
+    /// the metadata JSON field `failureReasonDetail`. Local JSON/SQLite keep the concrete raw case
     /// and decode unknown future strings as `.unknown`.
     public var wireRawValue: String {
         switch self {

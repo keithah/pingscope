@@ -3674,10 +3674,10 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let append = Task { try await syncingStore.appendAndWait([sample]) }
         try await waitUntil { await boundary.sampleUploadAttemptCount() == 1 }
 
-        let queuedOrder = CloudSyncUploadOrder.next()
+        let queuedOrder = CloudSyncHostSnapshotOrder()
         let base = Date().addingTimeInterval(60)
         let upload = Task {
-            await service.uploadHosts([edited], modifiedAt: base, orderToken: queuedOrder)
+            await service.uploadHosts([edited], modifiedAt: base, snapshotOrder: queuedOrder)
         }
         try await Task.sleep(for: .milliseconds(50))
         let remoteRecord = try MonitoredHostRecordMapper.record(
@@ -3739,6 +3739,13 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await fixture.boundary.resetUploads()
         await fixture.boundary.emitZonePurge()
         XCTAssertFalse(PingScopeCloudSyncPreference.isEnabled(in: defaults))
+        // A startup request can have passed the controller's preference
+        // check before the purge, but only reach the service afterwards.
+        await fixture.service.setEnabled(true, hosts: [host])
+        let starts = await fixture.boundary.startsAfterPurge
+        let status = await fixture.service.status()
+        XCTAssertEqual(starts, 0)
+        XCTAssertEqual(status, .off)
         let state = await activation.activatePersisted(hosts: [host])
         XCTAssertFalse(state.isEnabled)
         let calls = await fixture.boundary.uploadCallCount()
@@ -3849,12 +3856,12 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.hostStore.load().state?.hosts, [remote])
 
         // B snapshot captured, then the A revert snapshot.
-        let noopOrder = CloudSyncUploadOrder.next()
-        let revertOrder = CloudSyncUploadOrder.next()
+        let noopOrder = CloudSyncHostSnapshotOrder()
+        let revertOrder = CloudSyncHostSnapshotOrder()
         let noopResult = await fixture.service.uploadHosts(
             [remote],
             modifiedAt: remoteDate,
-            orderToken: noopOrder
+            snapshotOrder: noopOrder
         )
         XCTAssertTrue(noopResult)
         let afterNoop = await fixture.boundary.uploadedHostVersions()
@@ -3863,7 +3870,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let revertResult = await fixture.service.uploadHosts(
             [host],
             modifiedAt: remoteDate.addingTimeInterval(20),
-            orderToken: revertOrder
+            snapshotOrder: revertOrder
         )
         XCTAssertTrue(revertResult)
         let uploaded = await fixture.boundary.uploadedHostVersions()
@@ -3884,7 +3891,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let localEdit = HostConfig(id: host.id, displayName: "Local", address: "local.example")
         let remote = HostConfig(id: host.id, displayName: "Remote", address: "remote.example")
         try fixture.hostStore.save(SharedHostStoreState(hosts: [localEdit], selectedHostID: localEdit.id))
-        let queuedOrder = CloudSyncUploadOrder.next()
+        let queuedOrder = CloudSyncHostSnapshotOrder()
         let remoteDate = Date().addingTimeInterval(100)
         let remoteRecord = try MonitoredHostRecordMapper.record(from: remote, modifiedAt: remoteDate)
         await fixture.service.applyRemoteChanges(records: [remoteRecord])
@@ -3893,7 +3900,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let uploaded = await fixture.service.uploadHosts(
             [localEdit],
             modifiedAt: remoteDate.addingTimeInterval(20),
-            orderToken: queuedOrder
+            snapshotOrder: queuedOrder
         )
         XCTAssertTrue(uploaded)
         let confirmedUploads = await fixture.boundary.uploadedHostVersions()
@@ -4084,7 +4091,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await fixture.service.setEnabled(true, hosts: [host])
         await fixture.boundary.resetUploads()
 
-        let queuedOrder = CloudSyncUploadOrder.next()
+        let queuedOrder = CloudSyncHostSnapshotOrder()
         let remote = HostConfig(id: host.id, displayName: "Remote", address: "remote.example")
         let remoteRecord = try MonitoredHostRecordMapper.record(
             from: remote,
@@ -4096,7 +4103,7 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let result = await fixture.service.uploadHosts(
             [queuedLocal],
             modifiedAt: Date().addingTimeInterval(-10),
-            orderToken: queuedOrder
+            snapshotOrder: queuedOrder
         )
 
         XCTAssertTrue(result, "a superseded skip is a policy decision, not a retryable failure")

@@ -442,6 +442,10 @@ public actor PingScopeCloudSyncService {
     }
 
     public func setEnabled(_ enabled: Bool, hosts: [HostConfig]) async {
+        // A startup task may already be queued when a purge retires the zone.
+        // Only a fresh user opt-in clears the marker. Do not advance the
+        // lifecycle or cancel the purge callback for a stale enable.
+        guard !enabled || !syncDefaults.bool(forKey: PingScopeCloudSyncPreference.requiresConsentKey) else { return }
         // Capture the input before actor hops. A later remote acceptance
         // must not give this request a fresh timestamp or queue position.
         let snapshotModifiedAt = Date()
@@ -675,13 +679,6 @@ public actor PingScopeCloudSyncService {
         snapshotOrder: CloudSyncHostSnapshotOrder = CloudSyncHostSnapshotOrder()
     ) async {
         await versions.reserveHostEdits(hosts, modifiedAt: modifiedAt, snapshotOrder: snapshotOrder)
-    }
-
-    @discardableResult
-    public func uploadHosts(
-        _ hosts: [HostConfig], modifiedAt: Date = Date(), orderToken: UInt64
-    ) async -> Bool {
-        await uploadHosts(hosts, modifiedAt: modifiedAt, snapshotOrder: CloudSyncHostSnapshotOrder(token: orderToken))
     }
 
     @discardableResult
@@ -990,7 +987,13 @@ public actor PingScopeCloudSyncService {
         var scheduledPendingDeletions = false
         while isCurrentDrain(generation) {
             if !sampleIDsAwaitingLocalAcknowledgement.isEmpty {
-                guard await acknowledgeConfirmedSamples(generation: generation) else { break }
+                guard await acknowledgeConfirmedSamples(generation: generation) else {
+                    // Keep confirmed IDs at the front of the next drain.
+                    // A locked database can outlast the short in-place retries.
+                    guard isCurrentDrain(generation) else { break }
+                    scheduledRetryDelay = max(scheduledRetryDelay ?? .zero, localSampleRetryDelay)
+                    break
+                }
                 if scheduledRetryDelay != nil || shouldStopDrain { break }
             }
             guard isCurrentDrain(generation) else { break }
@@ -1195,7 +1198,10 @@ public actor PingScopeCloudSyncService {
                 sampleIDsAwaitingLocalAcknowledgement.removeAll(keepingCapacity: true)
                 return true
             } catch {
-                guard attempt + 1 < Self.acknowledgementRetryLimit else { return false }
+                guard attempt + 1 < Self.acknowledgementRetryLimit else {
+                    DebugLog.write("cloud sample acknowledgement failed code=\((error as NSError).code), retrying")
+                    return false
+                }
                 let delay = Duration.milliseconds(10 * (1 << attempt))
                 do {
                     try await Task.sleep(for: delay)

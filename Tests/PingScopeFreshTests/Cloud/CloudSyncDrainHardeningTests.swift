@@ -1890,6 +1890,27 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testLocalAcknowledgementRetriesWithoutResendingOrAnotherAppend() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let sleeper = RecordingCloudSleeper()
+        let service = makeService(
+            history: history, boundary: boundary,
+            sleep: { try await sleeper.sleep(for: $0) }
+        )
+        await service.setEnabled(true, hosts: [])
+        let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(3))
+        try await history.appendAndWait([sample])
+        await history.failNextMarkAttempts(6)
+        _ = await service.uploadSamples([sample])
+        try await history.waitForUnsyncedQueueToEmpty()
+        let batches = await boundary.sampleBatches()
+        let delays = await sleeper.delays()
+        XCTAssertEqual(delays, [.seconds(1), .seconds(2)])
+        XCTAssertEqual(batches, [[sample.id]])
+        await service.setEnabled(false, hosts: [])
+    }
+
     func testFallbackRetryDelayWidensExponentially() async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()

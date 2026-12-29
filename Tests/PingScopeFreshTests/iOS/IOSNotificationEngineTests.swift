@@ -874,6 +874,56 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(recorded.map(\.title), ["Test Host is down"])
     }
 
+    func testLateHighLatencyAcceptanceCoalescesOngoingStreak() async throws {
+        let host = makeHost()
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let clock = NotificationTestMonotonicClock()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center,
+            rules: NotificationRuleSet(
+                cooldown: .seconds(300), alertTypes: [.highLatency],
+                latencyThreshold: .milliseconds(100), highLatencyConsecutiveSamples: 1
+            ),
+            hosts: [host], scheduleTimeout: .milliseconds(50), monotonicNow: { clock.now }
+        )
+        func slow() -> PingResult { .success(hostID: host.id, latency: .milliseconds(500)) }
+        await engine.ingest(slow(), previousStatus: .healthy, currentStatus: .degraded)
+        clock.advance(by: .seconds(200))
+        await engine.ingest(slow(), previousStatus: .degraded, currentStatus: .degraded)
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1)
+        await center.releaseSchedule()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await center.recordedRequests().isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await engine.ingest(slow(), previousStatus: .degraded, currentStatus: .degraded)
+        let requests = await center.recordedRequests()
+        XCTAssertEqual(requests.count, 1)
+    }
+
+    func testFailedAggregateStillFallsBackWhenSameHostRemainsDown() async {
+        let host = makeHost()
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true, blockNextSchedule: true)
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(alertTypes: [.internetLoss, .hostDown]),
+            hosts: [host], includesAllHosts: true
+        )
+        let initial = failure(host: host, at: Date())
+        let first = Task { await engine.ingest(initial, previousStatus: .healthy, currentStatus: .down) }
+        guard await center.waitForScheduleAttemptCount(1) else {
+            await center.releaseSchedule()
+            first.cancel()
+            return XCTFail("missing aggregate attempt")
+        }
+        await center.setFailSchedules(false)
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        await center.releaseSchedule()
+        await first.value
+        let requests = await center.recordedRequests()
+        XCTAssertEqual(requests.map(\.title), ["Test Host is down"])
+    }
+
     func testHighLatencyDeliveryPreservesSamplesArrivingDuringSchedule() async throws {
         for resetsStreak in [false, true] {
             let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)

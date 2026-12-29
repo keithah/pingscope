@@ -823,7 +823,7 @@ final class MacNotificationDispatcherTests: XCTestCase {
         )
         await dispatcher.deliver(.hostDown(hostID: host.id), hosts: [host])
         let delivered = await dispatcher.deliverIfAuthorized(.hostDown(hostID: host.id), hosts: [host])
-        XCTAssertFalse(delivered)
+        XCTAssertEqual(delivered, .unconfirmed)
         XCTAssertEqual(log.messages().filter { $0.contains("delivery timed out") }.count, 2)
     }
 
@@ -876,6 +876,26 @@ final class MacNotificationDispatcherTests: XCTestCase {
         let disabledCount = await disabledFake.requestCount
         XCTAssertEqual(disabledCount, 0, "disabled rules must not trigger the launch prompt")
     }
+
+    func testGatewayTimeoutDoesNotRetryAnUnconfirmedChange() async throws {
+        let fixture = try NotificationModelFixture(alertTypes: [.networkChange], scheduleTimeout: .milliseconds(50))
+        let model = try XCTUnwrap(fixture.model)
+        await fixture.center.resetPermission(to: .authorized)
+        await fixture.center.holdNextAdd()
+        let first = HostConfig.defaultGatewayHost(address: "192.168.1.1")
+        let second = HostConfig.defaultGatewayHost(address: "192.168.2.1")
+        model.handleGatewayObservation(.detected(first), resolvedHost: nil)
+        for _ in 0..<2 {
+            model.handleGatewayObservation(.detected(second), resolvedHost: nil)
+            await model.gatewayDeliveryTask?.value
+        }
+        await fixture.center.releaseAdd()
+        await waitUntil("late acceptance") { await fixture.center.deliveredTitles.count > 0 }
+        let attempts = await fixture.center.addAttempts
+        XCTAssertEqual(attempts, 1)
+        await fixture.close()
+    }
+
     func testGatewayChangeSurvivesMissingRouteAndRetriesOnlyFailedDelivery() async throws {
         for loseRoute in [false, true] {
             let fixture = try NotificationModelFixture(alertTypes: [.networkChange])
@@ -1002,7 +1022,23 @@ private actor NotificationOperationProbe {
     private var shouldFailAdd = false
     func failNextAdd() { shouldFailAdd = true }
 
-    private func record(_ title: String) throws {
+    private var shouldHoldAdd = false
+    private var pendingAdd: CheckedContinuation<Void, Never>?
+    private(set) var addAttempts = 0
+
+    func holdNextAdd() { shouldHoldAdd = true }
+    func releaseAdd() {
+        shouldHoldAdd = false
+        pendingAdd?.resume()
+        pendingAdd = nil
+    }
+
+    private func record(_ title: String) async throws {
+        addAttempts += 1
+        if shouldHoldAdd {
+            shouldHoldAdd = false
+            await withCheckedContinuation { pendingAdd = $0 }
+        }
         if shouldFailAdd {
             shouldFailAdd = false
             throw NotificationOperationError.forced
@@ -1039,6 +1075,7 @@ private final class NotificationModelFixture {
     init(
         alertTypes: Set<AlertType> = [.hostDown],
         hasSecondHost: Bool = false,
+        scheduleTimeout: Duration = .seconds(5),
         didDeliver: (@Sendable () -> Void)? = nil
     ) throws {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1070,7 +1107,7 @@ private final class NotificationModelFixture {
             scheduler: MeasurementScheduler(probeFactory: NotificationTestProbeFactory()),
             notificationRules: rules
         )
-        dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations)
+        dispatcher = MacNotificationDispatcher(logger: nil, operations: center.operations, scheduleTimeout: scheduleTimeout)
         model = PingScopeModel(
             cloudSyncDefaultsSuiteName: suiteName,
             runtimeOverride: runtime,

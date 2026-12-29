@@ -141,13 +141,9 @@ extension PingScopeModel {
             if let existing {
                 self.updateDetectedHostDraftEndpoint(from: starlinkHost, replacing: existing)
             }
-            // Compute the primary from the committed snapshot inside the
-            // queued mutation, not at enqueue time: a user explicitly
-            // choosing a primary in between must not be overridden.
-            let committed = await runtime.currentSnapshot()
-            if let preferredPrimaryID = Self.preferredPrimaryAfterStarlinkSync(starlinkHost, in: committed) {
-                await runtime.selectPrimaryHost(preferredPrimaryID)
-            }
+            // HostStore.upsert already resolved the automatic primary.
+            // Selecting here would overwrite another dish chosen by the
+            // user or persist an automatic fallback as an explicit choice.
             DebugLog.write("starlink host upsert requested address=\(DebugLog.redacted(starlinkHost.address))")
         }
     }
@@ -160,21 +156,6 @@ extension PingScopeModel {
             retainedIDs.contains($0.key)
         }
         completedAutomaticStarlinkObservations[hostID] = UUID()
-    }
-
-    static func preferredPrimaryAfterStarlinkSync(_ starlinkHost: HostConfig, in snapshot: RuntimeSnapshot) -> UUID? {
-        let gatewayHost = snapshot.hosts.first { $0.displayName == "Default Gateway" }
-        if gatewayHost?.address == starlinkHost.address {
-            return nil
-        }
-        // HostStore already resolved automatic takeovers. Selecting the
-        // current primary again would turn a fallback into a user choice.
-        if let primary = snapshot.primaryHost,
-           primary.id == starlinkHost.id || primary.method != .starlink {
-            return nil
-        }
-        let preferred = HostConfig.preferredPrimary(in: snapshot.hosts)?.id
-        return preferred == snapshot.primaryHost?.id ? nil : preferred
     }
 
     func removeStaleStarlinkHosts() {

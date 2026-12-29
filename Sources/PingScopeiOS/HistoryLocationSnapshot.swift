@@ -91,10 +91,6 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
 
     /// A later callback may have delivered a good fix before the error
     /// reached the main actor. Check and clear under the same lock.
-    public func clearFix(ifRevision revision: UInt64) -> Bool {
-        recordLocationFailure(ifRevision: revision, transient: false)
-    }
-
     /// A transient loss of signal can keep a recent fix until it ages out.
     /// Requiring a fresh delivery prevents a policy refresh from making
     /// that old coordinate valid indefinitely.

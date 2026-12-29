@@ -143,10 +143,10 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
     }
 
     /// Background gateway changes must not wait for or open a consent sheet.
-    func deliverIfAuthorized(_ decision: AlertDecision, hosts: [HostConfig]) async -> Bool {
+    func deliverIfAuthorized(_ decision: AlertDecision, hosts: [HostConfig]) async -> PingRuntime.AlertDelivery {
         let permission = await authorizationForDelivery(waitForPendingAuthorization: false)
         guard permission.allowed, !Task.isCancelled, let operations = notificationOperationsIfAvailable() else {
-            return false
+            return .retry
         }
         let request = Self.notificationRequest(for: decision, hosts: hosts)
         return await add(request, using: operations, category: decision.logCategory)
@@ -158,19 +158,20 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
         _ request: UNNotificationRequest,
         using operations: MacNotificationOperations,
         category: String
-    ) async -> Bool {
+    ) async -> PingRuntime.AlertDelivery {
         let result = await TimeoutRace.run(scheduleTimeout, joinTimeout: .zero) {
             try await operations.add(request)
         }
         switch result {
-        case .success: return true
-        case .cancelled: return false
+        case .success: return .delivered
+        case .cancelled: return .unconfirmed
         case .timeout:
             logger?("notification delivery timed out category=\(category)")
+            return .unconfirmed
         case let .failure(failure):
             logger?("notification delivery failed category=\(category) code=\((failure.error as NSError).code)")
         }
-        return false
+        return .retry
     }
 
     private static func notificationRequest(for decision: AlertDecision, hosts: [HostConfig]) -> UNNotificationRequest {
@@ -259,7 +260,7 @@ final class MacNotificationDispatcher: NSObject, UNUserNotificationCenterDelegat
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
         )
 
-        return await add(request, using: operations, category: "test")
+        return await add(request, using: operations, category: "test") == .delivered
     }
 
     private func authorizationForDelivery(waitForPendingAuthorization: Bool) async -> (allowed: Bool, waited: Bool) {

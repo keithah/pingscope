@@ -1469,19 +1469,23 @@ final class PingScopePresentationViewModelTests: XCTestCase {
     }
 
     func testStarlinkSyncLeavesAutomaticAndExplicitPrimaryOwnershipIntact() async throws {
-        let dish = HostConfig.defaultStarlinkDish
-        let internet = HostConfig.defaultInternet
-        for primary in [dish, internet] {
-            let snapshot = RuntimeSnapshot(
-                hosts: [internet, dish], primaryHostID: primary.id, healthByHost: [:], samplesByHost: [:]
-            )
-            XCTAssertNil(PingScopeModel.preferredPrimaryAfterStarlinkSync(dish, in: snapshot))
+        for explicit in [false, true] {
+            try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, dish in
+                let other = HostConfig(displayName: "Second dish", address: "192.168.100.5", method: .starlink, port: dish.port)
+                await runtime.upsertHost(other)
+                await runtime.upsertHost(.defaultInternet)
+                if explicit { await runtime.selectPrimaryHost(other.id) }
+                let before = await runtime.currentSnapshot()
+                var detected = dish
+                detected.address = "192.168.100.3"
+                model.syncStarlinkHost(detected)
+                await model.waitForHostMutationCommits()
+                let after = await runtime.currentSnapshot()
+                XCTAssertTrue(after.hosts.contains(detected))
+                XCTAssertEqual(after.primaryHostID, explicit ? other.id : before.primaryHostID)
+                XCTAssertEqual(after.primaryIsExplicit, explicit)
+            }
         }
-        let gateway = DefaultGatewayDetector.gatewayHost(address: dish.address)
-        let snapshot = RuntimeSnapshot(
-            hosts: [gateway, dish], primaryHostID: gateway.id, healthByHost: [:], samplesByHost: [:]
-        )
-        XCTAssertNil(PingScopeModel.preferredPrimaryAfterStarlinkSync(dish, in: snapshot))
     }
 
     func testStarlinkDetectionEnablesLocalNetworkForDetectedDish() {
