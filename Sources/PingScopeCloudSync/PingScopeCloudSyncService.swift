@@ -1162,6 +1162,11 @@ private actor CloudSyncRemoteReceiver {
             guard deletion.recordType == PingScopeCloudKitModel.RecordType.monitoredHost else { return nil }
             return UUID(uuidString: deletion.recordID.recordName)
         })
+        // Sample changes are already applied. Host storage may be unreadable
+        // independently and must not prevent acknowledgement of a sample batch.
+        guard !confirmedDeletionIDs.isEmpty || records.contains(where: {
+            $0.recordType == PingScopeCloudKitModel.RecordType.monitoredHost
+        }) else { return appliedSuccessfully }
         for id in confirmedDeletionIDs {
             hostsByID[id] = nil
             acceptedVersionsByID[id] = nil

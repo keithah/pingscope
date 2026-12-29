@@ -31,6 +31,19 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingSwitchRevalidatesTheDestinationAfterADeletion() {
+        let first = HostConfig(displayName: "First", address: "first.example")
+        let focused = HostConfig(displayName: "Focused", address: "focused.example")
+        var target = HostConfig(displayName: "Selected", address: "selected.example")
+        let resolve = PingScopeIOSAppSessionModel.pendingSelection
+        target.address = "edited.example"
+        XCTAssertEqual(resolve(target.id, focused.id, [first, focused, target]), target)
+        XCTAssertEqual(resolve(target.id, focused.id, [first, focused]), focused)
+        XCTAssertEqual(resolve(target.id, focused.id, [first]), first)
+        XCTAssertNil(resolve(target.id, focused.id, []))
+    }
+
+    @MainActor
     func testDeletionKeepsTheFocusedHostUnlessItWasRemoved() {
         let first = HostConfig(displayName: "First", address: "first.example")
         let focused = HostConfig(displayName: "Focused", address: "focused.example")

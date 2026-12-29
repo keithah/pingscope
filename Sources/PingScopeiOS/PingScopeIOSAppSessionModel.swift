@@ -64,6 +64,13 @@ public final class PingScopeIOSAppSessionModel {
         scope == .focused && host.isEnabled ? host.id : currentHostID
     }
 
+    /// Resolve against the current list after the outgoing controller stops.
+    public static func pendingSelection(
+        requestedID: UUID, previousID: UUID, in hosts: [HostConfig]
+    ) -> HostConfig? {
+        hosts.first { $0.id == requestedID } ?? hosts.first { $0.id == previousID } ?? hosts.first
+    }
+
     public static func selectionAfterDeletion(in hosts: [HostConfig], currentHostID: UUID) -> UUID? {
         hosts.contains { $0.id == currentHostID } ? currentHostID : hosts.first?.id
     }

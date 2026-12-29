@@ -1811,6 +1811,12 @@ private final class PingScopeIOSAppModel: ObservableObject {
             completeScopeSwitch: { [weak self] in
                 guard let self else { return false }
                 guard acceptedMutationIsCurrent?() != false else { return false }
+                // A deletion may have landed while the user switch was suspended.
+                // Resolve before installing or starting a controller for that host.
+                let target = requestedSelectionGeneration == nil ? host : PingScopeIOSAppSessionModel.pendingSelection(
+                    requestedID: host.id, previousID: self.snapshot.host.id, in: self.hosts
+                )
+                guard let host = target else { return false }
                 // Neutralize the incoming selection and mark retained peer data
                 // cached before either the focused scope or host identity emits.
                 self.applyFocusedPeerPresentation(

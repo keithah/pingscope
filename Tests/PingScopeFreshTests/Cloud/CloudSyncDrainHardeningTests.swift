@@ -6,6 +6,25 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testSampleReceiptDoesNotDependOnReadableHostStorage() async throws {
+        let suite = "UnreadableHosts.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let damaged = Data("not an envelope".utf8)
+        defaults.set(damaged, forKey: SharedHostStoreKeys.current)
+        let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+        XCTAssertEqual(store.load().source, .unreadable)
+        let service = makeService(history: DrainHardeningOutbox(), boundary: DrainHardeningBoundary(), hostStore: store)
+        let host = HostConfig(displayName: "Example", address: "example.org")
+        let sample = PingResult.success(hostID: host.id, latency: .milliseconds(18)).withHostMetadata(from: host)
+        let applied = await service.applyRemoteChanges(records: [PingSampleRecordMapper.record(from: sample)])
+        XCTAssertTrue(applied)
+        let hostRecord = try MonitoredHostRecordMapper.record(from: host, modifiedAt: Date())
+        let hostApplied = await service.applyRemoteChanges(records: [hostRecord])
+        XCTAssertFalse(hostApplied)
+        XCTAssertEqual(defaults.data(forKey: SharedHostStoreKeys.current), damaged)
+    }
+
     func testInitialHostUploadNormalizesNonfiniteThresholdBeforeCheckingSnapshotStability() async throws {
         let boundary = DrainHardeningBoundary()
         var host = HostConfig(displayName: "Legacy", address: "example.org")
