@@ -1011,10 +1011,17 @@ public struct PingScopeIOSRootView: View {
 
             Spacer(minLength: 8)
 
-            latencyReading(
-                milliseconds: scrubReading.milliseconds(fallback: allHostsCombinedLatencyMilliseconds),
-                size: 34
-            )
+            VStack(alignment: .trailing, spacing: 2) {
+                latencyReading(
+                    milliseconds: scrubReading.milliseconds(fallback: allHostsCombinedLatencyMilliseconds),
+                    size: 34
+                )
+                if scrubReading != .inactive {
+                    Text(selectedGraphRange == .live ? "Average reply" : "Nearest reply")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -1604,7 +1611,9 @@ public struct PingScopeIOSRootView: View {
     ) -> some View {
         let color = presentation.resolvedColor.swiftUIColor
         let graphData: PingScopeIOSLatencyGraphData
-        if hostScope == .focused, let firstSample = row.samples.first, let lastSample = row.samples.last {
+        if hostScope == .focused, selectedGraphRange == .live {
+            graphData = PingScopeIOSLatencyGraphData(samples: row.samples, range: .live, endDate: allHostsPresentationEndDate)
+        } else if hostScope == .focused, let firstSample = row.samples.first, let lastSample = row.samples.last {
             graphData = PingScopeIOSLatencyGraphData(
                 samples: row.samples,
                 startDate: min(firstSample.timestamp, lastSample.timestamp.addingTimeInterval(-1)),

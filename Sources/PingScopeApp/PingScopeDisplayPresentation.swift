@@ -13,6 +13,7 @@ struct PingScopeDisplayPreparation {
     let visibleHistorySamples: [PingResult]
     let visibleSamples: [PingResult]
     let allHostGraphSeries: [HostLatencyGraphSeries]
+    let isLive: Bool
 
     init(
         visibleHistorySamples: [PingResult],
@@ -21,6 +22,7 @@ struct PingScopeDisplayPreparation {
     ) {
         self.visibleHistorySamples = visibleHistorySamples
         self.visibleSamples = visibleSamples
+        self.isLive = false
         self.allHostGraphSeries = allHostGraphSeries
     }
 
@@ -32,6 +34,7 @@ struct PingScopeDisplayPreparation {
         presenter: DisplayStatePresenter,
         now: Date
     ) {
+        self.isLive = selectedRange == .live
         let liveSamples = presenter.visibleSamples(in: snapshot.primarySeries, range: selectedRange, now: now)
         self.visibleHistorySamples = visibleHistorySamples
         self.visibleSamples = presenter.mergedSamples(
@@ -73,9 +76,10 @@ struct PingScopeDisplayPresentation {
     let allHostsGraphData: MultiHostLatencyGraphData
     let primaryStats: SampleStats
 
-    func graphStats(range: TimeRange, showsAllHosts: Bool) -> SampleStats {
-        guard showsAllHosts && range == .live else { return primaryStats }
-        return SampleStats(samples: allHostGraphSeries.flatMap(\.samples))
+    let allHostStats: SampleStats
+
+    func graphStats(showsAllHosts: Bool) -> SampleStats {
+        showsAllHosts ? allHostStats : primaryStats
     }
 
     let latestStarlinkTelemetry: StarlinkTelemetry?
@@ -92,6 +96,7 @@ struct PingScopeDisplayPresentation {
         self.primaryGraphData = LatencyGraphData(samples: [])
         self.allHostsGraphData = MultiHostLatencyGraphData(series: [])
         self.primaryStats = SampleStats(samples: [])
+        self.allHostStats = SampleStats(samples: [])
         self.latestStarlinkTelemetry = nil
         self.recentVisibleSamples = []
         self.focusedIdentityColor = nil
@@ -150,7 +155,10 @@ struct PingScopeDisplayPresentation {
         self.allHostGraphSeries = preparation.allHostGraphSeries
         self.hostStatusSummaries = presenter.hostStatusSummaries(in: snapshot)
         self.primaryGraphData = LatencyGraphData(samples: preparation.visibleSamples)
-        self.allHostsGraphData = MultiHostLatencyGraphData(series: preparation.allHostGraphSeries)
+        self.allHostsGraphData = MultiHostLatencyGraphData(
+            series: preparation.allHostGraphSeries, alignLatest: preparation.isLive
+        )
+        self.allHostStats = SampleStats(samples: preparation.allHostGraphSeries.flatMap(\.samples))
         self.primaryStats = SampleStats(samples: preparation.visibleSamples)
         self.latestStarlinkTelemetry = Self.latestStarlinkTelemetry(
             in: preparation.visibleSamples,

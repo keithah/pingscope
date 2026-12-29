@@ -191,9 +191,7 @@ struct StatusPopoverView: View {
     @ViewBuilder
     private var signalDisplay: some View {
         let presentation = viewModel.presentation
-        let stats = presentation.displayPresentation.graphStats(
-            range: presentation.selectedRange, showsAllHosts: presentation.popoverShowsAllHosts
-        )
+        let stats = presentation.displayPresentation.graphStats(showsAllHosts: presentation.popoverShowsAllHosts)
         VStack(alignment: .leading, spacing: 12) {
             if !presentation.popoverShowsAllHosts {
                 HStack(alignment: .top, spacing: 12) {

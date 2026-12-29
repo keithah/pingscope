@@ -326,6 +326,30 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         XCTAssertEqual(model.displayPresentation.visibleHistorySamples.map(\.id), [saved.id])
     }
 
+    func testLiveGraphAlignsPartialHostsAndCountsTheirFailures() {
+        let primary = HostConfig(displayName: "Primary", address: "192.0.2.1")
+        let peer = HostConfig(displayName: "Peer", address: "192.0.2.2")
+        var full = SampleSeries(hostID: primary.id)
+        for _ in 0..<3 { full.append(.success(hostID: primary.id, latency: .milliseconds(10))) }
+        var partial = SampleSeries(hostID: peer.id)
+        partial.append(.failure(hostID: peer.id, reason: .timeout))
+        let snapshot = RuntimeSnapshot(
+            hosts: [primary, peer], primaryHostID: primary.id, healthByHost: [:],
+            samplesByHost: [primary.id: full, peer.id: partial]
+        )
+        for range in [TimeRange.live, .oneMinute] {
+            let display = PingScopeDisplayPresentation(
+                snapshot: snapshot, selectedRange: range, visibleHistorySamples: [],
+                includesAllHosts: true, presenter: DisplayStatePresenter()
+            )
+            XCTAssertEqual(display.graphStats(showsAllHosts: true).lossPercent, 25)
+            XCTAssertEqual(display.graphStats(showsAllHosts: false).lossPercent, 0)
+            let series = display.allHostsGraphData.drawableSeries.last
+            XCTAssertEqual(series?.points.first?.index, range == .live ? 2 : 0)
+            XCTAssertEqual(series?.sampleCount, range == .live ? 3 : 1)
+        }
+    }
+
     func testLiveDisplayLimitsEachHostAndSeparatesPingsAcrossLoss() {
         let host = HostConfig(displayName: "Primary", address: "1.1.1.1")
         let peer = HostConfig(displayName: "Peer", address: "8.8.8.8")

@@ -146,13 +146,16 @@ struct MultiHostLatencyGraphData {
     let scale: LatencyGraphScale
     private let latencyCount: Int
 
-    init(series: [HostLatencyGraphSeries]) {
+    init(series: [HostLatencyGraphSeries], alignLatest: Bool = false) {
+        let slots = alignLatest ? series.map { $0.samples.count }.max() : nil
         var latencyCount = 0
         var maximumLatency: Double?
         var drawableSeries: [DrawableHostLatencyGraphSeries] = []
         var visibleLegendSeries: [HostLatencyGraphSeries] = []
         visibleLegendSeries.reserveCapacity(4)
         for hostSeries in series {
+            let count = slots ?? hostSeries.samples.count
+            let offset = count - hostSeries.samples.count
             var points: [LatencyGraphPoint] = []
             points.reserveCapacity(hostSeries.samples.count)
             for (index, sample) in hostSeries.samples.enumerated() {
@@ -161,13 +164,13 @@ struct MultiHostLatencyGraphData {
                     latencyCount += 1
                     maximumLatency = maximumLatency.map { max($0, latency) } ?? latency
                 }
-                points.append(LatencyGraphPoint(index: index, latencyMilliseconds: latency))
+                points.append(LatencyGraphPoint(index: offset + index, latencyMilliseconds: latency))
             }
             // Fully-failed series must still be drawn: their line is a no-op but
             // the primary host's failure marks are exactly what an outage looks
             // like. Only a series with no samples at all has nothing to render.
             if !points.isEmpty {
-                drawableSeries.append(DrawableHostLatencyGraphSeries(source: hostSeries, points: points, sampleCount: hostSeries.samples.count))
+                drawableSeries.append(DrawableHostLatencyGraphSeries(source: hostSeries, points: points, sampleCount: count))
                 if visibleLegendSeries.count < 4 {
                     visibleLegendSeries.append(hostSeries)
                 }

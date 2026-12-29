@@ -44,6 +44,7 @@ struct OverlayView: View {
 
     private var signalExpanded: some View {
         let presentation = viewModel.presentation
+        let stats = presentation.displayPresentation.graphStats(showsAllHosts: presentation.showsAllHosts)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 7) {
                 PingScopeStatusPill(status: overlayStatus)
@@ -58,9 +59,9 @@ struct OverlayView: View {
                     viewModel.openDetails()
                 }
             HStack {
-                Text(presentation.displayPresentation.primaryStats.averageMilliseconds.map { "avg \(Int($0.rounded()))ms" } ?? "avg --")
+                Text(stats.averageMilliseconds.map { "avg \(Int($0.rounded()))ms" } ?? "avg --")
                 Spacer()
-                Text("loss \(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%")
+                Text("loss \(Int(stats.lossPercent.rounded()))%")
             }
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)
@@ -112,6 +113,7 @@ struct OverlayView: View {
 
     private var ringExpanded: some View {
         let presentation = viewModel.presentation
+        let stats = presentation.displayPresentation.graphStats(showsAllHosts: presentation.showsAllHosts)
         return HStack(spacing: 12) {
             PulseHealthRing(progress: ringProgress, color: focusedRingColor, lineWidth: 8)
                 .frame(width: 76, height: 76)
@@ -131,8 +133,8 @@ struct OverlayView: View {
                     .foregroundStyle(presentation.showsAllHosts ? Color.secondary : focusedIdentityColor)
                     .lineLimit(1)
                 HStack(spacing: 10) {
-                    Text("avg \(presentation.displayPresentation.primaryStats.averageMilliseconds.map { "\(Int($0.rounded()))ms" } ?? "--")")
-                    Text("loss \(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%")
+                    Text("avg \(stats.averageMilliseconds.map { "\(Int($0.rounded()))ms" } ?? "--")")
+                    Text("loss \(Int(stats.lossPercent.rounded()))%")
                 }
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)

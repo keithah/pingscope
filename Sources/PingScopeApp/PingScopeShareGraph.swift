@@ -80,7 +80,7 @@ struct PingScopeShareGraphPresentation {
     let displayPresentation: PingScopeDisplayPresentation
 
     var stats: SampleStats {
-        displayPresentation.graphStats(range: range, showsAllHosts: showsAllHosts)
+        displayPresentation.graphStats(showsAllHosts: showsAllHosts)
     }
 }
 

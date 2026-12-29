@@ -34,7 +34,7 @@ struct AllHostStatusRow: View {
             Spacer(minLength: 8)
             LatencySparkline(graphData: graphData, color: sparklineColor)
                 .frame(width: sparklineWidth, height: 20)
-                .opacity(graphData.hasLatencyData ? 1 : 0.18)
+                .opacity(graphData.isEmpty ? 0.18 : 1)
             VStack(alignment: .trailing, spacing: 1) {
                 Text(summary.latencyText)
                     .font(.system(size: 15, weight: .semibold, design: .monospaced))

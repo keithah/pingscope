@@ -50,7 +50,8 @@ enum GraphScrubReading: Equatable {
 #if os(iOS)
 private func drawLivePings(
     _ data: PingScopeIOSLatencyGraphData, scale: LatencyGraphScale,
-    color: Color, context: inout GraphicsContext, size: CGSize, slotCount: Int? = nil
+    color: Color, context: inout GraphicsContext, size: CGSize, slotCount: Int? = nil,
+    hostIndex: Int = 0, hostCount: Int = 1
 ) {
     let samples = data.liveSamples
     let count = slotCount ?? samples.count
@@ -60,7 +61,10 @@ private func drawLivePings(
         let fraction = count > 1 ? CGFloat(slot) / CGFloat(count - 1) : 0.5
         let x = 3 + max(size.width - 6, 0) * fraction
         guard let latency = sample.latency?.milliseconds else {
-            context.fill(Path(CGRect(x: x - 1, y: size.height * 0.2, width: 2, height: size.height * 0.8)), with: .color(.red))
+            let height = size.height * 0.8 / CGFloat(hostCount)
+            let y = size.height * 0.2 + CGFloat(hostIndex) * height
+            let mark = CGRect(x: x - 1.5, y: y, width: 3, height: height)
+            context.fill(Path(mark), with: .color(slotCount == nil ? .red : color))
             segment.removeAll()
             continue
         }
@@ -264,8 +268,15 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
                     ZStack {
                         Canvas { context, size in
                             drawGrid(context: &context, size: size)
-                            for series in renderSeries {
-                                drawLine(series, slots: slots, scale: scale, context: &context, size: size)
+                            for (index, series) in renderSeries.enumerated() {
+                                if range == .live {
+                                    drawLivePings(
+                                        series.renderData, scale: scale, color: series.color, context: &context,
+                                        size: size, slotCount: slots, hostIndex: index, hostCount: renderSeries.count
+                                    )
+                                } else {
+                                    drawLine(series, scale: scale, context: &context, size: size)
+                                }
                             }
                         }
                         if !Self.hasSamples(in: renderSeries) {
@@ -371,15 +382,10 @@ struct PingScopeIOSAllHostsSignalHeroGraphCard: View {
 
     private func drawLine(
         _ series: RenderSeries,
-        slots: Int,
         scale: LatencyGraphScale,
         context: inout GraphicsContext,
         size: CGSize
     ) {
-        if range == .live {
-            drawLivePings(series.renderData, scale: scale, color: series.color, context: &context, size: size, slotCount: slots)
-            return
-        }
         guard series.renderData.points.count > 1 else { return }
         pathMemo.prepare(forSeriesCount: presentation.series.count)
         context.stroke(
