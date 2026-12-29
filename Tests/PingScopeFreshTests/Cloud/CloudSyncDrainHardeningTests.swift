@@ -1476,6 +1476,48 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         XCTAssertEqual(pendingAfterRetry, [expired.id], "the recovered read must queue the exact deletion")
     }
 
+    func testProductionHistoryWrappersPreserveStreamingDigestReads() async {
+        struct StreamingStore: PingHistoryStore {
+            let row: HistoryWeeklyDigestSample
+            func append(_ result: PingResult) async {}
+            func prune(olderThan cutoff: Date) async {}
+            func deleteAll() async {}
+            func samples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
+            func latestSamples(hostID: UUID, since: Date, limit: Int) async -> [PingResult] { [] }
+            func weeklyDigestSamples(hostIDs: [UUID], since: Date, through: Date) async -> [HistoryWeeklyDigestSample] {
+                XCTFail("Reading a digest through a wrapper must not materialize the whole week")
+                return []
+            }
+            func weeklyDigestSampleStream(hostIDs: [UUID], since: Date, through: Date) -> AsyncStream<HistoryWeeklyDigestSample> {
+                AsyncStream { $0.yield(row); $0.finish() }
+            }
+            func forEachWeeklyDigestSample(
+                hostIDs: [UUID], since: Date, through: Date,
+                onSample: @escaping @Sendable (HistoryWeeklyDigestSample) -> Void
+            ) async {
+                if hostIDs == [row.hostID], since <= row.timestamp, row.timestamp <= through { onSample(row) }
+            }
+        }
+        let row = HistoryWeeklyDigestSample(.success(hostID: UUID(), latency: .milliseconds(8)))
+        let history = StreamingStore(row: row)
+        let service = makeService(history: history, boundary: DrainHardeningBoundary())
+        let wrapped: any PingHistoryStore = NetworkCapturedHistoryStore(
+            destination: CloudSyncingHistoryStore(destination: history, service: service),
+            networkCaptureStore: NetworkCaptureSnapshotStore()
+        )
+        let (observed, receiver) = AsyncStream<HistoryWeeklyDigestSample>.makeStream()
+        await wrapped.forEachWeeklyDigestSample(hostIDs: [row.hostID], since: row.timestamp, through: row.timestamp) {
+            receiver.yield($0)
+        }
+        receiver.finish()
+        let fromCallback = await observed.first { _ in true }
+        let fromStream = await wrapped.weeklyDigestSampleStream(
+            hostIDs: [row.hostID], since: row.timestamp, through: row.timestamp
+        ).first { _ in true }
+        XCTAssertEqual(fromCallback, row)
+        XCTAssertEqual(fromStream, row)
+    }
+
     func testMirroredPruneKeepsFallbackForStoresWithoutEnumeration() async throws {
         let history = DrainHardeningOutbox()
         let service = makeService(history: history, boundary: DrainHardeningBoundary())

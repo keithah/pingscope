@@ -826,6 +826,20 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertTrue(rows.isEmpty)
     }
 
+    func testCloudErrorSummaryDoesNotUseCustomPayloadDescriptions() {
+        enum StorageFailure: Error, CustomStringConvertible {
+            case unreadable(String)
+            case unavailable
+            var description: String { "private record contents" }
+        }
+        XCTAssertEqual(cloudSyncErrorSummary(StorageFailure.unreadable("private")), "unreadable")
+        XCTAssertEqual(cloudSyncErrorSummary(StorageFailure.unavailable), "StorageFailure")
+        enum BasicFailure: Error { case unavailable }
+        XCTAssertEqual(cloudSyncErrorSummary(BasicFailure.unavailable), "unavailable")
+        let failure = NSError(domain: "Storage", code: 17, userInfo: [NSLocalizedDescriptionKey: "private"])
+        XCTAssertEqual(cloudSyncErrorSummary(failure), "NSError domain=Storage code=17")
+    }
+
     func testMirroredPruneFailureDoesNotRunUnmirroredFallback() async throws {
         let history = TombstoneReceiverHistoryStore()
         let suite = "CloudSyncPruneFailure.\(UUID().uuidString)"
@@ -841,6 +855,20 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         let fallbackCount = await history.pruneCount()
         XCTAssertEqual(rows, [sample.id])
         XCTAssertTrue(pending.isEmpty)
+        XCTAssertEqual(fallbackCount, 0)
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testMirroredPruneStopsWithoutLocalFallbackWhenAChunkRepeats() async {
+        let history = TombstoneReceiverHistoryStore()
+        let suite = "CloudSyncPruneStalled.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let service = tombstoneService(history: history, suite: suite)
+        await service.setEnabled(true, hosts: [])
+        await history.append(.success(hostID: UUID(), latency: .milliseconds(1), timestamp: .distantPast))
+        await history.ignoreDeletes()
+        await CloudSyncingHistoryStore(destination: history, service: service).prune(olderThan: Date())
+        let fallbackCount = await history.pruneCount()
         XCTAssertEqual(fallbackCount, 0)
         await service.setEnabled(false, hosts: [])
     }
@@ -5798,6 +5826,9 @@ private actor TombstoneReceiverHistoryStore: PingHistoryStore, PendingSampleDele
     private var deleteFails = false
     private var tombstoneDuringUpsert: UUID?
     private var fallbackPrunes = 0
+    private var ignoresDeletes = false
+
+    func ignoreDeletes() { ignoresDeletes = true }
 
     func configure(readFails: Bool = false, deleteFails: Bool = false, tombstoneDuringUpsert: UUID? = nil) {
         self.readFails = readFails
@@ -5812,6 +5843,7 @@ private actor TombstoneReceiverHistoryStore: PingHistoryStore, PendingSampleDele
     }
     func deleteSamples(ids: [UUID]) throws {
         if deleteFails { throw Failure.forced }
+        if ignoresDeletes { return }
         ids.forEach { rows[$0] = nil }
     }
     func pendingSampleDeletions() throws -> Set<UUID> {

@@ -24,13 +24,18 @@ func cloudSyncErrorSummary(_ error: Error) -> String {
     // True NSError instances only: Swift enums bridge to NSError on cast
     // (and Mirror still reports them as enums), and those should fall
     // through to the case-name path below.
-    if Mirror(reflecting: error).displayStyle != .enum,
-       let nsError = error as? NSError {
+    let mirror = Mirror(reflecting: error)
+    if mirror.displayStyle != .enum {
+        let nsError = error as NSError
         return "NSError domain=\(nsError.domain) code=\(nsError.code)"
     }
     // Case-name only (strip any associated-value payload).
-    let description = String(describing: error)
-    return String(description.split(separator: "(").first ?? Substring(description))
+    if let name = mirror.children.first?.label { return name }
+    let errorType = type(of: error)
+    if errorType is any CustomStringConvertible.Type || errorType is any CustomDebugStringConvertible.Type {
+        return String(describing: errorType)
+    }
+    return String(describing: error)
 }
 
 enum CloudSyncBoundaryError: Error, Equatable {

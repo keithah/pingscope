@@ -211,6 +211,25 @@ public struct NetworkCapturedHistoryStore: PingHistoryStore {
         await destination.weeklyDigestSamples(hostIDs: hostIDs, since: since, through: through)
     }
 
+    public func weeklyDigestSampleStream(
+        hostIDs: [UUID],
+        since: Date,
+        through: Date
+    ) -> AsyncStream<HistoryWeeklyDigestSample> {
+        destination.weeklyDigestSampleStream(hostIDs: hostIDs, since: since, through: through)
+    }
+
+    public func forEachWeeklyDigestSample(
+        hostIDs: [UUID],
+        since: Date,
+        through: Date,
+        onSample: @escaping @Sendable (HistoryWeeklyDigestSample) -> Void
+    ) async {
+        await destination.forEachWeeklyDigestSample(
+            hostIDs: hostIDs, since: since, through: through, onSample: onSample
+        )
+    }
+
     public func historyRevision() async -> UInt64 {
         await destination.historyRevision()
     }

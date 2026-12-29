@@ -7,6 +7,34 @@ import XCTest
 /// service's upload path.
 final class CloudSyncHostVersionRegistryTests: XCTestCase {
 
+    func testRestorationCoalescesUUIDAliasesAndKeepsValidPeerMetadata() async throws {
+        let suite = "HostAliases.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = try XCTUnwrap(UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"))
+        let key = id.uuidString
+        let alias = key.lowercased()
+        let host = HostConfig(id: id, displayName: "Canonical", address: "service.example")
+        var older = host
+        older.displayName = "Alias"
+        let other = UUID()
+        defaults.set([key: 200.0, alias: 100.0, other.uuidString: "invalid"] as [String: Any],
+                     forKey: "PingScope.CloudSync.HostModifiedAt")
+        defaults.set([key: 300.0, alias: 250.0], forKey: "PingScope.CloudSync.HostQueuedModifiedAt")
+        defaults.set([alias: 250.0], forKey: "PingScope.CloudSync.HostRetiredQueuedModifiedAt")
+        defaults.set(try JSONEncoder().encode([key: host, alias: older, other.uuidString: host]),
+                     forKey: "PingScope.CloudSync.HostConfig")
+        let registry = CloudSyncHostVersionRegistry(suiteName: suite)
+        let confirmed = await registry.modifiedAt(for: id)
+        let reserved = await registry.conflictModifiedAt(for: id)
+        let restored = await registry.config(for: id)
+        let mismatched = await registry.config(for: other)
+        XCTAssertEqual(confirmed, Date(timeIntervalSince1970: 200))
+        XCTAssertEqual(reserved, Date(timeIntervalSince1970: 300))
+        XCTAssertEqual(restored, host)
+        XCTAssertNil(mismatched)
+    }
+
     func testDeletionMarkRetiresOnlyAKnownPreDeletionReservationAcrossRestart() async throws {
         for ownership in ["older", "equal", "newer", "unordered"] {
             let suiteName = "DeletionMarkFloorOwnership.\(UUID().uuidString)"

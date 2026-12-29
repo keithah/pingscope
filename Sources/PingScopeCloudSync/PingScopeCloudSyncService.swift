@@ -144,6 +144,17 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
     }
     private var farFutureAnchorsByID: [UUID: [FarFutureAnchor]]
 
+    // UUID parsing ignores case, but defaults and JSON dictionary keys do not.
+    // Prefer the canonical spelling written by persist() when aliases coexist.
+    private static func hostValues<Value>(_ entries: [String: Value]) -> [UUID: Value] {
+        var result: [UUID: Value] = [:]
+        for key in entries.keys.sorted() {
+            guard let id = UUID(uuidString: key), result[id] == nil else { continue }
+            result[id] = entries[key]
+        }
+        return result
+    }
+
     init(
         suiteName: String? = nil,
         metadataStore: (any CloudSyncHistoryMetadataStoring)? = nil,
@@ -153,42 +164,39 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         self.defaults = defaults
         self.onPersist = onPersist
         self.metadataStore = metadataStore
-        let persisted = defaults.dictionary(forKey: Self.defaultsKey) as? [String: Double] ?? [:]
+        func timestamps(_ key: String) -> [UUID: Double] {
+            Self.hostValues((defaults.dictionary(forKey: key) ?? [:]).compactMapValues { $0 as? Double })
+        }
+        let persisted = timestamps(Self.defaultsKey)
         // Preserve valid peer-clock skew ordering across restart. Old
         // poisoned far-future entries are repaired to the load time instead
         // of blocking later edits for the whole skew horizon.
         let loadedAt = Date()
         let latestRestorable = loadedAt.addingTimeInterval(Self.maximumClockSkew)
-        self.modifiedAtByID = Dictionary(uniqueKeysWithValues: persisted.compactMap { key, value in
-            guard let id = UUID(uuidString: key), value.isFinite else { return nil }
+        func restoredDate(_ value: Double) -> Date? {
+            guard value.isFinite else { return nil }
             let stored = Date(timeIntervalSince1970: value)
-            return (id, stored > latestRestorable ? loadedAt : stored)
-        })
-        let originals = defaults.dictionary(forKey: Self.originalModifiedAtDefaultsKey) as? [String: Double] ?? [:]
-        self.originalModifiedAtByID = Dictionary(uniqueKeysWithValues: persisted.compactMap { key, value in
-            guard let id = UUID(uuidString: key), value.isFinite else { return nil }
-            let original = originals[key].flatMap { $0.isFinite ? $0 : nil } ?? value
-            return (id, Date(timeIntervalSince1970: original))
-        })
+            return stored > latestRestorable ? loadedAt : stored
+        }
+        self.modifiedAtByID = persisted.compactMapValues(restoredDate)
+        let originals = timestamps(Self.originalModifiedAtDefaultsKey)
+        self.originalModifiedAtByID = persisted.reduce(into: [:]) { result, entry in
+            guard entry.value.isFinite else { return }
+            let original = originals[entry.key].flatMap { $0.isFinite ? $0 : nil } ?? entry.value
+            result[entry.key] = Date(timeIntervalSince1970: original)
+        }
         self.confirmedAccountIdentifier = defaults.string(forKey: Self.confirmedAccountDefaultsKey)
         // Persist the repair immediately so each launch does not move its floor.
         if persisted.values.contains(where: { !$0.isFinite || $0 > latestRestorable.timeIntervalSince1970 }) {
             Self.persistModifiedAtMaps(modified: modifiedAtByID, original: originalModifiedAtByID, defaults: defaults)
         }
-        let queued = defaults.dictionary(forKey: Self.queuedModifiedAtDefaultsKey) as? [String: Double] ?? [:]
-        self.queuedModifiedAtByID = Dictionary(uniqueKeysWithValues: queued.compactMap { key, value in
-            guard let id = UUID(uuidString: key), value.isFinite else { return nil }
-            let stored = Date(timeIntervalSince1970: value)
-            return (id, stored > latestRestorable ? loadedAt : stored)
-        })
-        let retiredQueued = defaults.dictionary(forKey: Self.retiredQueuedModifiedAtDefaultsKey) as? [String: Double] ?? [:]
-        self.retiredQueuedModifiedAtByID = Dictionary(uniqueKeysWithValues: queued.compactMap { key, value in
-            // Match stored values before skew repair: different poisoned
-            // timestamps can collapse to the same load time.
-            guard let id = UUID(uuidString: key), value.isFinite, retiredQueued[key] == value else { return nil }
-            let stored = Date(timeIntervalSince1970: value)
-            return (id, stored > latestRestorable ? loadedAt : stored)
-        })
+        let queued = timestamps(Self.queuedModifiedAtDefaultsKey)
+        self.queuedModifiedAtByID = queued.compactMapValues(restoredDate)
+        let retiredQueued = timestamps(Self.retiredQueuedModifiedAtDefaultsKey)
+        // Match stored values before skew repair: different poisoned
+        // timestamps can collapse to the same load time.
+        self.retiredQueuedModifiedAtByID = queued.filter { retiredQueued[$0.key] == $0.value }
+            .compactMapValues(restoredDate)
         self.remoteAcceptedOrderByID = [:]
         let persistedConfigs: [String: HostConfig]
         if let data = defaults.data(forKey: Self.configDefaultsKey) {
@@ -202,9 +210,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
         } else {
             persistedConfigs = [:]
         }
-        self.configByID = Dictionary(uniqueKeysWithValues: persistedConfigs.compactMap { key, config in
-            UUID(uuidString: key).map { ($0, config) }
-        })
+        self.configByID = Self.hostValues(persistedConfigs.filter { UUID(uuidString: $0.key) == $0.value.id })
         self.localConfirmedConfigByID = configByID
         let restoredDeletionIDs = Set(
             (defaults.stringArray(forKey: Self.pendingDeletionDefaultsKey) ?? [])
@@ -218,8 +224,7 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
             restoredDeletionIDs.map { ($0, restoredDeletionOrder) }
         )
         let rawAnchors = defaults.dictionary(forKey: Self.farFutureAnchorDefaultsKey) ?? [:]
-        self.farFutureAnchorsByID = Dictionary(uniqueKeysWithValues: rawAnchors.compactMap { key, values in
-            guard let id = UUID(uuidString: key) else { return nil }
+        self.farFutureAnchorsByID = Self.hostValues(rawAnchors).compactMapValues { values in
             let entries: [[String: Double]]
             if let previous = values as? [String: Double] {
                 entries = [previous]
@@ -231,8 +236,8 @@ actor CloudSyncHostVersionRegistry: PendingSampleDeletionStoring {
                       wire.isFinite, received.isFinite else { return nil }
                 return FarFutureAnchor(wireModifiedAt: wire, receivedAt: received)
             }
-            return anchors.isEmpty ? nil : (id, anchors)
-        })
+            return anchors.isEmpty ? nil : anchors
+        }
     }
 
     /// Import the previous defaults outboxes before fetching or draining.
@@ -2529,7 +2534,7 @@ public actor PingScopeCloudSyncService {
             }
         } catch {
             needsRetry = true
-            DebugLog.write("CloudKit sample deletion drain storage failed; queue retained: \(error)")
+            DebugLog.write("CloudKit sample deletion drain storage failed; queue retained: \(cloudSyncErrorSummary(error))")
         }
     }
 
@@ -2661,6 +2666,25 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
         await destination.weeklyDigestSamples(hostIDs: hostIDs, since: since, through: through)
     }
 
+    public func weeklyDigestSampleStream(
+        hostIDs: [UUID],
+        since: Date,
+        through: Date
+    ) -> AsyncStream<HistoryWeeklyDigestSample> {
+        destination.weeklyDigestSampleStream(hostIDs: hostIDs, since: since, through: through)
+    }
+
+    public func forEachWeeklyDigestSample(
+        hostIDs: [UUID],
+        since: Date,
+        through: Date,
+        onSample: @escaping @Sendable (HistoryWeeklyDigestSample) -> Void
+    ) async {
+        await destination.forEachWeeklyDigestSample(
+            hostIDs: hostIDs, since: since, through: through, onSample: onSample
+        )
+    }
+
     public func historyRevision() async -> UInt64 {
         await destination.historyRevision()
     }
@@ -2685,13 +2709,19 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
         // the same chunk forever. Retention pruning inside the local
         // store on append is captured separately via the store's
         // retention-prune handler.
-        var previousIDs: [UUID]?
+        var previousIDs: Set<UUID> = []
         var mirrorFailed = false
-        while true {
+        while !Task.isCancelled {
             do {
                 let ids = try await destination.sampleIDs(olderThan: cutoff, limit: 1_000)
-                guard !ids.isEmpty, ids != previousIDs else { break }
-                previousIDs = ids
+                guard !ids.isEmpty else { break }
+                let batch = Set(ids)
+                guard batch != previousIDs else {
+                    mirrorFailed = true
+                    break
+                }
+                previousIDs = batch
+                try Task.checkCancellation()
                 try await deleteLocallyAndQueue(ids: ids)
             } catch {
                 mirrorFailed = true
@@ -2700,7 +2730,7 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
         }
         // Do not delete locally through the fallback when the mirrored
         // read or delete failed: those rows still need their CloudKit tombstones.
-        if !mirrorFailed {
+        if !mirrorFailed, !Task.isCancelled {
             await destination.prune(olderThan: cutoff)
         }
         // One drain for the whole prune, not one per chunk.
