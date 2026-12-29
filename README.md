@@ -190,6 +190,16 @@ PING_SCOPE_DMG_SHA256=<release-dmg-sha256> scripts/validate-sparkle-feed.sh
 
 When no version argument is passed, `validate-sparkle-feed.sh` derives the version and build number from `PingScope.xcodeproj/project.pbxproj`.
 
+### Manual TestFlight uploads with GitHub Actions
+
+The optional [TestFlight workflow](.github/workflows/testflight.yml) reads three GitHub Actions secrets. Set `ASC_KEY_ID` and `ASC_ISSUER_ID` to the App Store Connect key ID and issuer ID. Set `ASC_PRIVATE_KEY` to the base64 encoding of the entire downloaded `.p8` file, including its header and footer. The workflow decodes it once before signing.
+
+From the target repository checkout, replace the example path and pipe the encoded file directly to GitHub CLI.
+
+```bash
+base64 < /path/to/AuthKey_KEYID.p8 | gh secret set ASC_PRIVATE_KEY
+```
+
 ## Architecture
 
 PingScope is split into small layers:
