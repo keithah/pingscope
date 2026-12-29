@@ -51,7 +51,8 @@ final class IOSDiagnosticsAndOnboardingTests: XCTestCase {
         let bundle = PingScopeIOSDiagnosticsBundle.text(
             metadata: .init(appName: "PingScope", version: "2.0", build: "200", buildFlavor: "App Store"),
             logText: "probe failed: timeout",
-            hosts: [.defaultInternet],
+            hosts: [.defaultInternet, HostConfig(displayName: "Future", address: "future.example")
+                .preservingForeignMethodRawValue("quic")],
             recentSamples: [],
             privacy: .redacted
         )
@@ -61,6 +62,7 @@ final class IOSDiagnosticsAndOnboardingTests: XCTestCase {
         XCTAssertTrue(bundle.contains("Version: 2.0 (200)"))
         XCTAssertTrue(bundle.contains("Build flavor: App Store"))
         XCTAssertTrue(bundle.contains("Cloudflare DNS · ICMP"))
+        XCTAssertTrue(bundle.contains("Future · QUIC (unsupported)"))
         XCTAssertFalse(bundle.contains(HostConfig.defaultInternet.address))
         XCTAssertTrue(bundle.contains("probe failed: timeout"))
     }

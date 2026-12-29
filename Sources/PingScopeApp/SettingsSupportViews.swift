@@ -13,7 +13,7 @@ struct DiagnosticFailureRow: View {
             Text(result.failureReason?.userMessage ?? "Failed")
                 .foregroundStyle(.red)
                 .frame(width: 150, alignment: .leading)
-            Text("\(result.method.rawValue.uppercased()) \(result.address)\(result.port.map { ":\($0)" } ?? "")")
+            Text("\(result.methodRawValue.uppercased()) \(result.address)\(result.port.map { ":\($0)" } ?? "")")
                 .foregroundStyle(.secondary)
             if let note = result.metadata.note {
                 Text(note)
@@ -235,7 +235,7 @@ struct HostSettingsRow: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Text("\(host.method.rawValue.uppercased()) \(host.address)\(host.port.map { ":\($0)" } ?? "") • \(host.effectiveNetworkTier.shortName)")
+                Text("\(host.methodDisplayName) \(host.address)\(host.port.map { ":\($0)" } ?? "") • \(host.effectiveNetworkTier.shortName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

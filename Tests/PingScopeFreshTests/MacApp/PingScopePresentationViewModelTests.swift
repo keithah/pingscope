@@ -1507,6 +1507,18 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testStarlinkDiscoveryPreservesUnrelatedHostNamedStarlink() async throws {
+        try await withDetectedHostFixture(isStarlink: true, includesConfiguredHost: false) { model, runtime, dish in
+            let custom = HostConfig(displayName: dish.displayName, address: "status.example", method: .https, port: 443)
+            await runtime.upsertHost(custom)
+            model.syncStarlinkHost(dish)
+            await model.waitForHostMutationCommits()
+            let snapshot = await runtime.currentSnapshot()
+            XCTAssertTrue(snapshot.hosts.contains(custom))
+            XCTAssertTrue(snapshot.hosts.contains(dish))
+        }
+    }
+
     func testStarlinkSaveReconcilesHostsMatchedByNameOrAddress() async throws {
         for matchesName in [false, true] {
             try await withDetectedHostFixture(isStarlink: true, verifiesPersistedHosts: true) { model, runtime, configured in

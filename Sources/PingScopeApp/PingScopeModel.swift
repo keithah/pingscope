@@ -128,6 +128,7 @@ struct CloudHostSyncCache {
     private var retryAfter: ContinuousClock.Instant?
     private var pendingUploadModifiedAt: Date?
     private var pendingUploadOrderToken: CloudSyncHostSnapshotOrder?
+    private var pendingEditIDs: Set<UUID> = []
 
     init(loadedIDs: Set<UUID>) {
         self.latestIDs = loadedIDs
@@ -168,6 +169,10 @@ struct CloudHostSyncCache {
         let ids = Set(hostsByID.keys)
         let stateChanged = hostsByID != latestHostsByID || ids != latestIDs
         let deleted = latestIDs.subtracting(ids)
+        pendingEditIDs.subtract(deleted)
+        for host in hosts where latestHostsByID[host.id] != host {
+            pendingEditIDs.insert(host.id)
+        }
         latestIDs = ids
         latestHostsByID = hostsByID
         latestUploadToken = token
@@ -222,8 +227,15 @@ struct CloudHostSyncCache {
 
     mutating func recordAccepted(hosts: [HostConfig]) {
         let hostsByID = Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, $0) })
+        // A remote merge replaces the baseline, but only supersedes edits to
+        // hosts it changed or removed. Preserve the retry clock and original
+        // upload order for local edits still present in the merged snapshot.
+        pendingEditIDs = pendingEditIDs.filter { id in
+            hostsByID[id] != nil && hostsByID[id] == latestHostsByID[id]
+        }
         latestIDs = Set(hostsByID.keys)
         latestHostsByID = hostsByID
+        guard pendingEditIDs.isEmpty else { return }
         latestUploadToken = nil
         consecutiveFailures = 0
         retryAfter = nil
@@ -239,6 +251,7 @@ struct CloudHostSyncCache {
         guard latestUploadToken == snapshot.token else { return }
         latestUploadToken = nil
         if uploaded {
+            pendingEditIDs.removeAll()
             consecutiveFailures = 0
             retryAfter = nil
             pendingUploadModifiedAt = nil
@@ -826,7 +839,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
             address: draftHostAddress,
             tier: draftNetworkTier,
             method: draftMethod,
-            port: draftMethod == .icmp ? nil : UInt16(clamping: draftPort),
+            port: draftMethod == .icmp ? nil : (UInt16(exactly: draftPort) ?? 0),
             interval: .milliseconds(draftIntervalMilliseconds),
             timeout: .milliseconds(draftTimeoutMilliseconds),
             thresholds: LatencyThresholds(

@@ -125,11 +125,12 @@ public actor PingScopeIOSNotificationEngine {
     private var hostByID: [UUID: HostConfig]
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
-    // Recheck an outage after consent. Keep it until a confirmed delivery
-    // or recovery and isolate late replies from any later outage.
+    // Consent, rejection and a late reply can all span multiple samples.
+    // Keep one delivery attempt per outage until acceptance or recovery.
     private struct DeferredOutage: Sendable {
         let id = UUID()
         var attempt: PendingDelivery?
+        var recovery: AlertDecisionEngine.TransitionAlertCandidate?
     }
     private var deferredOutages: [UUID: DeferredOutage] = [:]
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
@@ -252,30 +253,39 @@ public actor PingScopeIOSNotificationEngine {
               host.notifications != .muted,
               let hostLifetime = hostLifetimeByID[result.hostID] else { return }
 
-        let deferredID = deferredOutages[result.hostID]?.id
-        if currentStatus != .down {
+        if currentStatus == .down, deferredOutages[result.hostID]?.recovery != nil {
+            // A new outage supersedes any unconfirmed pair.
             deferredOutages[result.hostID] = nil
         }
+        let deferred = deferredOutages[result.hostID]
         guard authorized else {
+            if currentStatus != .down { deferredOutages[result.hostID] = nil }
             if cachedAuthorization?.needsConsentCheck == true, currentStatus == .down, previousStatus != .down,
                decisionEngine.rules.isEnabled, decisionEngine.rules.alertTypes.contains(.hostDown) {
-                if deferredID == nil { deferredOutages[result.hostID] = DeferredOutage() }
+                if deferred == nil { deferredOutages[result.hostID] = DeferredOutage() }
             }
             return
         }
         latestResultByHostID[result.hostID] = result
-        let transitionCandidate = decisionEngine.transitionAlertCandidate(
+        var transitionCandidate = decisionEngine.transitionAlertCandidate(
             result: result,
-            // No recovery for an outage that was never announced.
-            previousStatus: deferredID != nil ? .healthy : previousStatus,
+            previousStatus: deferred != nil && currentStatus == .down ? .healthy : previousStatus,
             currentStatus: currentStatus
         )
+        if let deferred, currentStatus != .down {
+            if transitionCandidate?.type == .recovered {
+                // Only an in-flight request can still announce this outage.
+                if deferred.attempt != nil { deferredOutages[result.hostID]?.recovery = transitionCandidate }
+                transitionCandidate = nil
+            }
+            if deferredOutages[result.hostID]?.recovery == nil { deferredOutages[result.hostID] = nil }
+        }
 
         // Coalesce the outage request only. Another host can cross its own
         // threshold while the first request is suspended and may still fail.
         if let internetLoss = internetLossDecision(at: result.timestamp),
            await scheduleNetworkAlert(internetLoss, type: .internetLoss) {
-            if let deferredID, deferredOutages[result.hostID]?.id == deferredID {
+            if let deferred, deferredOutages[result.hostID]?.id == deferred.id {
                 deferredOutages[result.hostID] = nil
             }
             return
@@ -300,8 +310,10 @@ public actor PingScopeIOSNotificationEngine {
                   decisionEngine.canDeliver(transitionCandidate) else {
                 return
             }
-            if let deferredID, transitionCandidate.type == .hostDown {
-                await scheduleDeferredOutage(transitionCandidate, outageID: deferredID)
+            if transitionCandidate.type == .hostDown {
+                let outage = deferred ?? DeferredOutage()
+                if deferred == nil { deferredOutages[result.hostID] = outage }
+                await scheduleDeferredOutage(transitionCandidate, outageID: outage.id)
                 return
             }
             let pendingKey = PendingScheduleKey(
@@ -347,12 +359,34 @@ public actor PingScopeIOSNotificationEngine {
         delivered: Bool
     ) {
         let hostID = candidate.hostID
-        guard deferredOutages[hostID]?.attempt?.id == attemptID else { return }
+        guard let outage = deferredOutages[hostID], outage.attempt?.id == attemptID else { return }
         if delivered {
-            deferredOutages[hostID] = nil
             decisionEngine.commit(candidate)
+            if let recovery = outage.recovery {
+                // The timed-out schedule task is cancelled. Let the confirmed
+                // recovery run independently and recheck ownership on entry.
+                Task { [weak self] in
+                    await self?.deliverLateRecovery(recovery, outageID: outage.id)
+                }
+            } else {
+                deferredOutages[hostID] = nil
+            }
+        } else if outage.recovery != nil {
+            deferredOutages[hostID] = nil
         } else {
             deferredOutages[hostID]?.attempt = nil
+        }
+    }
+
+    private func deliverLateRecovery(_ candidate: AlertDecisionEngine.TransitionAlertCandidate, outageID: UUID) async {
+        let id = candidate.hostID
+        guard deferredOutages[id]?.id == outageID else { return }
+        deferredOutages[id] = nil
+        guard let lifetime = hostLifetimeByID[id], cachedAuthorization?.permitsScheduling == true,
+              decisionEngine.rules.isEnabled, decisionEngine.rules.notifyOnRecovery,
+              decisionEngine.rules.alertTypes.contains(.recovered), decisionEngine.canDeliver(candidate) else { return }
+        if await schedule(candidate.decision), hostLifetimeByID[id] == lifetime {
+            decisionEngine.commit(candidate)
         }
     }
 

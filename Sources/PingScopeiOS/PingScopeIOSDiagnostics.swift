@@ -78,7 +78,7 @@ public enum PingScopeIOSDiagnosticsBundle {
         if hosts.isEmpty {
             lines.append("- None")
         } else {
-            lines.append(contentsOf: hosts.map { "- \($0.displayName) · \($0.method.rawValue.uppercased())" })
+            lines.append(contentsOf: hosts.map { "- \($0.displayName) · \($0.methodDisplayName)" })
         }
 
         lines.append(contentsOf: ["", "Recent samples:"])

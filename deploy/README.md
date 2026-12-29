@@ -19,10 +19,12 @@ xcrun notarytool store-credentials "NotarytoolProfile" \
 - The Sparkle EdDSA key in Keychain under `pingscope-ed25519-v2`. Compare its public key with the one in the app before building.
 
 ```bash
+bash -e <<'BASH'
 source scripts/lib/sparkle-tools.sh
 generate_keys_path=$(find_sparkle_tool generate_keys)
 "$generate_keys_path" --account "$SPARKLE_KEY_ACCOUNT" -p
 plutil -extract SUPublicEDKey raw Configuration/Info.plist
+BASH
 ```
 
 The `-p` flag only looks up an existing key. Omitting it can create a new one. Restore the matching key from a secure backup if it is missing. Keep private keys out of the repository. See [Sparkle's key rotation guidance](https://sparkle-project.org/documentation/#rotating-signing-keys) before changing a signing identity.

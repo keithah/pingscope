@@ -79,18 +79,21 @@ extension SettingsRootView {
                 HStack(alignment: .top, spacing: 14) {
                     SettingsField("Method") {
                         Picker("Method", selection: Binding(
-                            get: { model.draftMethod },
-                            set: { model.applyDraftMethod($0) }
+                            get: { model.draftPreservedForeignMethodRawValue ?? model.draftMethod.rawValue },
+                            set: { if let method = PingMethod(rawValue: $0) { model.applyDraftMethod(method) } }
                         )) {
+                            if let raw = model.draftPreservedForeignMethodRawValue {
+                                Text(model.draftHost.methodDisplayName).tag(raw)
+                            }
                             ForEach(model.methodsForCurrentBuild, id: \.self) { method in
-                                Text(method.rawValue.uppercased()).tag(method)
+                                Text(method.rawValue.uppercased()).tag(method.rawValue)
                             }
                         }
                         .labelsHidden()
-                        .frame(width: 100)
+                        .frame(width: model.draftPreservedForeignMethodRawValue == nil ? 100 : 175)
                     }
                     SettingsField("Port") {
-                        TextField("Port", value: $model.draftPort, format: .number)
+                        TextField("Port", value: $model.draftPort, format: .number.grouping(.never))
                             .frame(width: 84)
                             .disabled(model.draftMethod == .icmp)
                     }

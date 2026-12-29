@@ -4348,6 +4348,21 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         XCTAssertTrue(draft.validationErrors.isEmpty)
     }
 
+    func testIOSHostDraftAllowsMissingButNotMalformedForeignPorts() {
+        let host = HostConfig(displayName: "Future", address: "future.example", port: nil)
+            .preservingForeignMethodRawValue("quic")
+        var draft = PingScopeIOSHostDraft(host: host)
+        XCTAssertTrue(draft.canSave)
+        draft.portText = "65535"
+        XCTAssertTrue(draft.canSave)
+        XCTAssertEqual(draft.finalizedHost.port, 65535)
+        for invalid in ["0", "65536", "99999", "abc"] {
+            draft.portText = invalid
+            XCTAssertEqual(draft.validationErrors, [.invalidPort], invalid)
+            XCTAssertFalse(draft.canSave)
+        }
+    }
+
     func testIOSHostDraftPreservesForeignMethodAcrossUnrelatedEdits() throws {
         let host = HostConfig(displayName: "Future", address: "future.example", method: .tcp, port: 443)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])

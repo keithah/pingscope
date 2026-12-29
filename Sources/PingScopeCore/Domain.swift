@@ -91,6 +91,11 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
     /// remains governed by the probe factory and build flavor.
     public var hasSupportedMethod: Bool { foreignMethodRawValue == nil }
 
+    public var methodDisplayName: String {
+        if let foreignMethodRawValue { return "\(foreignMethodRawValue.uppercased()) (unsupported)" }
+        return method.rawValue.uppercased()
+    }
+
     var encodedMethodRawValue: String { foreignMethodRawValue ?? method.rawValue }
 
     public init(

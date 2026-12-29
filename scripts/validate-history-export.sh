@@ -47,13 +47,9 @@ IFS='|' read -r host_id address method port <<<"${host_row}"
 if [[ "${RANGE_SECONDS}" =~ ^0+(\.0+)?$ ]]; then
   fail "RANGE_SECONDS must be a positive number: ${RANGE_SECONDS}"
 fi
-# Count the real rows for the chosen host so the gate and the PASS message are
-# not hardcoded to 1 by the row-selection query. The PASS message reports the
-# range-limited count (what the export actually covers) separately from the
-# host's all-time total.
+# The CLI caps its result. Count the exported samples in the output itself.
 sample_count="$(sqlite3 "${DB_PATH}" "select count(*) from ping_samples where host_id = '${host_id}';")"
 [[ "${sample_count}" -gt 0 ]] || fail "no samples available for export"
-range_sample_count="$(sqlite3 "${DB_PATH}" "select count(*) from ping_samples where host_id = '${host_id}' and timestamp >= strftime('%s','now') - ${RANGE_SECONDS};")"
 
 args=(
   --db "${DB_PATH}"
@@ -76,6 +72,10 @@ done
 
 grep -q "timestamp,host,address,method,port,result,latency_ms" "${OUTPUT_DIR}/pingscope-export-smoke.csv" || fail "CSV header missing"
 grep -q "PingScope History" "${OUTPUT_DIR}/pingscope-export-smoke.txt" || fail "text export header missing"
-ruby -rjson -e 'JSON.parse(File.read(ARGV.fetch(0)))' "${OUTPUT_DIR}/pingscope-export-smoke.json" || fail "JSON export is invalid"
+exported_count="$(ruby -rjson -e '
+  samples = JSON.parse(File.read(ARGV.fetch(0))).fetch("samples")
+  abort unless samples.is_a?(Array) && !samples.empty?
+  puts samples.length
+' "${OUTPUT_DIR}/pingscope-export-smoke.json")" || fail "JSON export is invalid or empty"
 
-echo "PASS: history export validation passed (${range_sample_count} samples in ${RANGE_SECONDS}s range of ${sample_count} total for host, outputs in ${OUTPUT_DIR})"
+echo "PASS: history export validation passed (${exported_count} samples exported from ${RANGE_SECONDS}s range, ${sample_count} total for host, outputs in ${OUTPUT_DIR})"

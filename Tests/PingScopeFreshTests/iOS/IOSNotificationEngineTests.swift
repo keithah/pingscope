@@ -707,6 +707,67 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(delivered.count, 1)
     }
 
+    func testRecoveryWaitsForLateDeliveryOfTheSameOutage() async {
+        for pendingConsent in [false, true] {
+            let host = makeHost()
+            let center = ControlledIOSNotificationCenter(
+                authorization: pendingConsent ? .notDetermined : .authorized, blockNextSchedule: true
+            )
+            let engine = PingScopeIOSNotificationEngine(
+                center: center, hosts: [host], scheduleTimeout: .milliseconds(50)
+            )
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+            if pendingConsent {
+                await center.setAuthorization(.authorized)
+                await engine.refreshAuthorization()
+            }
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+            for prior in [HealthStatus.down, .healthy] {
+                await engine.ingest(
+                    .success(hostID: host.id, latency: .milliseconds(5)), previousStatus: prior, currentStatus: .healthy
+                )
+            }
+            let before = await center.scheduleAttemptCount()
+            XCTAssertEqual(before, 1)
+            await center.releaseSchedule()
+            let paired = await center.waitForScheduleAttemptCount(2)
+            XCTAssertTrue(paired)
+            let requests = await center.recordedRequests()
+            XCTAssertEqual(requests.map(\.title), ["Test Host is down", "Test Host recovered"])
+        }
+    }
+
+    func testFailedHostDownDoesNotSendRecoveryWithoutAnOutage() async {
+        let host = makeHost()
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)
+        let engine = PingScopeIOSNotificationEngine(center: center, hosts: [host])
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        await center.setFailSchedules(false)
+        await engine.ingest(.success(hostID: host.id, latency: .milliseconds(5)), previousStatus: .down, currentStatus: .healthy)
+        let requests = await center.recordedRequests()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testTimedOutHostDownCanRetryAfterCooldownWithoutDuplicateRecovery() async {
+        let host = makeHost()
+        let clock = NotificationTestMonotonicClock()
+        let center = ControlledIOSNotificationCenter(authorization: .authorized, blockNextSchedule: true)
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(cooldown: .seconds(30)), hosts: [host],
+            scheduleTimeout: .milliseconds(50), monotonicNow: { clock.now }
+        )
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        let before = await center.scheduleAttemptCount()
+        XCTAssertEqual(before, 1)
+        clock.advance(by: .seconds(31))
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        await engine.ingest(.success(hostID: host.id, latency: .milliseconds(5)), previousStatus: .down, currentStatus: .healthy)
+        let requests = await center.recordedRequests()
+        await center.releaseSchedule()
+        XCTAssertEqual(requests.map(\.title), ["Test Host is down", "Test Host recovered"])
+    }
+
     func testFailedScheduleDoesNotBurnCooldownAndLaterSuccessCommits() async {
         let center = ControlledIOSNotificationCenter(authorization: .authorized, failSchedules: true)
         let host = makeHost()
@@ -727,12 +788,11 @@ final class IOSNotificationEngineTests: XCTestCase {
         let requestsAfterFailure = await center.recordedRequests()
         XCTAssertTrue(requestsAfterFailure.isEmpty)
 
-        // A later success inside the cooldown window must still schedule
-        // because the failed attempt did not commit a cooldown.
+        // The real observer sees a continuing outage after the first attempt.
         await center.setFailSchedules(false)
         await engine.ingest(
             failure(host: host, at: start.addingTimeInterval(30)),
-            previousStatus: .healthy,
+            previousStatus: .down,
             currentStatus: .down
         )
         let afterSuccess = await center.scheduleAttemptCount()

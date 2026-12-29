@@ -1838,7 +1838,7 @@ public struct PingScopeIOSRootView: View {
     }
 
     private func endpointText(_ host: HostConfig) -> String {
-        "\(host.method.rawValue.uppercased()) \(host.address)"
+        "\(host.methodDisplayName) \(host.address)"
     }
 
     private func stepRange(_ direction: Int) {

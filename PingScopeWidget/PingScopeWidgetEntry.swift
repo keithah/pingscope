@@ -18,10 +18,10 @@ struct WidgetEntry: TimelineEntry {
             )
         }
 
-        guard let data, !data.hostResults.isEmpty else { return nil }
+        guard let rows = data?.hostResults, !rows.isEmpty else { return nil }
 
         // Higher relevance score for unhealthy hosts (promotes in Smart Stack)
-        let hasIssues = data.results.contains { !$0.isSuccess }
+        let hasIssues = rows.contains { !$0.result.isSuccess }
         return TimelineEntryRelevance(
             score: hasIssues ? 100 : 50,
             duration: WidgetFreshness.staleInterval

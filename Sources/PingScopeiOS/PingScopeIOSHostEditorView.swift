@@ -62,12 +62,15 @@ struct PingScopeIOSHostEditor: View {
 
                 Section("Probe") {
                     Picker("Method", selection: methodBinding) {
+                        if let raw = draft.preservedForeignMethodRawValue {
+                            Text(draft.finalizedHost.methodDisplayName).tag(raw)
+                        }
                         ForEach(PingMethod.appStoreAvailableCases, id: \.self) { method in
-                            Text(method.rawValue.uppercased()).tag(method)
+                            Text(method.rawValue.uppercased()).tag(method.rawValue)
                         }
                     }
 
-                    TextField("Port", text: portText)
+                    TextField("Port", text: $draft.portText)
                         .keyboardType(.numberPad)
                         .disabled(draft.method == .icmp)
                 }
@@ -118,19 +121,12 @@ struct PingScopeIOSHostEditor: View {
         }
     }
 
-    private var methodBinding: Binding<PingMethod> {
+    private var methodBinding: Binding<String> {
         Binding(
-            get: { draft.method },
-            set: { method in
-                draft.apply(method: method)
+            get: { draft.preservedForeignMethodRawValue ?? draft.method.rawValue },
+            set: { raw in
+                if let method = PingMethod(rawValue: raw) { draft.apply(method: method) }
             }
-        )
-    }
-
-    private var portText: Binding<String> {
-        Binding(
-            get: { draft.portText },
-            set: { draft.portText = $0.filter(\.isNumber) }
         )
     }
 

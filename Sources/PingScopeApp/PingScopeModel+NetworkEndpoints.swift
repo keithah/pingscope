@@ -108,8 +108,17 @@ extension PingScopeModel {
             // Start from the existing host so user customisations (interval,
             // timeout, thresholds, colour, tier, name) survive re-detection:
             // only the dish identity fields follow the detector's preset.
-            let existing = previousSnapshot.hosts.first {
-                $0.method == .starlink || $0.displayName == host.displayName || ($0.address == host.address && $0.port == host.port)
+            // Preserve saved order. Only migrate a name match from a known
+            // TCP preset, never an unrelated check that happens to share it.
+            let existing = previousSnapshot.hosts.first { saved in
+                guard saved.hasSupportedMethod else { return false }
+                if saved.method == .starlink || (saved.address == host.address && saved.port == host.port) {
+                    return true
+                }
+                return saved.method == .tcp && saved.displayName == host.displayName
+                    && HostConfig.starlinkDiscoveryCandidates.contains {
+                        $0.address == saved.address && $0.port == saved.port
+                    }
             }
             var starlinkHost = existing ?? host
             starlinkHost.address = host.address

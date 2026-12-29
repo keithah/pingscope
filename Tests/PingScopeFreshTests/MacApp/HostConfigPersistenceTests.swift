@@ -228,6 +228,33 @@ final class HostConfigPersistenceTests: XCTestCase {
         XCTAssertNotEqual(fresh.orderToken, originalOrder)
     }
 
+    func testMacCloudHostCacheKeepsUnrelatedUploadAcrossRemoteEdits() {
+        let a = HostConfig(displayName: "A", address: "a.example")
+        let b = HostConfig(displayName: "B", address: "b.example")
+        var edited = a
+        edited.displayName = "Local"
+        var remote = b
+        remote.displayName = "Remote"
+        for wasInFlight in [false, true] {
+            var cache = CloudHostSyncCache(loadedHosts: [a, b])
+            let start = ContinuousClock.now
+            let queued = cache.prepareUpload(hosts: [edited, b])
+            if !wasInFlight { cache.recordUploadFinished(queued.snapshot, uploaded: false, now: start) }
+            cache.recordAccepted(hosts: [edited, remote])
+            if wasInFlight { cache.recordUploadFinished(queued.snapshot, uploaded: false, now: start) }
+            let current = [a.id: edited, b.id: remote]
+            XCTAssertFalse(cache.needsUpload(hostsByID: current, now: start))
+            XCTAssertTrue(cache.needsUpload(hostsByID: current, now: start.advanced(by: .seconds(3))))
+            let retry = cache.prepareUpload(hosts: [edited, remote])
+            XCTAssertEqual(retry.modifiedAt, queued.modifiedAt)
+            XCTAssertEqual(retry.orderToken, queued.orderToken)
+            XCTAssertEqual(retry.snapshot.hostsByID, current)
+            cache.recordAccepted(hosts: [a, remote])
+            cache.recordUploadFinished(retry.snapshot, uploaded: false, now: start)
+            XCTAssertFalse(cache.needsUpload(hostsByID: [a.id: a, b.id: remote], now: start.advanced(by: .seconds(60))))
+        }
+    }
+
     func testMacCloudHostCacheAcceptedStateWinsOverLateCapture() {
         let id = UUID()
         let remote = HostConfig(id: id, displayName: "Remote", address: "a.example")

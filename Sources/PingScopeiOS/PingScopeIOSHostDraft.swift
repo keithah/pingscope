@@ -27,7 +27,7 @@ public struct PingScopeIOSHostDraft: Equatable, Sendable {
         }
     }
     public var displayColor: HostDisplayColor?
-    private var preservedForeignMethodRawValue: String?
+    private(set) var preservedForeignMethodRawValue: String?
     private var preservedForeignTierRawValue: String?
     private var preservedForeignNotificationsRawValue: String?
 
@@ -76,7 +76,12 @@ public struct PingScopeIOSHostDraft: Equatable, Sendable {
     }
 
     public var validationErrors: [HostValidationError] {
-        finalizedHost.validationErrors
+        let host = finalizedHost
+        var errors = host.validationErrors
+        if !host.hasSupportedMethod, !portText.isEmpty, host.port == nil {
+            errors.append(.invalidPort)
+        }
+        return errors
     }
 
     public var canSave: Bool {

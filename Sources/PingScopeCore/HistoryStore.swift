@@ -693,9 +693,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
             try self.withImmediateTransaction {
-                try self.executeIDBatches(ids: ids) { placeholders in
-                    "UPDATE ping_samples SET synced = 1 WHERE id IN (\(placeholders));"
-                }
+                try self.executeIDBatches(
+                    ids: ids, sql: "UPDATE ping_samples SET synced = 1 WHERE id IN (SELECT value FROM json_each(?));"
+                )
             }
         }
     }
@@ -1008,9 +1008,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         try await performWithSQLiteRetry {
             try self.openIfNeeded()
             try self.withImmediateTransaction {
-                try self.executeIDBatches(ids: ids) { placeholders in
-                    "DELETE FROM pending_sample_deletions WHERE id IN (\(placeholders));"
-                }
+                try self.executeIDBatches(
+                    ids: ids, sql: "DELETE FROM pending_sample_deletions WHERE id IN (SELECT value FROM json_each(?));"
+                )
             }
         }
     }
@@ -1074,9 +1074,9 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
             try self.openIfNeeded()
             try self.withImmediateTransaction {
                 if markPendingDeletions { try self.markPendingSampleDeletionsSync(ids) }
-                try self.executeIDBatches(ids: ids) { placeholders in
-                    "DELETE FROM ping_samples WHERE id IN (\(placeholders));"
-                }
+                try self.executeIDBatches(
+                    ids: ids, sql: "DELETE FROM ping_samples WHERE id IN (SELECT value FROM json_each(?));"
+                )
             }
             self.revision &+= 1
             self.mutationRevision &+= 1
@@ -1470,22 +1470,14 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
-    private func executeIDBatches(
-        ids: [UUID],
-        statement: (String) -> String
-    ) throws {
-        guard let db = connection.db else {
-            throw SQLiteHistoryError.openFailed(message: "database is not open")
-        }
-        let variableLimit = max(1, Int(sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, -1)))
-        for startIndex in stride(from: 0, to: ids.count, by: variableLimit) {
-            let endIndex = min(ids.count, startIndex + variableLimit)
-            let chunk = ids[startIndex..<endIndex]
-            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
-            try withStatement(statement(placeholders)) { prepared in
-                for (offset, id) in chunk.enumerated() {
-                    bindText(id.uuidString, to: Int32(offset + 1), in: prepared)
-                }
+    private func executeIDBatches(ids: [UUID], sql: String) throws {
+        // Bound the temporary JSON and reuse one statement across partial acknowledgements.
+        let batchSize = 1_000
+        for startIndex in stride(from: 0, to: ids.count, by: batchSize) {
+            let endIndex = min(ids.count, startIndex + batchSize)
+            let data = try metadataEncoder.encode(ids[startIndex..<endIndex].map(\.uuidString))
+            try withStatement(sql) { prepared in
+                bindText(String(decoding: data, as: UTF8.self), to: 1, in: prepared)
                 let result = sqlite3_step(prepared)
                 guard result == SQLITE_DONE else {
                     throw sqliteError(.stepFailed, code: result)
