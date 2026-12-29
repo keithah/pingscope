@@ -36,7 +36,7 @@ final class MenuBarPresentationModeTests: XCTestCase {
 
     @MainActor
     func testOverlayWindowUsesHiddenTitlebarResizeStyle() {
-        let window = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 96))
+        let window: NSWindow = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 96))
 
         XCTAssertTrue(window is NSPanel, "the overlay must be a non-activating panel so clicks do not steal focus")
         XCTAssertTrue(window.styleMask.contains(.titled))

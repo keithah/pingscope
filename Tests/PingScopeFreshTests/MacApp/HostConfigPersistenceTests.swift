@@ -144,7 +144,7 @@ final class HostConfigPersistenceTests: XCTestCase {
 
     func testMacCloudHostCacheSeededFromLaunchHostsSkipsUnchangedInitialSnapshot() {
         let host = HostConfig(id: UUID(), displayName: "A", address: "a.example")
-        var cache = CloudHostSyncCache(loadedHosts: [host])
+        let cache = CloudHostSyncCache(loadedHosts: [host])
         XCTAssertFalse(
             cache.needsUpload(hostsByID: [host.id: host]),
             "launch snapshot with unchanged loaded hosts must not race an upload before remote fetch"

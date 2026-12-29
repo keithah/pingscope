@@ -6,7 +6,8 @@ TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pingscope-widget-validation.XXXXXX")"
 trap 'rm -rf "${TEST_DIR}"' EXIT
 ulimit -c 0
 
-export PINGSCOPE_VALIDATOR_REAL_SWIFT="$(command -v swift)"
+PINGSCOPE_VALIDATOR_REAL_SWIFT="$(command -v swift)"
+export PINGSCOPE_VALIDATOR_REAL_SWIFT
 export PINGSCOPE_VALIDATOR_MODULE_CACHE="${TEST_DIR}/module-cache"
 export PINGSCOPE_VALIDATOR_DEFAULTS_STUB="${TEST_DIR}/FixtureDefaults.swift"
 export PING_SCOPE_APP_GROUP="test.pingscope.widget-validation"

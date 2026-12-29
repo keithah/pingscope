@@ -678,7 +678,9 @@ final class AsyncProcessTests: XCTestCase {
                 _ = try await AsyncProcess.run(
                     executablePath: "/usr/bin/perl",
                     arguments: ["-e", script, pidFileURL.path],
-                    timeout: .milliseconds(100)
+                    // Give a cold Perl launch time to fork and publish the PID.
+                    // Both processes sleep for 60 seconds if cleanup fails.
+                    timeout: .seconds(1)
                 )
                 return false
             } catch AsyncProcessError.timedOut {

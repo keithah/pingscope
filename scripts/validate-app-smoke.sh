@@ -125,7 +125,9 @@ osascript -e 'tell application "System Events" to if not UI elements enabled the
 
 # Snapshot real defaults + debug log (current and rotated); all are restored
 # on exit, including removing run-created logs when none existed before.
+# shellcheck source=scripts/lib/defaults-snapshot.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
+stop_pingscope_for_defaults_restore || fail "PingScope is still running. No settings were changed."
 snapshot_pingscope_defaults
 PINGSCOPE_SMOKE_LOG_BACKUP=""
 PINGSCOPE_SMOKE_LOG_EXISTED=0
@@ -141,48 +143,9 @@ if [[ -f "$ROTATED_LOG_PATH" ]]; then
   PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP="$(mktemp)"
   cp "$ROTATED_LOG_PATH" "$PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP"
 fi
-restore_log_file() {
-  local target="$1"
-  local existed="$2"
-  local backup="$3"
-  if [[ "${existed}" -eq 1 ]]; then
-    if cp "${backup}" "${target}" 2>/dev/null; then
-      rm -f "${backup}"
-    else
-      echo "WARN: debug-log restore failed; backup kept at ${backup}" >&2
-      return 1
-    fi
-  else
-    rm -f "${target}" || return 1
-  fi
-  return 0
-}
-restore_smoke_state() {
-  local restore_failed=0
-  # Stop the app before any restore: it can rewrite its preferences until
-  # it exits, and its open debug-log handle would overwrite restored entries.
-  # Give orderly shutdown a second window before leaving the backups intact.
-  if ! stop_pingscope_for_defaults_restore && ! stop_pingscope_for_defaults_restore; then
-    echo "WARN: PingScope still running; defaults and log backups kept at ${PINGSCOPE_DEFAULTS_SNAPSHOT_FILE}, ${PINGSCOPE_SMOKE_LOG_BACKUP}, ${PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP}" >&2
-    return 1
-  fi
-  restore_pingscope_defaults || restore_failed=1
-  restore_log_file "$LOG_PATH" "$PINGSCOPE_SMOKE_LOG_EXISTED" "$PINGSCOPE_SMOKE_LOG_BACKUP" || restore_failed=1
-  restore_log_file "$ROTATED_LOG_PATH" "$PINGSCOPE_SMOKE_ROTATED_LOG_EXISTED" "$PINGSCOPE_SMOKE_ROTATED_LOG_BACKUP" || restore_failed=1
-  return "$restore_failed"
-}
 trap 'run_pingscope_exit_cleanup restore_smoke_state' EXIT
 
 rm -f "$LOG_PATH" "$ROTATED_LOG_PATH"
-pkill -x PingScope 2>/dev/null || true
-for _ in {1..30}; do
-  if ! pgrep -x PingScope >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.1
-done
-killall cfprefsd 2>/dev/null || true
-sleep 0.2
 defaults write com.hadm.PingScope overlayVisible -bool true
 defaults write com.hadm.PingScope overlayCompactMode -bool false
 defaults write com.hadm.PingScope overlayFrame -string '{{240, 620}, {240, 96}}'

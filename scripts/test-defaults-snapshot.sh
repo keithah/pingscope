@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
 # Load only the cleanup function, never the app-launching smoke workflow.
-eval "$(sed -n '/^restore_log_file() {$/,/^}$/p; /^restore_smoke_state() {$/,/^}$/p' "$(dirname "${BASH_SOURCE[0]}")/validate-app-smoke.sh")"
+# shellcheck source=scripts/lib/defaults-snapshot.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/defaults-snapshot.sh"
 qa_domain="com.hadm.PingScope.RestoreTest.$(uuidgen)"
 PINGSCOPE_DEFAULTS_DOMAIN="$qa_domain"
 qa_import_failure=0
