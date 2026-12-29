@@ -288,7 +288,10 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
     @Published var draftHostName = ""
     @Published var draftHostAddress = ""
-    @Published var draftHostID = UUID()
+    @Published var draftHostID = UUID() {
+        didSet { draftNumberWarnings.removeAll() }
+    }
+    @Published var draftNumberWarnings: [String: String] = [:]
     @Published var draftNetworkTier: NetworkTier? {
         didSet {
             if draftNetworkTier != oldValue {
@@ -1073,6 +1076,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func addDraftHost() {
+        guard draftNumberWarnings.isEmpty else { return }
         var host = draftHost
         guard host.validationErrors.isEmpty else { return }
         host.displayName = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1190,6 +1194,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func testDraftHost() {
+        guard draftNumberWarnings.isEmpty else { return }
         let host = draftHost
         guard host.validationErrors.isEmpty else {
             draftTestResultText = "Fix host settings before testing"

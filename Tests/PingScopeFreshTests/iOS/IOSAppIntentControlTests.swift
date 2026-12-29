@@ -274,7 +274,7 @@ final class IOSAppIntentControlTests: XCTestCase {
                     isMonitoring: false
                 )
             ),
-            .none
+            .stop, "A cold-launch stop must persist even without an active session"
         )
     }
 

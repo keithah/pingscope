@@ -1142,7 +1142,10 @@ final class DomainBehaviorTests: XCTestCase {
         ]
         let httpDiagnosis = diagnoser.diagnose(hosts: [gateway, healthyWeb, failingWeb], healthByHost: httpHealth)
         XCTAssertEqual(httpDiagnosis.scope, .allReachable)
-        XCTAssertEqual(httpDiagnosis.evidenceNote, "3/3 monitored hosts healthy")
+        XCTAssertEqual(httpDiagnosis.evidenceNote, "3/3 hosts reachable, 1 service error")
+        XCTAssertEqual(httpDiagnosis.tierEvidence.map(\.serviceErrorCount).reduce(0, +), 1)
+        XCTAssertEqual(httpDiagnosis.tierEvidence.map(\.healthyCount).reduce(0, +), 2)
+        XCTAssertTrue(httpDiagnosis.tierEvidence.contains { $0.summary.contains("1 service error") })
         XCTAssertTrue(httpDiagnosis.detail.contains("3 monitored hosts responding"), httpDiagnosis.detail)
         var engine = AlertDecisionEngine(rules: rules)
         XCTAssertNil(
@@ -1172,7 +1175,7 @@ final class DomainBehaviorTests: XCTestCase {
             .allReachable,
             "an HTTP 5xx before the down threshold must not trigger path-degradation diagnosis: \(degradedDiagnosis)"
         )
-        XCTAssertEqual(degradedDiagnosis.evidenceNote, "1/1 monitored hosts healthy")
+        XCTAssertEqual(degradedDiagnosis.evidenceNote, "1/1 hosts reachable, 1 service error")
         XCTAssertTrue(degradedDiagnosis.detail.contains("1 monitored host responding"), degradedDiagnosis.detail)
 
         let connB = PingResult.failure(hostID: failingWeb.id, reason: .networkUnavailable, timestamp: date)

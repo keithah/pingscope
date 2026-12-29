@@ -54,7 +54,7 @@ extension SettingsRootView {
 
             if model.isCreatingHost || model.editingHostID != nil {
                 SettingsSection(model.editingHostID == nil ? "Add Host" : "Edit Host") {
-                    hostEditor
+                    hostEditor.id(model.draftHostID)
                 }
             }
         }
@@ -124,6 +124,7 @@ extension SettingsRootView {
 
                 Button {
                     NSApp.keyWindow?.makeFirstResponder(nil)
+                    if model.showsAdvancedHostFields && !model.draftNumberWarnings.isEmpty { return }
                     model.showsAdvancedHostFields.toggle()
                 } label: {
                     Label(model.showsAdvancedHostFields ? "Hide Advanced" : "Show Advanced", systemImage: model.showsAdvancedHostFields ? "chevron.down" : "chevron.right")
@@ -174,21 +175,22 @@ extension SettingsRootView {
                         }
 
                         HStack(alignment: .top, spacing: 14) {
-                            SettingsField("Ping interval") {
-                                UnitNumberField(value: $model.draftIntervalMilliseconds, unit: "ms", width: 78)
-                            }
-                            SettingsField("Timeout") {
-                                UnitNumberField(value: $model.draftTimeoutMilliseconds, unit: "ms", width: 78)
-                            }
-                            SettingsField("Degraded at") {
-                                UnitNumberField(value: $model.draftDegradedThresholdMilliseconds, unit: "ms", width: 78)
-                            }
+                            hostNumberField("Ping interval", value: $model.draftIntervalMilliseconds)
+                            hostNumberField("Timeout", value: $model.draftTimeoutMilliseconds)
+                            hostNumberField("Degraded at", value: $model.draftDegradedThresholdMilliseconds)
                         }
 
                         Stepper("Down after \(model.draftDownAfterFailures) failures", value: $model.draftDownAfterFailures, in: 1...10)
                             .frame(width: 190, alignment: .leading)
                     }
                 }
+            }
+
+            if let field = model.draftNumberWarnings.keys.sorted().first,
+               let message = model.draftNumberWarnings[field] {
+                Text("\(field) needs review. \(message)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
 
             HStack(spacing: 10) {
@@ -207,6 +209,7 @@ extension SettingsRootView {
                 .disabled(!model.canAddDraftHost || model.isTestingDraftHost)
                 Button {
                     NSApp.keyWindow?.makeFirstResponder(nil)
+                    guard model.draftNumberWarnings.isEmpty else { return }
                     displayColorEditor.save { displayColor in
                         model.draftDisplayColor = displayColor
                         model.addDraftHost()
@@ -225,6 +228,16 @@ extension SettingsRootView {
                 }
             }
             .controlSize(.small)
+        }
+    }
+
+    private func hostNumberField(_ title: String, value: Binding<Double>) -> some View {
+        let draftID = model.draftHostID
+        return SettingsField(title) {
+            UnitNumberField(value: value, unit: "ms", width: 78) { warning in
+                guard draftID == model.draftHostID else { return }
+                model.draftNumberWarnings[title] = warning
+            }
         }
     }
 

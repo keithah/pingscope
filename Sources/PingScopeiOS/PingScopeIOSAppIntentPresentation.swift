@@ -286,7 +286,9 @@ public enum PingScopeIOSIntentActionDecision {
     ) -> PingScopeIOSIntentAction {
         switch request {
         case .stop:
-            return current.isMonitoring ? .stop : .none
+            // A control or shortcut can launch an idle process just to
+            // stop monitoring. Persist that choice for subsequent launches.
+            return .stop
         case .start(let requestedHostID):
             guard let requestedHostID else {
                 guard !current.isMonitoring else { return .none }

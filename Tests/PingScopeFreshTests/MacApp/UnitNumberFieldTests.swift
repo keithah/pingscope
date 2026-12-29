@@ -39,7 +39,9 @@ final class UnitNumberFieldTests: XCTestCase {
         XCTAssertEqual(editor.field.stringValue, text, file: file, line: line)
     }
 
-    private func makeEditor(value: Binding<Double>) throws -> Editor {
+    private func makeEditor(
+        value: Binding<Double>, warningChanged: @escaping (String?) -> Void = { _ in }
+    ) throws -> Editor {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 300, height: 100),
             styleMask: [.titled],
@@ -48,7 +50,9 @@ final class UnitNumberFieldTests: XCTestCase {
         )
         window.isReleasedWhenClosed = false
         window.isRestorable = false
-        window.contentView = NSHostingView(rootView: UnitNumberField(value: value, unit: "ms", width: 100))
+        window.contentView = NSHostingView(
+            rootView: UnitNumberField(value: value, unit: "ms", width: 100, warningChanged: warningChanged)
+        )
         window.orderFrontRegardless()
         window.layoutIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -76,6 +80,51 @@ final class UnitNumberFieldTests: XCTestCase {
 
         // Test and Save read their model immediately after this AppKit call.
         XCTAssertEqual(value, 500, "the action must see the committed value without another run-loop turn")
+    }
+
+    func testRejectedDraftKeepsEditorOpenAndClearsWarningAfterValidCorrection() throws {
+        let suite = "UnitNumberFieldTests." + UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let runtime = PingRuntime(scheduler: MeasurementScheduler(probeFactory: DefaultProbeFactory()))
+        let model = PingScopeModel(cloudSyncDefaultsSuiteName: suite, runtimeOverride: runtime)
+        model.beginAddingHost()
+        model.draftHostName = "Sample"
+        model.draftHostAddress = "example.com"
+        model.showsAdvancedHostFields = true
+        XCTAssertTrue(model.canAddDraftHost)
+        let editor = try makeEditor(value: Binding(
+            get: { model.draftTimeoutMilliseconds },
+            set: { model.draftTimeoutMilliseconds = $0 }
+        )) { message in
+            model.draftNumberWarnings["Timeout"] = message
+        }
+        defer { editor.window.close() }
+        editor.type("1,5")
+        XCTAssertTrue(editor.window.makeFirstResponder(nil))
+        model.addDraftHost()
+        XCTAssertTrue(model.isCreatingHost)
+        XCTAssertTrue(model.draftNumberWarnings["Timeout"]?.contains("period for decimals") == true)
+        XCTAssertTrue(editor.window.makeFirstResponder(editor.field))
+        let input = try XCTUnwrap(editor.field.currentEditor() as? NSTextView)
+        input.selectAll(nil)
+        input.insertText("1500.5", replacementRange: input.selectedRange())
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertTrue(editor.window.makeFirstResponder(nil))
+        XCTAssertTrue(model.draftNumberWarnings.isEmpty)
+        XCTAssertEqual(model.draftTimeoutMilliseconds, 1500.5)
+        assertDisplayedText("1500.5", in: editor)
+    }
+
+    func testPlainDecimalsRoundTripAndNonDecimalSyntaxKeepsPreviousValue() throws {
+        for input in ["1.5", "0x10", "1e3"] {
+            var value = 60.0
+            let editor = try makeEditor(value: Binding(get: { value }, set: { value = $0 }))
+            defer { editor.window.close() }
+            editor.type(input)
+            XCTAssertTrue(editor.window.makeFirstResponder(nil))
+            XCTAssertEqual(value, input == "1.5" ? 1.5 : 60)
+            assertDisplayedText(input == "1.5" ? "1.5" : "60", in: editor)
+        }
     }
 
     func testAmbiguousCommaCannotSilentlyMultiplyTheValue() throws {

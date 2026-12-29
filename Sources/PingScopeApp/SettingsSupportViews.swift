@@ -300,11 +300,16 @@ struct UnitNumberField: View {
     let unit: String
     let width: CGFloat
     @State private var text: String
-    @State private var showsValidationError = false
+    @State private var warning: String?
+    private let warningChanged: (String?) -> Void
     @State private var isEditing = false
     private let validationMessage = "Use a period for decimals and omit thousands separators. The previous value was kept."
 
-    init(value: Binding<Double>, unit: String, width: CGFloat) {
+    init(
+        value: Binding<Double>, unit: String, width: CGFloat,
+        warningChanged: @escaping (String?) -> Void = { _ in }
+    ) {
+        self.warningChanged = warningChanged
         self._value = value
         self.unit = unit
         self.width = width
@@ -325,32 +330,39 @@ struct UnitNumberField: View {
                 .monospacedDigit()
             Text(unit)
                 .foregroundStyle(.secondary)
-            if showsValidationError {
+            if let warning {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(.red)
-                    .help(validationMessage)
-                    .accessibilityLabel(validationMessage)
+                    .help(warning)
+                    .accessibilityLabel(warning)
             }
         }
         .onChange(of: value) { _, newValue in
             let formatted = Self.text(for: newValue)
             if text != formatted, Self.number(from: text) != newValue {
                 text = formatted
-                showsValidationError = false
+                setWarning(nil)
             }
         }
+    }
+
+    private func setWarning(_ message: String?) {
+        warning = message
+        // The save action runs before another SwiftUI update. Pass the
+        // same text used by accessibility directly to the host editor.
+        warningChanged(message)
     }
 
     private func finishEditing() {
         let editedText = text
         if let number = Self.number(from: text) {
-            showsValidationError = false
+            setWarning(nil)
             // Never write an unvalidated Double into a binding: callers turn
             // these into Duration values, which trap on non-finite/huge input.
             // Consumers clamp semantically (storage sanitization, rule clamps).
             value = number
         } else {
-            showsValidationError = true
+            setWarning(validationMessage)
         }
         let committedValue = value
         let normalizedText = Self.text(for: committedValue)
@@ -370,14 +382,19 @@ struct UnitNumberField: View {
         if clamped == clamped.rounded() {
             return "\(Int(clamped))"
         }
-        return String(clamped)
+        let formatted = String(clamped)
+        // Keep the displayed value valid input even for small fractions.
+        if formatted.contains("e") {
+            return NSDecimalNumber(value: clamped).stringValue
+        }
+        return formatted
     }
 
     private static func number(from text: String) -> Double? {
         // The field displays ungrouped numbers with a decimal point.
         // Never guess whether a comma means a decimal or grouping separator.
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
+        guard !cleaned.isEmpty, cleaned.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }) else { return nil }
         // Double("inf") / Double("nan") / Double("1e30") all parse; reject
         // anything non-finite or beyond any sane field range outright.
         guard let number = Double(cleaned), number.isFinite, abs(number) <= 1e9 else { return nil }
