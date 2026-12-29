@@ -142,6 +142,64 @@ final class IOSNotificationEngineTests: XCTestCase {
         }
     }
 
+    func testRecoveryImmediatelyAfterConsentDoesNotAnnounceAnUnreportedOutage() async {
+        let host = makeHost()
+        let center = RecordingIOSNotificationCenter(authorization: .notDetermined)
+        let engine = PingScopeIOSNotificationEngine(center: center, hosts: [host])
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        await center.setAuthorization(.authorized)
+        await engine.refreshAuthorization()
+        await engine.ingest(.success(hostID: host.id, latency: .milliseconds(5)), previousStatus: .down, currentStatus: .healthy)
+        let requests = await center.requests()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testDeferredHostDownSurvivesScheduleFailureAndAnnouncesOnlyOnce() async {
+        let host = makeHost()
+        let center = ControlledIOSNotificationCenter(authorization: .notDetermined, failSchedules: true)
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(cooldown: .zero), hosts: [host]
+        )
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        await center.setAuthorization(.authorized)
+        await engine.refreshAuthorization()
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        await center.setFailSchedules(false)
+        for _ in 0..<2 {
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        }
+        await engine.ingest(.success(hostID: host.id, latency: .milliseconds(5)), previousStatus: .down, currentStatus: .healthy)
+        let requests = await center.recordedRequests()
+        XCTAssertEqual(requests.map(\.title), ["Test Host is down", "Test Host recovered"])
+    }
+
+    func testDeferredOutageDoesNotRepeatWhileWaitingForLateConfirmation() async {
+        let host = makeHost()
+        let center = ControlledIOSNotificationCenter(authorization: .notDetermined, blockNextSchedule: true)
+        let clock = NotificationTestMonotonicClock()
+        let engine = PingScopeIOSNotificationEngine(
+            center: center, rules: NotificationRuleSet(cooldown: .seconds(300)), hosts: [host],
+            scheduleTimeout: .milliseconds(50), monotonicNow: { clock.now }
+        )
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .healthy, currentStatus: .down)
+        await center.setAuthorization(.authorized)
+        await engine.refreshAuthorization()
+        for _ in 0..<2 {
+            await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        }
+        let attempts = await center.scheduleAttemptCount()
+        XCTAssertEqual(attempts, 1)
+        let confirmation = expectation(description: "late host-down delivery recorded")
+        clock.observeNextRead { confirmation.fulfill() }
+        await center.releaseSchedule()
+        await fulfillment(of: [confirmation], timeout: 2)
+        clock.advance(by: .seconds(301))
+        await engine.ingest(failure(host: host, at: Date()), previousStatus: .down, currentStatus: .down)
+        await engine.ingest(.success(hostID: host.id, latency: .milliseconds(5)), previousStatus: .down, currentStatus: .healthy)
+        let requests = await center.recordedRequests()
+        XCTAssertEqual(requests.map(\.title), ["Test Host is down", "Test Host recovered"])
+    }
+
     func testFocusedHostDownThenRecoverySchedulesOneOfEach() async {
         let center = RecordingIOSNotificationCenter(authorization: .authorized)
         let host = makeHost()
@@ -1678,6 +1736,10 @@ private actor ControlledIOSNotificationCenter: PingScopeIOSNotificationSchedulin
 
     func attemptedRequestTitlesSnapshot() -> [String] {
         attemptedRequestTitles
+    }
+
+    func setAuthorization(_ value: PingScopeIOSNotificationAuthorization) {
+        authorization = value
     }
 
     func setFailSchedules(_ value: Bool) {

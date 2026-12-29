@@ -59,7 +59,7 @@ struct SettingsRootView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This replaces your hosts and notification rules with the defaults. With iCloud Sync on, host deletions also sync to your other devices.")
+            Text("This deletes all monitoring history on this Mac and resets your hosts and notification rules. History already in iCloud stays there. With iCloud Sync on, host deletions also sync to your other devices.")
         }
         .confirmationDialog(
             "Delete Host?",

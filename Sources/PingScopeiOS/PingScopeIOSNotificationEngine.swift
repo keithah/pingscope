@@ -125,9 +125,13 @@ public actor PingScopeIOSNotificationEngine {
     private var hostByID: [UUID: HostConfig]
     private var includesAllHosts: Bool
     private var latestResultByHostID: [UUID: PingResult] = [:]
-    // A prompt or settings timeout can outlast an outage. Consume this
-    // transition only on the next measurement if the host is still down.
-    private var downWhileAwaitingConsent = Set<UUID>()
+    // Recheck an outage after consent. Keep it until a confirmed delivery
+    // or recovery and isolate late replies from any later outage.
+    private struct DeferredOutage: Sendable {
+        let id = UUID()
+        var attempt: PendingDelivery?
+    }
+    private var deferredOutages: [UUID: DeferredOutage] = [:]
     private var cachedAuthorization: PingScopeIOSNotificationAuthorization?
     private let monotonicNow: @Sendable () -> ContinuousClock.Instant
     private var retryAuthorizationAt: ContinuousClock.Instant?
@@ -141,12 +145,12 @@ public actor PingScopeIOSNotificationEngine {
     private var pendingScheduleKeys: Set<PendingScheduleKey> = []
     private enum NetworkAlert: Hashable, Sendable { case change, internetLoss }
 
-    private struct PendingNetworkAlert: Sendable {
+    private struct PendingDelivery: Sendable {
         let id = UUID()
         var timedOutAt: ContinuousClock.Instant?
     }
 
-    private var pendingNetworkAlerts: [NetworkAlert: PendingNetworkAlert] = [:]
+    private var pendingNetworkAlerts: [NetworkAlert: PendingDelivery] = [:]
 
     public init(
         center: any PingScopeIOSNotificationScheduling,
@@ -197,7 +201,7 @@ public actor PingScopeIOSNotificationEngine {
         // the same schedule as a timed-out read. Never override a denial.
         let pendingConfirmation = status.needsConsentCheck && cachedAuthorization?.permitsScheduling == true
         let authorization = pendingConfirmation ? (cachedAuthorization ?? status) : status
-        if authorization == .denied { downWhileAwaitingConsent.removeAll() }
+        if authorization == .denied { deferredOutages.removeAll() }
         cachedAuthorization = authorization
         retryAuthorizationAt = status == .unknown || pendingConfirmation
             ? monotonicNow().advanced(by: .seconds(30)) : nil
@@ -209,18 +213,18 @@ public actor PingScopeIOSNotificationEngine {
         let activeHostIDs = Set(sanitizedHosts.map(\.id))
         // Editing a different host can leave this controller running. Keep its
         // pending transition only for the same, still-alertable endpoint.
-        downWhileAwaitingConsent.formIntersection(sanitizedHosts.compactMap { host in
-            guard let previous = hostByID[host.id], host.isEnabled, host.hasSupportedMethod,
-                  host.notifications != .muted, previous.address == host.address,
-                  previous.method == host.method, previous.port == host.port else { return nil }
-            return host.id
-        })
+        let updatedHosts = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
+        deferredOutages = deferredOutages.filter { id, _ in
+            guard let previous = hostByID[id], let host = updatedHosts[id] else { return false }
+            return host.isEnabled && host.hasSupportedMethod && host.notifications != .muted
+                && previous.address == host.address && previous.method == host.method && previous.port == host.port
+        }
         let previousLifetimes = hostLifetimeByID
         hostLifetimeByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map {
             ($0.id, previousLifetimes[$0.id] ?? UUID())
         })
         self.hosts = sanitizedHosts
-        self.hostByID = Dictionary(uniqueKeysWithValues: sanitizedHosts.map { ($0.id, $0) })
+        self.hostByID = updatedHosts
         self.includesAllHosts = includesAllHosts
         // Each controller resets its live health at session/scope reconfiguration;
         // stale results must not make the first new failure look like an
@@ -231,7 +235,7 @@ public actor PingScopeIOSNotificationEngine {
 
     public func update(rules: NotificationRuleSet) {
         if !rules.isEnabled || !rules.alertTypes.contains(.hostDown) {
-            downWhileAwaitingConsent.removeAll()
+            deferredOutages.removeAll()
         }
         decisionEngine.rules = rules
     }
@@ -248,21 +252,22 @@ public actor PingScopeIOSNotificationEngine {
               host.notifications != .muted,
               let hostLifetime = hostLifetimeByID[result.hostID] else { return }
 
+        let deferredID = deferredOutages[result.hostID]?.id
         if currentStatus != .down {
-            downWhileAwaitingConsent.remove(result.hostID)
+            deferredOutages[result.hostID] = nil
         }
         guard authorized else {
             if cachedAuthorization?.needsConsentCheck == true, currentStatus == .down, previousStatus != .down,
                decisionEngine.rules.isEnabled, decisionEngine.rules.alertTypes.contains(.hostDown) {
-                downWhileAwaitingConsent.insert(result.hostID)
+                if deferredID == nil { deferredOutages[result.hostID] = DeferredOutage() }
             }
             return
         }
-        let pendingDown = downWhileAwaitingConsent.remove(result.hostID) != nil
         latestResultByHostID[result.hostID] = result
         let transitionCandidate = decisionEngine.transitionAlertCandidate(
             result: result,
-            previousStatus: pendingDown ? .healthy : previousStatus,
+            // No recovery for an outage that was never announced.
+            previousStatus: deferredID != nil ? .healthy : previousStatus,
             currentStatus: currentStatus
         )
 
@@ -270,6 +275,9 @@ public actor PingScopeIOSNotificationEngine {
         // threshold while the first request is suspended and may still fail.
         if let internetLoss = internetLossDecision(at: result.timestamp),
            await scheduleNetworkAlert(internetLoss, type: .internetLoss) {
+            if let deferredID, deferredOutages[result.hostID]?.id == deferredID {
+                deferredOutages[result.hostID] = nil
+            }
             return
         }
 
@@ -292,6 +300,10 @@ public actor PingScopeIOSNotificationEngine {
                   decisionEngine.canDeliver(transitionCandidate) else {
                 return
             }
+            if let deferredID, transitionCandidate.type == .hostDown {
+                await scheduleDeferredOutage(transitionCandidate, outageID: deferredID)
+                return
+            }
             let pendingKey = PendingScheduleKey(
                 hostLifetime: hostLifetime,
                 type: transitionCandidate.type,
@@ -312,6 +324,38 @@ public actor PingScopeIOSNotificationEngine {
         }
     }
 
+    private func scheduleDeferredOutage(
+        _ candidate: AlertDecisionEngine.TransitionAlertCandidate,
+        outageID: UUID
+    ) async {
+        let hostID = candidate.hostID
+        guard let outage = deferredOutages[hostID], outage.id == outageID,
+              canAttemptDelivery(after: outage.attempt) else { return }
+        let attempt = PendingDelivery()
+        deferredOutages[hostID]?.attempt = attempt
+        await schedule(candidate.decision) { [weak self] accepted in
+            await self?.finishDeferredOutage(candidate, attemptID: attempt.id, delivered: accepted)
+        }
+        if deferredOutages[hostID]?.attempt?.id == attempt.id {
+            deferredOutages[hostID]?.attempt?.timedOutAt = monotonicNow()
+        }
+    }
+
+    private func finishDeferredOutage(
+        _ candidate: AlertDecisionEngine.TransitionAlertCandidate,
+        attemptID: UUID,
+        delivered: Bool
+    ) {
+        let hostID = candidate.hostID
+        guard deferredOutages[hostID]?.attempt?.id == attemptID else { return }
+        if delivered {
+            deferredOutages[hostID] = nil
+            decisionEngine.commit(candidate)
+        } else {
+            deferredOutages[hostID]?.attempt = nil
+        }
+    }
+
     public func evaluateNetworkChange(
         previousGateway: String?,
         currentGateway: String?,
@@ -324,15 +368,18 @@ public actor PingScopeIOSNotificationEngine {
         _ = await scheduleNetworkAlert(decision, type: .change)
     }
 
-    private func scheduleNetworkAlert(_ decision: AlertDecision, type: NetworkAlert) async -> Bool {
-        // A timed-out add can still succeed. Suppress only the same alert
-        // until a reply or one cooldown interval, then permit a new owner.
+    // A timed-out add can still succeed. Suppress only the same alert
+    // until a reply or one cooldown interval, then permit a new owner.
+    private func canAttemptDelivery(after pending: PendingDelivery?) -> Bool {
         guard !Task.isCancelled else { return false }
-        if let pending = pendingNetworkAlerts[type] {
-            guard let timeout = pending.timedOutAt,
-                  timeout.duration(to: monotonicNow()) >= decisionEngine.rules.cooldown else { return false }
-        }
-        let pending = PendingNetworkAlert()
+        guard let pending else { return true }
+        guard let timeout = pending.timedOutAt else { return false }
+        return timeout.duration(to: monotonicNow()) >= decisionEngine.rules.cooldown
+    }
+
+    private func scheduleNetworkAlert(_ decision: AlertDecision, type: NetworkAlert) async -> Bool {
+        guard canAttemptDelivery(after: pendingNetworkAlerts[type]) else { return false }
+        let pending = PendingDelivery()
         pendingNetworkAlerts[type] = pending
         let delivered = await schedule(decision) { [weak self] accepted in
             await self?.finishNetworkAlert(type, id: pending.id, delivered: accepted)
