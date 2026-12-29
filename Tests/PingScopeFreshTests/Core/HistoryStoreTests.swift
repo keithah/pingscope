@@ -1528,6 +1528,18 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(decoded.droppedCount, 0)
     }
 
+    func testHistoryExporterHandlesLatencyOutsideIntegerMillisecondRange() {
+        let host = HostConfig.defaultInternet
+        for seconds in [Int64.min, Int64.max] {
+            let sample = PingResult.success(hostID: host.id, latency: .seconds(seconds))
+            let csv = HistoryExporter.csv(samples: [sample], host: host)
+            let text = HistoryExporter.text(samples: [sample], host: host)
+            let expected = String(format: "%.0f", Double(seconds) * 1_000)
+            XCTAssertTrue(csv.contains(",OK,\(expected),"))
+            XCTAssertTrue(text.contains("  \(expected)ms  OK"))
+        }
+    }
+
     func testHistoryExporterFormatsCSVJSONAndText() throws {
         let host = HostConfig(displayName: "Comma, Host", address: "example.com")
         let samples = [

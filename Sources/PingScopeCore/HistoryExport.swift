@@ -139,11 +139,18 @@ public enum HistoryExporter {
         ]
     }
 
+    private static func latencyText(_ duration: Duration) -> String {
+        let milliseconds = duration.milliseconds.rounded()
+        if let value = Int(exactly: milliseconds) { return String(value) }
+        // Direct exports can receive durations outside the database's bounded range.
+        return String(format: "%.0f", milliseconds)
+    }
+
     private static func textSampleLine(for sample: PingResult) -> String {
         let timestamp = ExportTimestampFormatterCache.string(from: sample.timestamp)
         let starlinkSuffix = sample.metadata.starlink.map { "  \(textEscapedSingleLine($0.noteSummary))" } ?? ""
         if let latency = sample.latency {
-            return "\(timestamp)  \(Int(latency.milliseconds.rounded()))ms  OK\(starlinkSuffix)"
+            return "\(timestamp)  \(latencyText(latency))ms  OK\(starlinkSuffix)"
         }
         return "\(timestamp)  \(sample.failureReason?.userMessage ?? "Failed")  Failed\(starlinkSuffix)"
     }
@@ -211,7 +218,7 @@ public enum HistoryExporter {
         columns.append(sample.preservedForeignMethodRawValue ?? sample.method.rawValue.uppercased())
         columns.append(sample.port.map(String.init) ?? "")
         columns.append(sample.isSuccess ? "OK" : "Failed")
-        columns.append(sample.latency.map { String(Int($0.milliseconds.rounded())) } ?? "")
+        columns.append(sample.latency.map(latencyText) ?? "")
         // CSV is a user-facing export read by people, not decoded by older
         // PingScope builds; preserve the specific failure case (including a
         // newer peer's unknown raw string) here. JSON and SQLite also keep the
