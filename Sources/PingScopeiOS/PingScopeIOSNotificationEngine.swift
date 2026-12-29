@@ -13,6 +13,10 @@ public enum PingScopeIOSNotificationAuthorization: Equatable, Sendable {
         self == .authorized || self == .provisional
     }
 
+    public var needsConsentCheck: Bool {
+        self == .notDetermined || self == .unknown
+    }
+
     /// Reading notification settings runs before monitoring can start. If the
     /// system never calls back, leave alerts disabled until the next refresh.
     public static func lookup(
@@ -153,15 +157,15 @@ public actor PingScopeIOSNotificationEngine {
 
     @discardableResult
     public func requestAuthorizationIfNeeded() async -> Bool {
-        switch await refreshAuthorization() {
-        case .authorized, .provisional:
-            return true
-        case .notDetermined:
-            _ = await center.requestAuthorization()
-            return await refreshAuthorization().permitsScheduling
-        case .denied, .unknown:
-            return false
-        }
+        await requestAuthorizationStatusIfNeeded().permitsScheduling
+    }
+
+    /// Recheck before prompting. A timeout alone never authorizes a prompt.
+    public func requestAuthorizationStatusIfNeeded() async -> PingScopeIOSNotificationAuthorization {
+        let status = await refreshAuthorization()
+        guard status == .notDetermined, !Task.isCancelled else { return status }
+        _ = await center.requestAuthorization()
+        return await refreshAuthorization()
     }
 
     @discardableResult

@@ -148,6 +148,24 @@ final class IOSNotificationEngineTests: XCTestCase {
         XCTAssertEqual(authorizedStatusCallCount, 1)
     }
 
+    func testConsentRecheckAfterTimeoutOnlyPromptsForConfirmedUndecidedStatus() async {
+        for next in [PingScopeIOSNotificationAuthorization.notDetermined, .unknown, .denied, .authorized, .provisional] {
+            let center = RecordingIOSNotificationCenter(authorization: .unknown, requestAuthorizationResult: true)
+            let engine = PingScopeIOSNotificationEngine(center: center)
+            let initial = await engine.refreshAuthorization()
+            XCTAssertTrue(initial.needsConsentCheck)
+            await center.setAuthorization(next)
+            let resolved = await engine.requestAuthorizationStatusIfNeeded()
+            let prompts = await center.authorizationRequestCount()
+            let lookups = await center.authorizationStatusCallCount()
+            let prompted = next == .notDetermined
+            XCTAssertEqual(prompts, prompted ? 1 : 0)
+            XCTAssertEqual(lookups, prompted ? 3 : 2)
+            XCTAssertEqual(resolved, prompted ? .authorized : next)
+            XCTAssertEqual(resolved.needsConsentCheck, resolved == .unknown)
+        }
+    }
+
     func testHighLatencyUsesCoreConsecutiveSampleRule() async {
         let center = RecordingIOSNotificationCenter(authorization: .authorized)
         let host = makeHost()
