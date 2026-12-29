@@ -106,6 +106,11 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
         public var failureReason: String?
         public var latestResultAt: Date?
 
+        public var showsFailureRing: Bool {
+            status == "down" || (latencyMilliseconds == nil &&
+                (failureReason != nil || consecutiveFailureCount > 0 || latestResultAt != nil))
+        }
+
         private enum CodingKeys: String, CodingKey {
             case hostID, status, latencyMilliseconds, consecutiveFailureCount, failureReason, latestResultAt
         }

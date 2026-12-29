@@ -267,6 +267,19 @@ final class SharedHostStoreTests: XCTestCase {
         XCTAssertNil(defaults.string(forKey: SharedHostStoreKeys.iOSSelectedHostID))
     }
 
+    func testDeletedHostRevisionsAreBoundedAndReaddedIDsGetNewRevisions() throws {
+        try withDefaults { defaults in
+            let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)
+            let hosts = (0..<16).map { _ in HostConfig(id: UUID(), displayName: "Host", address: "test.example") }
+            try store.save(SharedHostStoreState(hosts: hosts))
+            let original = store.hostRevision(hosts[0].id)
+            try store.save(SharedHostStoreState(hosts: []))
+            XCTAssertTrue(hosts.allSatisfy { store.hostRevision($0.id) == 0 })
+            try store.save(SharedHostStoreState(hosts: [hosts[0]]))
+            XCTAssertGreaterThan(store.hostRevision(hosts[0].id), original)
+        }
+    }
+
     func testSharedStoreRevisionsTrackPerHostChangesAndConditionalRevisionSave() throws {
         try withDefaults { defaults in
             let store = UserDefaultsSharedHostStore(defaults: defaults, legacyPlatform: .macOS)

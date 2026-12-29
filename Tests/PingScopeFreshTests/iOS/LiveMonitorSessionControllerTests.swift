@@ -2274,6 +2274,33 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
         )
     }
 
+    func testLocationRefreshOrTransientErrorBoundsTheRetainedFixUntilDelivery() throws {
+        let store = PingScopeIOSHistoryLocationSnapshotStore()
+        let start = Date().addingTimeInterval(-240)
+        store.updateTagging(enabled: true, authorized: true)
+        store.markLocationUpdatesSessionStarted(start)
+        let first = PingScopeIOSHistoryLocationFixCandidate(latitude: 10, longitude: 20, timestamp: start)
+        XCTAssertTrue(store.acceptLocationCandidates([first], sessionStartedAt: start))
+        let enrich = store.makeHistorySampleEnricher()
+        let recent = PingResult.success(hostID: UUID(), latency: .milliseconds(1), timestamp: start.addingTimeInterval(255))
+        let late = PingResult.success(hostID: UUID(), latency: .milliseconds(1), timestamp: start.addingTimeInterval(301))
+
+        XCTAssertTrue(store.recordLocationFailure(ifRevision: store.currentFixUpdateRevision(), transient: true))
+        store.updateLocationUpdatesActive(true)
+        XCTAssertNotNil(enrich(recent).location)
+        XCTAssertNil(enrich(late).location)
+        let refresh = start.addingTimeInterval(240)
+        store.markLocationUpdatesSessionStarted(refresh)
+        store.updateLocationUpdatesActive(true)
+        XCTAssertNil(enrich(late).location)
+        let fresh = PingScopeIOSHistoryLocationFixCandidate(latitude: 11, longitude: 21, timestamp: refresh)
+        XCTAssertTrue(store.acceptLocationCandidates([fresh], sessionStartedAt: refresh))
+        XCTAssertTrue(store.snapshot().areLocationUpdatesActive)
+        XCTAssertEqual(enrich(late).location?.latitude, 11)
+        XCTAssertTrue(store.recordLocationFailure(ifRevision: store.currentFixUpdateRevision(), transient: false))
+        XCTAssertNil(store.snapshot().fix)
+    }
+
     func testLocationFixCanRecoverAfterClockRollbackWithinSameSession() {
         let store = PingScopeIOSHistoryLocationSnapshotStore()
         let now = Date()

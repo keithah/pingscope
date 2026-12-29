@@ -47,6 +47,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     private var fixUpdateRevision: UInt64 = 0
     private var updatesSessionStartedAt: Date?
     private var fixCutoff: Date?
+    private var awaitingFreshFix = false
 
     public init(snapshot: PingScopeIOSHistoryLocationSnapshot = .init()) {
         value = snapshot
@@ -65,6 +66,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
             networkRevision &+= 1
             fixUpdateRevision &+= 1
             value = snapshot
+            awaitingFreshFix = false
         }
     }
 
@@ -90,18 +92,30 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
     /// A later callback may have delivered a good fix before the error
     /// reached the main actor. Check and clear under the same lock.
     public func clearFix(ifRevision revision: UInt64) -> Bool {
+        recordLocationFailure(ifRevision: revision, transient: false)
+    }
+
+    /// A transient loss of signal can keep a recent fix until it ages out.
+    /// Requiring a fresh delivery prevents a policy refresh from making
+    /// that old coordinate valid indefinitely.
+    @discardableResult
+    public func recordLocationFailure(ifRevision revision: UInt64, transient: Bool) -> Bool {
         lock.withLock {
             guard fixUpdateRevision == revision else { return false }
             fixUpdateRevision &+= 1
-            value.fix = nil
-            value.fixTimestamp = nil
+            awaitingFreshFix = true
+            value.areLocationUpdatesActive = false
+            if !transient || value.fixTimestamp == nil {
+                value.fix = nil
+                value.fixTimestamp = nil
+            }
             return true
         }
     }
 
     public func updateLocationUpdatesActive(_ active: Bool) {
         lock.withLock {
-            value.areLocationUpdatesActive = active
+            value.areLocationUpdatesActive = active && !awaitingFreshFix
         }
     }
 
@@ -118,6 +132,8 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
         lock.withLock {
             updatesSessionStartedAt = date
             fixCutoff = date
+            awaitingFreshFix = true
+            value.areLocationUpdatesActive = false
         }
     }
 
@@ -125,6 +141,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
         lock.withLock {
             updatesSessionStartedAt = nil
             fixCutoff = nil
+            awaitingFreshFix = false
             fixUpdateRevision &+= 1
             value.fix = nil
             value.fixTimestamp = nil
@@ -158,6 +175,7 @@ public final class PingScopeIOSHistoryLocationSnapshotStore: @unchecked Sendable
             fixUpdateRevision &+= 1
             value.fix = resolved.fix
             value.fixTimestamp = resolved.timestamp
+            awaitingFreshFix = false
             value.areLocationUpdatesActive = true
             return true
         }

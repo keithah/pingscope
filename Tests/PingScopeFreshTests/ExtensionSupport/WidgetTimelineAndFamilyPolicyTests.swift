@@ -3,6 +3,34 @@ import XCTest
 @testable import PingScopeExtensionSupport
 
 final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
+    func testSmallWidgetDistinguishesAnIdleHostFromFailedProbes() {
+        var health = WidgetSnapshotData.HostHealth(
+            hostID: UUID(), status: "noData", latencyMilliseconds: nil,
+            consecutiveFailureCount: 0, failureReason: nil, latestResultAt: nil
+        )
+        XCTAssertFalse(health.showsFailureRing)
+        health.failureReason = "timeout"
+        XCTAssertTrue(health.showsFailureRing)
+        health.failureReason = nil
+        health.status = "down"
+        XCTAssertTrue(health.showsFailureRing)
+        health.status = "healthy"
+        health.latencyMilliseconds = 23
+        XCTAssertFalse(health.showsFailureRing)
+    }
+
+    func testCoreAndExtensionAgreeOnClockSkewAndExpiration() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        var snapshot = WidgetSnapshot.empty
+        for offset in [-3601, -3600, -3599, 0, 60, 61] {
+            snapshot.generatedAt = now.addingTimeInterval(TimeInterval(offset))
+            XCTAssertEqual(
+                snapshot.isStale(at: now),
+                WidgetContentFreshness.isStale(contentGeneratedAt: snapshot.generatedAt, at: now)
+            )
+        }
+    }
+
     func testControlSnapshotFreshnessRejectsFutureAndStaleTimestamps() {
         let now = Date(timeIntervalSince1970: 1_000)
 

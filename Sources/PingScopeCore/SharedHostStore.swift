@@ -381,13 +381,16 @@ public final class UserDefaultsSharedHostStore: SharedHostStoring, @unchecked Se
             uniqueKeysWithValues: HostConfig.sanitizedHosts(previousState?.hosts ?? []).map { ($0.id, $0) }
         )
         let rawRevisions = defaults.dictionary(forKey: Self.hostRevisionsDefaultsKey) ?? [:]
-        var hostRevisions = rawRevisions.compactMapValues { value in
-            (value as? NSNumber)?.intValue ?? (value as? Int)
-        }
-        let nextByID = Dictionary(uniqueKeysWithValues: state.hosts.map { ($0.id, $0) })
-        for id in Set(previousByID.keys).union(nextByID.keys) where previousByID[id] != nextByID[id] {
-            let key = id.uuidString
-            hostRevisions[key] = (hostRevisions[key] ?? 0) &+ 1
+        // Keep only live IDs. A newly added ID starts at the store revision
+        // so a delete and re-add cannot reuse an earlier confirmation token.
+        var hostRevisions: [String: Int] = [:]
+        for host in state.hosts {
+            let key = host.id.uuidString
+            if let previous = previousByID[host.id], let revision = rawRevisions[key] as? NSNumber {
+                hostRevisions[key] = previous == host ? revision.intValue : revision.intValue &+ 1
+            } else {
+                hostRevisions[key] = nextRevision
+            }
         }
         defaults.set(hostRevisions, forKey: Self.hostRevisionsDefaultsKey)
     }

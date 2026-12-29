@@ -17,7 +17,9 @@ Separates Xcode infrastructure from Swift Package Manager source code, enabling 
 
 - **PingScope-DeveloperID.entitlements** (created in Plan 02)
   - Sandbox disabled (`com.apple.security.app-sandbox=false`)
-  - Hardened runtime only
+  - Hardened runtime with application and team identifiers
+  - Production CloudKit container and push notification environment
+  - Shared app group and network client access
   - Enables ICMP raw socket access
   - Used by Developer ID build scheme
 

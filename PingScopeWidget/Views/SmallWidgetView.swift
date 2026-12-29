@@ -58,11 +58,11 @@ struct SmallWidgetView: View {
            let host = snapshot.primaryHost {
             let health = snapshot.primaryHealth
             let latency = health?.latencyMilliseconds
-            let isFailure = health?.status == "down" || latency == nil
+            let isFailure = health?.showsFailureRing ?? false
             return SmallWidgetRingPresentation(
                 hostName: host.displayName,
                 latency: isFailure ? nil : latency,
-                failureText: health?.failureReason ?? "--",
+                failureText: isFailure ? (health?.failureReason ?? "--") : "Idle",
                 color: isFailure ? .red : WidgetStatusStyle.color(for: health),
                 progress: isFailure ? 1 : WidgetStatusStyle.ringProgress(forLatency: latency),
                 isFailure: isFailure
@@ -85,10 +85,10 @@ struct SmallWidgetView: View {
         return SmallWidgetRingPresentation(
             hostName: "PingScope",
             latency: nil,
-            failureText: "--",
-            color: .red,
-            progress: 1,
-            isFailure: true
+            failureText: "Idle",
+            color: .gray,
+            progress: 0,
+            isFailure: false
         )
     }
 }

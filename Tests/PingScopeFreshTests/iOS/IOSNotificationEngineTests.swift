@@ -36,7 +36,7 @@ final class IOSNotificationEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             PingScopeIOSNotificationRequest(decision: .internetLoss, hosts: hosts),
-            .init(title: "Internet connection lost", body: "All measurable enabled hosts are currently failing.")
+            .init(title: "Internet connection lost", body: "Failed probes reached your internet-loss threshold.")
         )
     }
 

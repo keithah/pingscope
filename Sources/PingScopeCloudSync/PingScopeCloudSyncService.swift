@@ -1233,6 +1233,8 @@ public actor PingScopeCloudSyncService {
     private var zoneReplayTask: Task<Void, Never>?
     private var hostReplayPending = false
     private var hostReplayRetryTask: Task<Void, Never>?
+    private var hostReplayFailures = 0
+    private var hostReplayServerDeadline: ContinuousClock.Instant?
     private var pendingHostReconciliations: [UUID: PendingHostReconciliation] = [:]
     private let sleep: @Sendable (Duration) async throws -> Void
     private let beforeDisableCoordinatorTeardown: @Sendable () async -> Void
@@ -1463,8 +1465,7 @@ public actor PingScopeCloudSyncService {
     private func cancelHostReplay() {
         zoneReplayTask?.cancel()
         zoneReplayTask = nil
-        hostReplayRetryTask?.cancel()
-        hostReplayRetryTask = nil
+        resetHostReplayRetry()
     }
 
     private func suspendSampleDrainForAccountChange() {
@@ -1494,6 +1495,7 @@ public actor PingScopeCloudSyncService {
     private func handleZoneDeletion() async {
         // Recreated zones are empty even when the same account remains signed in.
         zoneDeletionGeneration &+= 1
+        resetHostReplayRetry()
         hostReplayPending = true
         await versions.clearConfirmedAccount()
         guard requestedSyncEnabled, isSyncEnabled else { return }
@@ -1576,11 +1578,12 @@ public actor PingScopeCloudSyncService {
             for: hosts, modifiedAt: modifiedAt, orderToken: snapshotOrder.value, recordObserved: false
         ).versions
         guard !candidates.isEmpty else { return true }
-        return await uploadHostVersions(candidates, lifecycle: transition) { [versions] in
+        let result = await uploadHostVersions(candidates, lifecycle: transition) { [versions] in
             await versions.changedVersions(
                 for: candidates.map(\.config), modifiedAt: modifiedAt, snapshotOrder: snapshotOrder
             )
         }
+        return result.confirmed
     }
 
     /// Use the coordinator's single upload queue for initial publication,
@@ -1590,34 +1593,40 @@ public actor PingScopeCloudSyncService {
         _ candidates: [CloudSyncHostVersion],
         lifecycle: UInt,
         prepare: (@Sendable () async throws -> [CloudSyncHostVersion])? = nil
-    ) async -> Bool {
-        guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return false }
-        guard !candidates.isEmpty || prepare != nil else { return true }
+    ) async -> (confirmed: Bool, retryAfter: Duration?) {
+        guard isCurrentLifecycle(lifecycle), requestedSyncEnabled, !Task.isCancelled else { return (false, nil) }
+        guard !candidates.isEmpty || prepare != nil else { return (true, nil) }
         let zone = zoneDeletionGeneration
-        let confirmation = try? await coordinator.uploadWithConfirmation(
-            samples: [],
-            hosts: candidates,
-            afterHostConfirmation: { [weak self] confirmed, _ in
-                await self?.recordConfirmedHostUpload(confirmed, lifecycle: lifecycle, zone: zone)
-            },
-            hostVersionsValidator: { [weak self] versions in
-                guard let self, await self.canUploadHosts(lifecycle: lifecycle, zone: zone) else { return [] }
-                let planned: [CloudSyncHostVersion]
-                if let prepare {
-                    planned = try await prepare()
-                } else {
-                    planned = versions
+        let confirmation: CloudSyncUploadConfirmation?
+        do {
+            confirmation = try await coordinator.uploadWithConfirmation(
+                samples: [],
+                hosts: candidates,
+                afterHostConfirmation: { [weak self] confirmed, _ in
+                    await self?.recordConfirmedHostUpload(confirmed, lifecycle: lifecycle, zone: zone)
+                },
+                hostVersionsValidator: { [weak self] versions in
+                    guard let self, await self.canUploadHosts(lifecycle: lifecycle, zone: zone) else { return [] }
+                    let planned: [CloudSyncHostVersion]
+                    if let prepare {
+                        planned = try await prepare()
+                    } else {
+                        planned = versions
+                    }
+                    let current = await self.versions.filterStillCurrent(planned)
+                    guard await self.canUploadHosts(lifecycle: lifecycle, zone: zone) else { return [] }
+                    return current
                 }
-                let current = await self.versions.filterStillCurrent(planned)
-                guard await self.canUploadHosts(lifecycle: lifecycle, zone: zone) else { return [] }
-                return current
-            }
-        )
-        guard let confirmation, canUploadHosts(lifecycle: lifecycle, zone: zone) else { return false }
+            )
+        } catch {
+            return (false, (error as? CKError).flatMap(Self.serverRetryDelay))
+        }
+        guard let confirmation, canUploadHosts(lifecycle: lifecycle, zone: zone) else { return (false, nil) }
         // Callback delivery may itself enqueue work. Release the upload queue
         // first, so a client awaiting another upload cannot deadlock this one.
         await reconcileConfirmedHosts(lifecycle: lifecycle)
-        return confirmation.allRecordsConfirmed
+        let retryAfter = confirmation.failedRecordSaveErrors.values.compactMap(Self.serverRetryDelay).max()
+        return (confirmation.allRecordsConfirmed, retryAfter)
     }
 
     private func canUploadHosts(lifecycle: UInt, zone: UInt) -> Bool {
@@ -1641,7 +1650,7 @@ public actor PingScopeCloudSyncService {
         await reconcileConfirmedHosts(lifecycle: expectedLifecycle)
         // Read after startup fetch and again at admission. An unreadable store
         // is not evidence that an empty host list has been synchronized.
-        let confirmed = await uploadHostVersions([], lifecycle: expectedLifecycle) { [weak self] in
+        let result = await uploadHostVersions([], lifecycle: expectedLifecycle) { [weak self] in
             guard let self else { throw CancellationError() }
             return try await self.initialHostVersions(
                 skipUnchanged: skipUnchanged, accountIdentifier: accountIdentifier,
@@ -1649,13 +1658,12 @@ public actor PingScopeCloudSyncService {
             )
         }
         guard canUploadHosts(lifecycle: expectedLifecycle, zone: zone) else { return }
-        hostReplayPending = !confirmed
-        guard confirmed else {
-            scheduleHostReplayRetry()
+        hostReplayPending = !result.confirmed
+        guard result.confirmed else {
+            scheduleHostReplayRetry(serverDelay: result.retryAfter)
             return
         }
-        hostReplayRetryTask?.cancel()
-        hostReplayRetryTask = nil
+        resetHostReplayRetry()
         if let accountIdentifier { await versions.setConfirmedAccount(accountIdentifier) }
     }
 
@@ -1683,21 +1691,44 @@ public actor PingScopeCloudSyncService {
         throw CloudSyncHostSnapshotUnstableError()
     }
 
-    private func scheduleHostReplayRetry() {
-        guard requestedSyncEnabled, isSyncEnabled, hostReplayRetryTask == nil else { return }
+    private func resetHostReplayRetry() {
+        hostReplayRetryTask?.cancel()
+        hostReplayRetryTask = nil
+        hostReplayFailures = 0
+        hostReplayServerDeadline = nil
+    }
+
+    static func hostReplayDelay(previousFailures: Int, serverDelay: Duration?) -> Duration {
+        let exponent = min(max(previousFailures, 0), 6)
+        let localDelay = Duration.seconds(min(5 << exponent, 300))
+        return max(localDelay, serverDelay ?? .zero)
+    }
+
+    private func scheduleHostReplayRetry(serverDelay: Duration?) {
+        guard requestedSyncEnabled, isSyncEnabled else { return }
+        if let serverDelay {
+            let now = ContinuousClock.now
+            hostReplayServerDeadline = max(hostReplayServerDeadline ?? now, now.advanced(by: serverDelay))
+        }
+        let remaining = hostReplayServerDeadline.map { ContinuousClock.now.duration(to: $0) }
+        let delay = Self.hostReplayDelay(previousFailures: hostReplayFailures, serverDelay: remaining)
+        hostReplayFailures = min(hostReplayFailures + 1, 6)
+        hostReplayRetryTask?.cancel()
         hostReplayRetryTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            do { try await Task.sleep(for: delay) } catch { return }
             await self?.fireHostReplayRetry()
         }
     }
 
     private func fireHostReplayRetry() async {
+        guard !Task.isCancelled else { return }
         hostReplayRetryTask = nil
         await replayPendingHosts()
     }
 
     private func replayPendingHosts() async {
         guard requestedSyncEnabled, isSyncEnabled, hostReplayPending, !Task.isCancelled else { return }
+        if let deadline = hostReplayServerDeadline, ContinuousClock.now < deadline { return }
         let transition = lifecycleGeneration
         let accountIdentifier = await coordinator.accountIdentifier()
         guard isCurrentLifecycle(transition), requestedSyncEnabled, !Task.isCancelled else { return }

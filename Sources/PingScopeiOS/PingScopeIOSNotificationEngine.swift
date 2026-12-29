@@ -69,7 +69,7 @@ public struct PingScopeIOSNotificationRequest: Equatable, Sendable {
             body = "Gateway changed from \(previousGateway ?? "none") to \(currentGateway ?? "none")."
         case .internetLoss:
             title = "Internet connection lost"
-            body = "All measurable enabled hosts are currently failing."
+            body = "Failed probes reached your internet-loss threshold."
         case let .networkStatus(status):
             title = status.displayName
             body = "PingScope detected a network status change."

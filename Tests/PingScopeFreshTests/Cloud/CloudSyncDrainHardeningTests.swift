@@ -6,6 +6,21 @@ import PingScopeCore
 @testable import PingScopeCloudSync
 
 final class CloudSyncDrainHardeningTests: XCTestCase {
+    func testHostReplayBacksOffAndHonorsLongerCloudKitDelays() {
+        let schedule = (0...8).map {
+            PingScopeCloudSyncService.hostReplayDelay(previousFailures: $0, serverDelay: nil)
+        }
+        XCTAssertEqual(schedule, [5, 10, 20, 40, 80, 160, 300, 300, 300].map { Duration.seconds($0) })
+        XCTAssertEqual(
+            PingScopeCloudSyncService.hostReplayDelay(previousFailures: 3, serverDelay: .seconds(1)),
+            .seconds(40)
+        )
+        XCTAssertEqual(
+            PingScopeCloudSyncService.hostReplayDelay(previousFailures: 8, serverDelay: .seconds(900)),
+            .seconds(900)
+        )
+    }
+
     func testRemoteReceiptCannotRestoreHostDeletedAndConfirmedDuringApply() async throws {
         let receiptGate = ManualCloudSleeper()
         defer { receiptGate.cancelAll() }

@@ -158,18 +158,14 @@ extension PingScopeModel {
         if gatewayHost?.address == starlinkHost.address {
             return nil
         }
-        if let primary = snapshot.primaryHost, primary.id == starlinkHost.id {
-            // The dish itself is the explicitly chosen primary; merely
-            // re-detecting it must not demote it to an earlier-listed host.
-            return primary.id
+        // HostStore already resolved automatic takeovers. Selecting the
+        // current primary again would turn a fallback into a user choice.
+        if let primary = snapshot.primaryHost,
+           primary.id == starlinkHost.id || primary.method != .starlink {
+            return nil
         }
-        if let primary = snapshot.primaryHost, primary.method != .starlink {
-            // A local-only primary is left to HostStore's takeover rule, which
-            // keeps an explicit router once an internet host exists but lets the
-            // first internet path (this dish) replace a router-only primary.
-            return primary.measuresOnlyLocalNetwork ? nil : primary.id
-        }
-        return HostConfig.preferredPrimary(in: snapshot.hosts)?.id
+        let preferred = HostConfig.preferredPrimary(in: snapshot.hosts)?.id
+        return preferred == snapshot.primaryHost?.id ? nil : preferred
     }
 
     func removeStaleStarlinkHosts() {

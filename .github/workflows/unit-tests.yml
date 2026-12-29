@@ -32,9 +32,11 @@ jobs:
           xcodebuild -version
           swift --version
 
-      # The ~1,000 unit tests in Tests/PingScopeFreshTests were previously
-      # run by no CI job at all (ui-tests.yml runs only the XCUITest target;
-      # testflight.yml only archived), so regressions merged green until a
-      # manual local run caught them.
       - name: Run unit tests
         run: swift test
+
+      - name: Test cleanup and release validation scripts
+        run: |
+          bash scripts/test-defaults-snapshot.sh
+          bash scripts/test-widget-bundle-validation.sh
+          bash scripts/test-ios-live-activity-log-validation.sh

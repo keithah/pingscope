@@ -1389,6 +1389,22 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testStarlinkSyncLeavesAutomaticAndExplicitPrimaryOwnershipIntact() async throws {
+        let dish = HostConfig.defaultStarlinkDish
+        let internet = HostConfig.defaultInternet
+        for primary in [dish, internet] {
+            let snapshot = RuntimeSnapshot(
+                hosts: [internet, dish], primaryHostID: primary.id, healthByHost: [:], samplesByHost: [:]
+            )
+            XCTAssertNil(PingScopeModel.preferredPrimaryAfterStarlinkSync(dish, in: snapshot))
+        }
+        let gateway = DefaultGatewayDetector.gatewayHost(address: dish.address)
+        let snapshot = RuntimeSnapshot(
+            hosts: [gateway, dish], primaryHostID: gateway.id, healthByHost: [:], samplesByHost: [:]
+        )
+        XCTAssertNil(PingScopeModel.preferredPrimaryAfterStarlinkSync(dish, in: snapshot))
+    }
+
     func testStarlinkDetectionEnablesLocalNetworkForDetectedDish() {
         let oldAllowsLocalNetworkProbes = UserDefaults.standard.allowsLocalNetworkProbes
         defer {

@@ -304,18 +304,15 @@ private final class HistoryLocationController: NSObject, CLLocationManagerDelega
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         let message = error.localizedDescription
+        let transient = (error as? CLError)?.code == .locationUnknown
         let errorRevision = snapshotStore.currentFixUpdateRevision()
         Task { @MainActor [weak self] in
             guard let self else { return }
             // Compare delivery revisions, not CoreLocation measurement times:
             // a valid fix delivered after this error callback must survive it.
-            if self.snapshotStore.clearFix(ifRevision: errorRevision),
+            if self.snapshotStore.recordLocationFailure(ifRevision: errorRevision, transient: transient),
                self.isRunning, !self.restoreDistanceFilterAfterFreshFix {
-                // An acquisition error invalidates the delivered fix, but the
-                // distance filter still measures from the old location; rearm
-                // fresh-fix mode so a replacement can arrive while stationary.
-                self.manager.distanceFilter = kCLDistanceFilterNone
-                self.restoreDistanceFilterAfterFreshFix = true
+                self.prepareFreshFix()
             }
             self.onError?("Location keep alive error: \(message)")
         }

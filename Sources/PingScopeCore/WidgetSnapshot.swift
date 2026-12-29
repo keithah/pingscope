@@ -101,7 +101,9 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
 
     public func isStale(at date: Date) -> Bool {
         let age = date.timeIntervalSince(generatedAt)
-        return !(0..<(60 * 60)).contains(age)
+        // Match WidgetContentFreshness across the app and extension targets.
+        // Controls separately disallow any future timestamp before an action.
+        return !(-60..<(60 * 60)).contains(age)
     }
 
     public func hasSameContent(as other: WidgetSnapshot?) -> Bool {
