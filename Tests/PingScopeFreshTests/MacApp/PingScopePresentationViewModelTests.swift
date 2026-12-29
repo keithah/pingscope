@@ -1067,6 +1067,35 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         }
     }
 
+    func testManualGatewayDetectionKeepsUnsupportedMethodPortAndTierThroughSave() async throws {
+        for method in ["quic", nil] {
+            try await withDetectedHostFixture(isStarlink: false) { model, runtime, gateway in
+                var saved = gateway.preservingForeignRawValues(
+                    methodRawValue: method, tierRawValue: "mesh", notificationsRawValue: "digest"
+                )
+                saved.port = 1234
+                await runtime.upsertHost(saved)
+                model.liveDisplay.updateSnapshot(await runtime.currentSnapshot())
+                var detected = gateway
+                detected.address = "192.168.3.1"
+                detected.method = .udp
+                detected.port = 53
+                model.presentDetectedGatewayDraft(detected)
+                XCTAssertEqual(model.draftHost.preservedForeignMethodRawValue, method)
+                XCTAssertEqual(model.draftHost.preservedForeignTierRawValue, "mesh")
+                model.addDraftHost()
+                await model.waitForHostMutationCommits()
+                let committed = await runtime.currentSnapshot().hosts.first
+                XCTAssertEqual(committed?.id, saved.id)
+                XCTAssertEqual(committed?.address, detected.address)
+                XCTAssertEqual(committed?.preservedForeignMethodRawValue, method)
+                XCTAssertEqual(committed?.port, method == nil ? 53 : 1234)
+                XCTAssertEqual(committed?.preservedForeignTierRawValue, "mesh")
+                XCTAssertEqual(committed?.preservedForeignNotificationsRawValue, "digest")
+            }
+        }
+    }
+
     func testAutomaticGatewayPreservesFutureMethodPortAndTier() async throws {
         for method in ["quic", nil] {
             try await withDetectedHostFixture(isStarlink: false) { model, runtime, gateway in

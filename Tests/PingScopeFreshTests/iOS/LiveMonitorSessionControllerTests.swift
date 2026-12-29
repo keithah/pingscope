@@ -4,6 +4,53 @@ import PingScopeCore
 
 final class LiveMonitorSessionControllerTests: XCTestCase {
     @MainActor
+    func testPersistedDraftAndDetectedGatewayReserveAndUploadOnlyTheirTargets() async throws {
+        for scope in [PingScopeIOSHostScope.focused, .allHosts] {
+            let suite = "GatewaySaveTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let peer = HostConfig(displayName: "Other", address: "example.org")
+            let store = PingScopeIOSHostStore(defaults: defaults, defaultHosts: [peer])
+            let session = PingScopeIOSAppSessionModel(coordinator: PingScopeIOSMultiHostSessionCoordinator())
+            let queue = PingScopeIOSHostMutationQueue()
+            var reservations: [HostConfig] = []
+            var uploads: [HostConfig] = []
+            let sent = expectation(description: "one upload per persisted change")
+            sent.expectedFulfillmentCount = 3
+            func save(_ hosts: [HostConfig], target: UUID) -> [HostConfig] {
+                let persisted = store.save(hosts: hosts, selectedHostID: peer.id, hostScope: scope)
+                queue.enqueuePersistedEdit(id: target, in: persisted.hosts) { host in
+                    reservations.append(host)
+                } upload: { host in
+                    XCTAssertTrue(reservations.contains(host))
+                    uploads.append(host)
+                    sent.fulfill()
+                }
+                return persisted.hosts
+            }
+            var draft = PingScopeIOSHostDraft(host: peer)
+            draft.displayName = "Edited"
+            let edited = draft.finalizedHost
+            var saved = save([edited], target: edited.id)
+            var expected = [try XCTUnwrap(saved.first)]
+            for address in ["192.168.1.1", "192.168.2.1"] {
+                let result = session.gatewayHostUpdate(
+                    hosts: saved, selectedHostID: peer.id, detectedHost: .defaultGatewayHost(address: address),
+                    shouldCreateIfMissing: true, shouldSelect: false
+                )
+                let gateway = try XCTUnwrap(result.affectedHost)
+                saved = save(result.hosts, target: gateway.id)
+                expected.append(try XCTUnwrap(saved.first { $0.id == gateway.id }))
+            }
+            await fulfillment(of: [sent], timeout: 3)
+            XCTAssertEqual(reservations, expected)
+            XCTAssertEqual(uploads, expected)
+            XCTAssertEqual(expected.map(\.address), ["example.org", "192.168.1.1", "192.168.2.1"])
+            XCTAssertEqual(expected[1].id, expected[2].id)
+        }
+    }
+
+    @MainActor
     func testHostEditQueueUsesOnlyPersistedTargetDuringConcurrentGatewayChanges() async {
         let mutations = PingScopeIOSHostMutationQueue()
         let gate = IOSLifecycleGate()

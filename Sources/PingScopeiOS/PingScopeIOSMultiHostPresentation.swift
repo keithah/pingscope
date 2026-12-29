@@ -93,7 +93,7 @@ public struct PingScopeIOSHostRowSnapshot: Equatable, Sendable {
     ) {
         self.hostID = host.id
         self.displayName = host.displayName
-        self.endpointCaption = "\(host.method.displayName) \(host.address)"
+        self.endpointCaption = "\(host.methodDisplayName) \(host.address)"
         self.status = health?.status ?? .noData
         if isCached {
             self.latestLatencyMilliseconds = samples

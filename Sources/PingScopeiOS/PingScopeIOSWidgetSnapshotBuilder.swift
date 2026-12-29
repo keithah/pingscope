@@ -72,8 +72,8 @@ public enum PingScopeIOSWidgetSnapshotBuilder {
                   matchingSamples.count == row.samples.count,
                   // Focused cached rows display saved metadata, while their
                   // samples must all prove the effective probe endpoint.
-                  row.endpointCaption == "\(host.method.displayName) \(host.address)"
-                    || row.endpointCaption == "\(savedHost.method.displayName) \(savedHost.address)" else { continue }
+                  row.endpointCaption == "\(host.methodDisplayName) \(host.address)"
+                    || row.endpointCaption == "\(savedHost.methodDisplayName) \(savedHost.address)" else { continue }
             if cachedRowsByHostID[row.hostID] == nil { cachedRowsByHostID[row.hostID] = row }
         }
         let primaryHostID = rememberedPrimaryHostID.flatMap { candidate in

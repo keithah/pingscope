@@ -627,7 +627,12 @@ public actor PingScopeCloudSyncService {
         return drained
     }
 
+    private struct SampleValidationReadError: Error {
+        let code: Int
+    }
+
     private enum SampleUploadResult {
+        case validationReadFailed(Int)
         case confirmation(CloudSyncUploadConfirmation)
         case failure(CKError?)
     }
@@ -638,13 +643,21 @@ public actor PingScopeCloudSyncService {
                 samples: samples,
                 hosts: [],
                 samplesValidator: { [historyStore] candidates in
-                    let liveIDs = try await historyStore.unsyncedSampleIDs(matching: candidates.map(\.id))
-                    return candidates.filter { liveIDs.contains($0.id) }
+                    do {
+                        let liveIDs = try await historyStore.unsyncedSampleIDs(matching: candidates.map(\.id))
+                        return candidates.filter { liveIDs.contains($0.id) }
+                    } catch {
+                        // Keep a failed read distinct from an invalidated
+                        // lifecycle or a permanent server-side rejection.
+                        throw SampleValidationReadError(code: (error as NSError).code)
+                    }
                 }
             ) else {
                 return .failure(nil)
             }
             return .confirmation(confirmation)
+        } catch let error as SampleValidationReadError {
+            return .validationReadFailed(error.code)
         } catch let error as CKError {
             return .failure(error)
         } catch {
@@ -1016,6 +1029,9 @@ public actor PingScopeCloudSyncService {
             guard isCurrentDrain(generation) else { break }
             var continueAfterSkippedDeferred = false
             switch upload {
+            case let .validationReadFailed(code):
+                DebugLog.write("cloud sample validation read failed code=\(code), retrying")
+                scheduledRetryDelay = max(scheduledRetryDelay ?? .zero, localSampleRetryDelay)
             case let .failure(error):
                 if let error, isRetryableSampleSaveError(error) {
                     scheduledRetryDelay = retryDelay(for: error)

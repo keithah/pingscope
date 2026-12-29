@@ -116,7 +116,8 @@ struct StatusPopoverView: View {
         if presentation.popoverShowsAllHosts {
             return ""
         }
-        return "\(presentation.primaryHost?.method.displayName ?? "TCP") \(presentation.primaryHost?.address ?? "")"
+        guard let host = presentation.primaryHost else { return "" }
+        return "\(host.methodDisplayName) \(host.address)"
     }
 
     private var hostChip: some View {

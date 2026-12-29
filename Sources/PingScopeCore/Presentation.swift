@@ -390,9 +390,9 @@ public struct DisplayStatePresenter: Sendable {
 
     private func endpointText(for host: HostConfig) -> String {
         if let port = host.port {
-            return "\(host.method.displayName) \(host.address):\(port)"
+            return "\(host.methodDisplayName) \(host.address):\(port)"
         }
-        return "\(host.method.displayName) \(host.address)"
+        return "\(host.methodDisplayName) \(host.address)"
     }
 
     private func statusDisplayName(_ status: HealthStatus) -> String {

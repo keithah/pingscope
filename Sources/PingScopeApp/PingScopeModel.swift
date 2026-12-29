@@ -1439,14 +1439,21 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         // is also a match even before it appears in the saved host snapshot.
         let existingHost = snapshot.hosts.first { $0.displayName == host.displayName }
             ?? snapshot.hosts.first {
-                $0.address == host.address && $0.method == host.method && $0.port == host.port
+                $0.address == host.address && $0.port == host.port
+                    && $0.probeConfigurationMethodKey == host.probeConfigurationMethodKey
             }
             ?? pendingDetectedGatewayDraftBaseline
         var gatewayHost = existingHost ?? host
         gatewayHost.address = host.address
-        gatewayHost.method = host.method
-        gatewayHost.port = host.port
-        gatewayHost.tier = host.tier
+        // Manual detection can suggest an address but cannot translate a
+        // protocol or tier from a newer build. Preserve its associated port.
+        if gatewayHost.hasSupportedMethod {
+            gatewayHost.method = host.method
+            gatewayHost.port = host.port
+        }
+        if gatewayHost.preservedForeignTierRawValue == nil {
+            gatewayHost.tier = host.tier
+        }
         // Draft-only: the editor's Save adds the host, Cancel truly
         // cancels (previously the host was upserted immediately and
         // Cancel could not undo it). Don't clobber an unrelated

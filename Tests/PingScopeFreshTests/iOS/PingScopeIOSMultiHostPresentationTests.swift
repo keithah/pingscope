@@ -30,6 +30,15 @@ final class PingScopeIOSMultiHostPresentationTests: XCTestCase {
         }
     }
 
+    func testUnsupportedProtocolIsShownInsteadOfFallbackTCPInHostRows() {
+        let host = HostConfig(displayName: "Probe", address: "host.test")
+            .preservingForeignMethodRawValue("quic")
+        let row = PingScopeIOSHostRowSnapshot(host: host, health: nil)
+        XCTAssertEqual(row.endpointCaption, "QUIC (unsupported) host.test")
+        let dish = HostConfig.defaultStarlinkDish
+        XCTAssertEqual(PingScopeIOSHostRowSnapshot(host: dish, health: nil).endpointCaption, "Starlink \(dish.address)")
+    }
+
     @MainActor
     func testGraphMemoInvalidatesWhenOnlyResolvedColorChanges() {
         let hostID = UUID(uuidString: "00000000-0000-0000-0000-000000000051")!

@@ -1862,6 +1862,14 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
     }
 
     func testFailedOutboxReadRetriesWithBackoffWithoutAnotherSample() async throws {
+        try await checkOutboxReadBackoff(duringValidation: false)
+    }
+
+    func testFailedOutboxValidationRetriesBeforeSubmittingTheBatch() async throws {
+        try await checkOutboxReadBackoff(duringValidation: true)
+    }
+
+    private func checkOutboxReadBackoff(duringValidation: Bool) async throws {
         let history = DrainHardeningOutbox()
         let boundary = DrainHardeningBoundary()
         let sleeper = RecordingCloudSleeper()
@@ -1872,7 +1880,7 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(true, hosts: [])
         let sample = PingResult.success(hostID: UUID(), latency: .milliseconds(3))
         try await history.appendAndWait([sample])
-        await history.failNextReads(2)
+        await history.failNextReads(2, duringValidation: duringValidation)
         _ = await service.uploadSamples([sample])
         try await history.waitForUnsyncedQueueToEmpty()
         let batches = await boundary.sampleBatches()
@@ -2771,7 +2779,18 @@ private actor HostDeletionCleanupHistoryStore: PingHistoryStore, CloudSyncHistor
 
 private actor DrainHardeningOutbox: PingHistoryStore, PendingSampleDeletionStoring {
     private var readFailures = 0
-    func failNextReads(_ count: Int) { readFailures = count }
+    private var validationFailures = 0
+    func failNextReads(_ count: Int, duringValidation: Bool) {
+        if duringValidation { validationFailures = count } else { readFailures = count }
+    }
+    func unsyncedSampleIDs(matching ids: [UUID]) async throws -> Set<UUID> {
+        if validationFailures > 0 {
+            validationFailures -= 1
+            throw CocoaError(.fileReadUnknown)
+        }
+        let live = try await unsyncedSamples(limit: Int.max)
+        return Set(live.map(\.id)).intersection(ids)
+    }
     private var values: [UUID: PingResult] = [:]
     private var order: [UUID] = []
     private var acknowledged: [UUID] = []

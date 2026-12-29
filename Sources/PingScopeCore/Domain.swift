@@ -97,7 +97,7 @@ public struct HostConfig: Identifiable, Codable, Equatable, Sendable {
 
     public var methodDisplayName: String {
         if let foreignMethodRawValue { return "\(foreignMethodRawValue.uppercased()) (unsupported)" }
-        return method.rawValue.uppercased()
+        return method.displayName
     }
 
     public init(
