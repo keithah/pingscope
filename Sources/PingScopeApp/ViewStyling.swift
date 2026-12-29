@@ -158,7 +158,7 @@ enum PingScopeAddressActions {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         let didCopy = pasteboard.setString(address, forType: .string)
-        DebugLog.write("overlay address copy succeeded=\(didCopy)")
+        DebugLog.write("address copy succeeded=\(didCopy)")
         return didCopy
     }
 
