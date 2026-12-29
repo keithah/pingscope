@@ -1804,6 +1804,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 guard self.isCurrentLifecycle(context) else { return false }
                 return true
             },
+            canReuseActivity: { [weak self] in
+                requestedSelectionGeneration == nil || self?.hosts.contains { $0.id == host.id } == true
+            },
             endActivity: { [weak self] in
                 guard acceptedMutationIsCurrent?() != false else { return }
                 await self?.endLiveActivity()

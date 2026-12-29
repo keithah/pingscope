@@ -44,6 +44,52 @@ final class LiveMonitorSessionControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingReselectionReplacesDeletedHostsLiveActivity() async {
+        let focused = HostConfig(displayName: "Focused", address: "focused.example")
+        let fallback = HostConfig(displayName: "Fallback", address: "fallback.example")
+        let model = PingScopeIOSAppSessionModel(coordinator: PingScopeIOSMultiHostSessionCoordinator())
+        for deleteDuringPreparation in [false, true] {
+            let activity = PingScopeIOSLiveActivityOwnershipCoordinator<UUID>(masterEnabled: true)
+            var hosts = [focused, fallback]
+            var selectedID = focused.id
+            var ended: [UUID] = []
+            await activity.requestIfAllowed(
+                systemAuthorizationEnabled: true, request: { focused.id }, end: { _ in }
+            )
+            let switched = await model.performLiveActivityScopeSwitch(
+                isSessionActive: true,
+                previousScope: .focused,
+                newScope: .focused,
+                previousFocusedHostID: focused.id,
+                newFocusedHostID: focused.id,
+                hasLiveActivity: activity.ownedActivity != nil,
+                prepareScopeSwitch: {
+                    if deleteDuringPreparation { hosts.removeFirst() }
+                    return true
+                },
+                canReuseActivity: { hosts.contains { $0.id == focused.id } },
+                endActivity: { await activity.endOwned { ended.append($0) } },
+                completeScopeSwitch: {
+                    guard let target = PingScopeIOSAppSessionModel.pendingSelection(
+                        requestedID: focused.id, previousID: focused.id, in: hosts
+                    ) else { return false }
+                    selectedID = target.id
+                    return true
+                },
+                resumeActivity: {
+                    await activity.requestIfAllowed(
+                        systemAuthorizationEnabled: true, request: { selectedID }, end: { _ in }
+                    )
+                }
+            )
+            XCTAssertTrue(switched)
+            XCTAssertEqual(selectedID, deleteDuringPreparation ? fallback.id : focused.id)
+            XCTAssertEqual(ended, deleteDuringPreparation ? [focused.id] : [])
+            XCTAssertEqual(activity.ownedActivity, selectedID)
+        }
+    }
+
+    @MainActor
     func testDeletionKeepsTheFocusedHostUnlessItWasRemoved() {
         let first = HostConfig(displayName: "First", address: "first.example")
         let focused = HostConfig(displayName: "Focused", address: "focused.example")

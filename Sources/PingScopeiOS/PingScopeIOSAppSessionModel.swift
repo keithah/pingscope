@@ -309,6 +309,7 @@ public final class PingScopeIOSAppSessionModel {
         newFocusedHostID: UUID,
         hasLiveActivity: Bool,
         prepareScopeSwitch: @MainActor () async -> Bool,
+        canReuseActivity: @MainActor () -> Bool = { true },
         endActivity: @MainActor () async -> Void,
         completeScopeSwitch: @MainActor () async -> Bool,
         resumeActivity: @MainActor () async -> Void
@@ -321,7 +322,9 @@ public final class PingScopeIOSAppSessionModel {
             newFocusedHostID: newFocusedHostID
         )
         guard await prepareScopeSwitch() else { return false }
-        if decision != .update, hasLiveActivity {
+        // A same-host request can become a fallback during preparation.
+        // ActivityKit binds the host identity to immutable attributes.
+        if hasLiveActivity, decision != .update || !canReuseActivity() {
             await endActivity()
         }
         guard await completeScopeSwitch() else { return false }
