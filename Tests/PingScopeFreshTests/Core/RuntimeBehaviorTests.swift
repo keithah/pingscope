@@ -2,6 +2,22 @@ import XCTest
 @testable import PingScopeCore
 
 final class RuntimeBehaviorTests: XCTestCase {
+    func testPreResetNetworkChangeDeliveryCannotCommitToTheNewSession() async {
+        let factory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
+        let runtime = PingRuntime(
+            scheduler: MeasurementScheduler(probeFactory: factory),
+            notificationRules: NotificationRuleSet(cooldown: .seconds(300), alertTypes: [.networkChange])
+        )
+        let delivered = await runtime.deliverNetworkChange(previousGateway: "a", currentGateway: "b") { _ in
+            await runtime.reset()
+            return true
+        }
+        let next = await runtime.deliverNetworkChange(previousGateway: "b", currentGateway: "c") { _ in true }
+        await runtime.stop()
+        XCTAssertTrue(delivered)
+        XCTAssertTrue(next, "the previous session must not consume the new cooldown")
+    }
+
     func testNetworkChangeCooldownStartsOnlyAfterSuccessfulDelivery() async {
         let factory = CountingProbeFactory(result: .success(hostID: UUID(), latency: .milliseconds(7)))
         let runtime = PingRuntime(

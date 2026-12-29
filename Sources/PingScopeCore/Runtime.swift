@@ -704,7 +704,7 @@ public actor PingRuntime {
     private let historyStore: (any PingHistoryStore)?
     private let historyWriter: HistoryWriteBuffer?
     private var allowsLocalNetworkProbes: Bool
-    private var isDeliveringNetworkChange = false
+    private var networkChangeDeliveryID: UUID?
     private var alertEngine: AlertDecisionEngine
     private let networkDiagnoser = NetworkPerspectiveDiagnoser()
     private var healthByHost: [UUID: HostHealth] = [:]
@@ -1305,15 +1305,18 @@ public actor PingRuntime {
         previousGateway: String, currentGateway: String,
         deliver: @Sendable (AlertDecision) async -> Bool
     ) async -> Bool {
-        guard !isDeliveringNetworkChange,
+        guard networkChangeDeliveryID == nil, !isDestructiveReset,
               let decision = alertEngine.networkChangeCandidate(
                 previousGateway: previousGateway, currentGateway: currentGateway
               ) else { return false }
-        isDeliveringNetworkChange = true
-        defer { isDeliveringNetworkChange = false }
-        guard await deliver(decision) else { return false }
-        alertEngine.commitNetworkChange()
-        return true
+        let deliveryID = UUID()
+        networkChangeDeliveryID = deliveryID
+        let delivered = await deliver(decision)
+        // A reset may have retired this delivery and admitted a new one.
+        guard networkChangeDeliveryID == deliveryID else { return delivered }
+        networkChangeDeliveryID = nil
+        if delivered { alertEngine.commitNetworkChange() }
+        return delivered
     }
 
     public func evaluateNetworkChange(previousGateway: String?, currentGateway: String?, at date: Date = Date()) -> AlertDecision? {
@@ -1370,6 +1373,7 @@ public actor PingRuntime {
         samplesByHost.removeAll()
         pendingAlertEvents.clear()
         broadOutageCoordinator.reset()
+        networkChangeDeliveryID = nil
         alertEngine.resetState()
         await historyStore?.deleteAll()
         isDestructiveReset = false

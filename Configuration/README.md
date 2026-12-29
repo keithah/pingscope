@@ -38,7 +38,7 @@ Separates Xcode infrastructure from Swift Package Manager source code, enabling 
 
 - **Info-AppStore.plist / Info-iOS.plist / Info-LiveActivity.plist** — per-target Info plists (App Store macOS, iOS app, Live Activity extension).
 - **PingScope-iOS.entitlements / PingScope-LiveActivity.entitlements** — iOS app and Live Activity extension entitlements (widget uses its own target settings in the project).
-- **PrivacyInfo.xcprivacy** — privacy manifest shipped in the app, widget, and Live Activity bundles (required-reason APIs + collected-data declarations). Keep it in sync with PRIVACY.md.
+- **PrivacyInfo.xcprivacy** — privacy manifest shipped in the app, widget, and Live Activity bundles (required-reason APIs + collected-data declarations). Keep it in sync with PRIVACY.md. The manifest conservatively declares precise location as linked for app functionality because optional map coordinates sync under the user’s iCloud account. This requires both map tagging and iCloud Sync. The developer has no access to the private database.
 - **ExportOptions-AppStore.plist / ExportOptions-AppStoreUpload.plist** — archive export options for the App Store targets.
 
 ## Source of Truth

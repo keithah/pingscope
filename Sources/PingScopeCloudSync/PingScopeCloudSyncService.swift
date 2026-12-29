@@ -1544,20 +1544,10 @@ public actor PingScopeCloudSyncService {
         requestedSyncEnabled = false
         cancelHostReplay()
         cancelScheduledHostDeletionRetry()
-        let cancelledDrain = beginStoppingSampleDrain()
+        _ = beginStoppingSampleDrain()
+        await coordinator.retirePurgedZone(serviceLifecycleGeneration: transition)
         await versions.recordZonePurge()
         if isCurrentTransition(transition) { await syncPausedAfterPurge?() }
-        // CloudKit can be inside start() or sendChanges(). Let the delegate
-        // return before waiting for the coordinator to tear down the engine.
-        Task { [weak self] in
-            await self?.finishZonePurge(transition)
-            await cancelledDrain?.value
-        }
-    }
-
-    private func finishZonePurge(_ transition: UInt) async {
-        guard isCurrentTransition(transition), !requestedSyncEnabled else { return }
-        await setEnabled(false, hosts: [])
     }
 
     private func handleZoneDeletion() async {

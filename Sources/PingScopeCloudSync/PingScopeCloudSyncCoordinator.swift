@@ -221,13 +221,7 @@ public actor PingScopeCloudSyncCoordinator {
         lifecycleGeneration &+= 1
         let transition = lifecycleGeneration
         guard enabled else {
-            isEnabled = false
-            hasStarted = false
-            accountChangeHandler = nil
-            // Register the complete boundary retirement before the first
-            // suspension. A later enable waits for this owner before it can
-            // install its handler or start a new boundary.
-            let stop = beginBoundaryStop(clearingAccountChangeHandler: true)
+            let stop = beginDisable()
             await stop.task.value
             finishBoundaryStop(id: stop.id)
             guard transition == lifecycleGeneration else { return }
@@ -246,6 +240,25 @@ public actor PingScopeCloudSyncCoordinator {
             await self?.performEnable(transition: transition, workID: workID)
         }
         await awaitLifecycleWork(work)
+    }
+
+    private func beginDisable() -> BoundaryStop {
+        isEnabled = false
+        hasStarted = false
+        accountChangeHandler = nil
+        // Register retirement before any suspension. A later enable must
+        // join this stop before it can install a fresh engine.
+        return beginBoundaryStop(clearingAccountChangeHandler: true)
+    }
+
+    func retirePurgedZone(serviceLifecycleGeneration generation: UInt) {
+        guard generation >= latestServiceLifecycleGeneration else { return }
+        latestServiceLifecycleGeneration = generation
+        lifecycleGeneration &+= 1
+        // CloudKit is still in its delegate callback. Register the stop
+        // now, but never await cancellation from inside that callback.
+        _ = beginDisable()
+        status = .off
     }
 
     private func recoverAfterAccountChange() async {

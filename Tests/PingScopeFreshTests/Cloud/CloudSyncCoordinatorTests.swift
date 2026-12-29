@@ -3690,6 +3690,22 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testImmediateReenableAfterZonePurgeStartsANewEngine() async throws {
+        let host = HostConfig(displayName: "Host", address: "host.example")
+        let fixture = makeServiceFixture(hosts: [host], accountIdentifier: "account-A")
+        defer { fixture.cleanup() }
+        let activation = PingScopeCloudSyncActivationController(service: fixture.service, defaultsSuiteName: fixture.suiteName)
+        _ = await activation.setEnabledByUser(true, hosts: [host])
+        await fixture.boundary.emitZonePurge()
+        let retired = await fixture.service.status()
+        XCTAssertEqual(retired, .off)
+        let state = await activation.setEnabledByUser(true, hosts: [host])
+        let starts = await fixture.boundary.startsAfterPurge
+        XCTAssertTrue(state.isEnabled)
+        XCTAssertEqual(starts, 1)
+        await fixture.service.setEnabled(false, hosts: [])
+    }
+
     func testCloudZoneReasonOnlyRecreatesAppDeletedZones() {
         XCTAssertFalse(PingScopeCKSyncEngineDelegate.requiresConsentAfterDeletion(.deleted))
         XCTAssertTrue(PingScopeCKSyncEngineDelegate.requiresConsentAfterDeletion(.purged))
@@ -4722,7 +4738,12 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
     private var accountIdentifierValue: String?
     private var zonePurgeHandler: (@Sendable () async -> Void)?
     func setZonePurgeHandler(_ handler: (@Sendable () async -> Void)?) async { zonePurgeHandler = handler }
-    func emitZonePurge() async { await zonePurgeHandler?() }
+    private(set) var startsAfterPurge = 0
+    private var purged = false
+    func emitZonePurge() async {
+        purged = true
+        await zonePurgeHandler?()
+    }
     private var zoneDeletionHandler: (@Sendable () async -> Void)?
     private var attemptCount = 0
     private var successfulUploads: [[CKRecord]] = []
@@ -4746,7 +4767,10 @@ private actor RecordingCloudSyncBoundary: CloudSyncEngineBoundary {
     func setAccountIdentifier(_ identifier: String?) { accountIdentifierValue = identifier }
     func setZoneDeletionHandler(_ handler: (@Sendable () async -> Void)?) async { zoneDeletionHandler = handler }
     func emitZoneDeletion() async { await zoneDeletionHandler?() }
-    func start() async throws { try await startHandler?() }
+    func start() async throws {
+        if purged { startsAfterPurge += 1 }
+        try await startHandler?()
+    }
     func stop() async {}
 
     func setStartHandler(_ handler: @escaping @Sendable () async throws -> Void) {
