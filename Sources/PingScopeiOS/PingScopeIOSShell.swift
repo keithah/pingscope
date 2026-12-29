@@ -1308,17 +1308,21 @@ public struct PingScopeIOSRootView: View {
                     Button {
                         editingHost = listedHost
                     } label: {
-                        if listedHost.id != host.id, let row = cachedRows[listedHost.id] {
+                        // The star remembers the last focus. In All Hosts even
+                        // that host's measurements come from the coordinator.
+                        let usesFocusedSession = hostScope == .focused && listedHost.id == host.id
+                        if !usesFocusedSession, let row = cachedRows[listedHost.id] {
                             allHostsRow(
                                 row,
                                 presentation: PingScopeIOSAllHostsMonitorPresentation.rowPresentation(
                                     for: row,
                                     action: .edit
                                 ),
-                                allHostsGraphPresentation: allHostsGraphPresentation
+                                allHostsGraphPresentation: allHostsGraphPresentation,
+                                showsActiveStar: listedHost.id == host.id
                             )
                         } else {
-                            hostRow(listedHost, isActive: listedHost.id == host.id, showsSparkline: true)
+                            hostRow(listedHost, isActive: usesFocusedSession, showsSparkline: true)
                         }
                     }
                     .buttonStyle(.plain)
@@ -1659,7 +1663,8 @@ public struct PingScopeIOSRootView: View {
         _ row: PingScopeIOSHostRowSnapshot,
         presentation: PingScopeIOSAllHostsRowPresentation,
         allHostsGraphPresentation: PingScopeIOSAllHostsGraphPresentation,
-        isSelected: Bool = false
+        isSelected: Bool = false,
+        showsActiveStar: Bool = false
     ) -> some View {
         let color = presentation.resolvedColor.swiftUIColor
         let hasData = !row.samples.isEmpty
@@ -1682,10 +1687,17 @@ public struct PingScopeIOSRootView: View {
                 .fill(hasData ? color : Color.secondary.opacity(0.35))
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 2) {
-                Text(presentation.displayName)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(presentation.displayName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if showsActiveStar {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.blue)
+                    }
+                }
                 Text(row.endpointCaption)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
