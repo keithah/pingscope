@@ -41,7 +41,8 @@ struct SmallWidgetView: View {
         .aspectRatio(1, contentMode: .fit)
         .padding(8)
         .overlay(alignment: .topTrailing) {
-            if WidgetFamilyRenderPolicy.forFamily(.small).showsStalenessMarker, entry.isStale {
+            if WidgetFamilyRenderPolicy.forFamily(.small).showsStalenessMarker,
+               entry.isStale || entry.snapshot?.isMonitoringActive == false {
                 WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
             }
         }
@@ -68,9 +69,7 @@ struct SmallWidgetView: View {
             )
         }
 
-        if let data = entry.data,
-           let host = data.hosts.first,
-           let result = data.results.first {
+        if let (host, result) = entry.data?.hostResults.first {
             return SmallWidgetRingPresentation(
                 hostName: host.name,
                 latency: result.isSuccess ? result.latencyMS : nil,

@@ -142,6 +142,60 @@ final class IOSAppIntentControlTests: XCTestCase {
         )
     }
 
+    func testFocusedIntentReadsSelectedHostEvenWhenItIsNotFirst() {
+        let other = UUID(), selected = UUID()
+        var snapshot = makeSnapshot(
+            primaryHostID: selected,
+            hosts: [
+                makeWidgetHost(id: other, name: "Router", isPrimary: false),
+                makeWidgetHost(id: selected, name: "Service", isPrimary: true)
+            ],
+            health: [
+                makeWidgetHealth(hostID: other, status: .down, latency: nil),
+                makeWidgetHealth(hostID: selected, status: .healthy, latency: 21.5)
+            ],
+            monitoring: WidgetMonitoringContext(isActive: true, scope: .focused)
+        )
+        let projection = PingScopeIOSStatusIntentProjection(snapshot: snapshot)
+        XCTAssertEqual(projection.title, "Service")
+        XCTAssertEqual(projection.outputText, "Service: Healthy, 22 ms")
+        snapshot.primaryHostID = UUID()
+        XCTAssertEqual(PingScopeIOSStatusIntentProjection(snapshot: snapshot).title, "Service")
+    }
+
+    func testExpiredOrFutureSnapshotCannotReportActiveMonitoring() {
+        let id = UUID()
+        let snapshot = makeSnapshot(
+            primaryHostID: id,
+            hosts: [makeWidgetHost(id: id, name: "Service", isPrimary: true)],
+            health: [makeWidgetHealth(hostID: id, status: .healthy, latency: 20)],
+            monitoring: WidgetMonitoringContext(isActive: true, scope: .focused)
+        )
+        for age: TimeInterval in [-1, 3600, 86400] {
+            let now = snapshot.generatedAt.addingTimeInterval(age)
+            XCTAssertEqual(PingScopeIOSStatusIntentProjection(snapshot: snapshot, now: now).mode, .empty)
+            XCTAssertFalse(PingScopeIOSControlStateProjection(snapshot: snapshot, now: now).isMonitoring)
+        }
+        let fresh = snapshot.generatedAt.addingTimeInterval(3599)
+        XCTAssertTrue(PingScopeIOSControlStateProjection(snapshot: snapshot, now: fresh).isMonitoring)
+    }
+
+    func testIntentToleratesDuplicateHealthAndUnrepresentableLatency() {
+        let id = UUID()
+        let snapshot = makeSnapshot(
+            primaryHostID: nil,
+            hosts: [makeWidgetHost(id: id, name: "Service", isPrimary: true)],
+            health: [
+                makeWidgetHealth(hostID: id, status: .down, latency: nil),
+                makeWidgetHealth(hostID: id, status: .healthy, latency: .greatestFiniteMagnitude)
+            ],
+            monitoring: WidgetMonitoringContext(isActive: true, scope: .focused)
+        )
+        let projection = PingScopeIOSStatusIntentProjection(snapshot: snapshot)
+        XCTAssertEqual(projection.summary, "Healthy")
+        XCTAssertEqual(projection.outputText, "Service: Healthy")
+    }
+
     func testStatusProjectionRepresentsEmptyAndMonitoringOffStates() {
         let empty = PingScopeIOSStatusIntentProjection(snapshot: nil)
         XCTAssertEqual(empty.mode, .empty)
@@ -406,7 +460,7 @@ private func makeSnapshot(
         health: health,
         recentSamples: [],
         networkStatus: .connected,
-        generatedAt: Date(timeIntervalSince1970: 1_752_580_800),
+        generatedAt: Date(),
         monitoring: monitoring
     )
 }

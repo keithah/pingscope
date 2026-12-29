@@ -13,11 +13,7 @@ struct LargeWidgetView: View {
 
                 Spacer()
 
-                if let snapshot = entry.snapshot {
-                    WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
-                } else if entry.data != nil {
-                    WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
-                }
+                WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
             }
 
             if let snapshot = entry.snapshot {
@@ -60,7 +56,7 @@ struct LargeWidgetView: View {
                     }
                 }
             } else if let data = entry.data {
-                ForEach(Array(zip(data.hosts, data.results)), id: \.0.id) { host, result in
+                ForEach(data.hostResults, id: \.host.id) { host, result in
                     HStack {
                         Circle()
                             .fill(WidgetStatusStyle.color(for: result))

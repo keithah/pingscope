@@ -4,11 +4,20 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
     public var version: Int
     public var primaryHostID: UUID?
     public var hosts: [Host]
-    public var health: [HostHealth]
+    public var health: [HostHealth] {
+        didSet { cachedHealthByHostID = Self.indexHealth(health) }
+    }
     public var recentSamples: [Sample]
     public var networkStatus: String
     public var generatedAt: Date
+    public var isMonitoringActive: Bool? { monitoring?.isActive }
+    private var monitoring: Monitoring?
     private var cachedHealthByHostID: [UUID: HostHealth]
+
+    private struct Monitoring: Codable, Equatable, Sendable {
+        let isActive: Bool
+        let scope: String?
+    }
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -18,6 +27,7 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
         case recentSamples
         case networkStatus
         case generatedAt
+        case monitoring
     }
 
     public struct Host: Codable, Equatable, Sendable {
@@ -154,7 +164,7 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
     /// Latencies in a shared-defaults blob are untrusted input to this
     /// process: keep them finite and in probe range so rendering code can
     /// convert them without trapping.
-    static func sanitizedLatency(_ value: Double) -> Double? {
+    public static func sanitizedLatency(_ value: Double) -> Double? {
         guard value.isFinite, value >= 0 else { return nil }
         return min(value, 3_600_000)
     }
@@ -225,13 +235,19 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
                 debugDescription: "The host list contains no valid hosts."
             )
         }
-        hosts = decodedHosts.elements
+        var seenHostIDs = Set<UUID>()
+        hosts = decodedHosts.elements.filter { seenHostIDs.insert($0.id).inserted }
         health = ((try? container.decodeIfPresent(LossyArray<HostHealth>.self, forKey: .health)) ?? nil)?.elements ?? []
         recentSamples = ((try? container.decodeIfPresent(LossyArray<Sample>.self, forKey: .recentSamples)) ?? nil)?.elements ?? []
         networkStatus = (try? container.decodeIfPresent(String.self, forKey: .networkStatus)) ?? nil ?? ""
         generatedAt = (try? container.decodeIfPresent(Date.self, forKey: .generatedAt)) ?? nil
             ?? Date(timeIntervalSince1970: 0)
-        cachedHealthByHostID = Dictionary(
+        monitoring = try? container.decode(Monitoring.self, forKey: .monitoring)
+        cachedHealthByHostID = Self.indexHealth(health)
+    }
+
+    private static func indexHealth(_ health: [HostHealth]) -> [UUID: HostHealth] {
+        Dictionary(
             health.map { ($0.hostID, $0) },
             uniquingKeysWith: { _, latest in latest }
         )
@@ -246,6 +262,7 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
         try container.encode(recentSamples, forKey: .recentSamples)
         try container.encode(networkStatus, forKey: .networkStatus)
         try container.encode(generatedAt, forKey: .generatedAt)
+        try container.encodeIfPresent(monitoring, forKey: .monitoring)
     }
 
     public var primaryHost: Host? {
@@ -302,7 +319,7 @@ public struct WidgetSnapshotData: Codable, Equatable, Sendable {
     public func statusLabel(at date: Date) -> String {
         if isStale(at: date) { return "Stale" }
         switch networkStatus {
-        case "connected": return "Live"
+        case "connected": return isMonitoringActive == false ? "Idle" : "Live"
         case "noInternet": return "No Internet"
         case "noIPAddress": return "No IP"
         case "notConnected": return "Offline"

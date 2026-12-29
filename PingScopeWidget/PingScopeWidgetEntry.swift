@@ -8,6 +8,7 @@ struct WidgetEntry: TimelineEntry {
     let isStale: Bool
 
     var relevance: TimelineEntryRelevance? {
+        guard !isStale, snapshot?.isMonitoringActive != false else { return nil }
         if let snapshot {
             let hasIssues = snapshot.health.contains { $0.status == "degraded" || $0.status == "down" || $0.failureReason != nil }
             return TimelineEntryRelevance(

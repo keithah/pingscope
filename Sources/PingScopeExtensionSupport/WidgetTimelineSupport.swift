@@ -24,9 +24,11 @@ public enum WidgetTimelineSchedule {
             dates.insert(next)
             next = next.addingTimeInterval(refreshInterval)
         }
-        if let contentGeneratedAt {
+        // WidgetKit can defer a reload past the regular timeline. Include the
+        // expiry even beyond the horizon so the last live entry cannot stick.
+        if let contentGeneratedAt, contentGeneratedAt <= end {
             let staleDate = contentGeneratedAt.addingTimeInterval(staleInterval)
-            if staleDate > now, staleDate <= end {
+            if staleDate > now {
                 dates.insert(staleDate)
             }
         }
@@ -34,7 +36,11 @@ public enum WidgetTimelineSchedule {
     }
 
     public static func reloadDate(after entryDates: [Date]) -> Date {
-        (entryDates.last ?? Date()).addingTimeInterval(refreshInterval)
+        // A later expiry entry must not postpone the regular reload request.
+        guard let first = entryDates.first, let last = entryDates.last else {
+            return Date().addingTimeInterval(refreshInterval)
+        }
+        return min(last, first.addingTimeInterval(horizon)).addingTimeInterval(refreshInterval)
     }
 }
 

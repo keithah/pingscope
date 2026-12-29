@@ -3,6 +3,32 @@ import XCTest
 @testable import PingScopeExtensionSupport
 
 final class WidgetSnapshotDataDecodingTests: XCTestCase {
+    func testStoppedMonitoringSurvivesRoundTripAndDoesNotClaimLiveConnectivity() throws {
+        let payload = Data("""
+        {"hosts":[], "networkStatus":"connected", "generatedAt":0,
+         "monitoring":{"isActive":false, "scope":"focused"}}
+        """.utf8)
+        let snapshot = try JSONDecoder().decode(WidgetSnapshotData.self, from: payload)
+        let restored = try JSONDecoder().decode(WidgetSnapshotData.self, from: JSONEncoder().encode(snapshot))
+        XCTAssertEqual(restored.statusLabel(at: restored.generatedAt), "Idle")
+        XCTAssertEqual(restored.statusLabel(at: restored.generatedAt.addingTimeInterval(3600)), "Stale")
+    }
+
+    func testDuplicateHostIDsAndMutatedHealthKeepOneConsistentWidgetRow() throws {
+        let id = UUID()
+        let payload = Data("""
+        {"hosts":[{"id":"\(id)","displayName":"First"},{"id":"\(id)","displayName":"Second"}],
+         "health":[{"hostID":"\(id)","status":"healthy"}], "networkStatus":"connected", "generatedAt":0}
+        """.utf8)
+        var snapshot = try JSONDecoder().decode(WidgetSnapshotData.self, from: payload)
+        XCTAssertEqual(snapshot.hosts.map(\.displayName), ["First"])
+        XCTAssertEqual(snapshot.statusLabel(at: snapshot.generatedAt), "Live")
+        snapshot.health[0].status = "down"
+        XCTAssertEqual(snapshot.primaryHealth?.status, "down")
+        snapshot.health.removeAll()
+        XCTAssertTrue(snapshot.healthByHostID.isEmpty)
+    }
+
     func testWidgetTargetDecodesValidCustomColorThroughProductionPresentation() throws {
         let hostID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A1")!
         let customColor: [String: Any] = [

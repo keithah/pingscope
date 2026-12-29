@@ -21,7 +21,7 @@ struct MediumWidgetView: View {
                 }
             } else if let data = entry.data {
                 HStack(alignment: .top, spacing: 10) {
-                    ForEach(Array(zip(data.hosts.prefix(3), data.results.prefix(3))), id: \.0.id) { host, result in
+                    ForEach(data.hostResults.prefix(3), id: \.host.id) { host, result in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 5) {
                                 Circle()
@@ -48,6 +48,9 @@ struct MediumWidgetView: View {
                 }
 
                 Spacer(minLength: 0)
+                WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
+            } else {
+                Text("No monitoring data")
                 WidgetStaleBadge(isStale: entry.isStale, label: entry.statusLabel)
             }
         }

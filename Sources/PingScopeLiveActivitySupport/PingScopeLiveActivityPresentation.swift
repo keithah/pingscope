@@ -172,7 +172,8 @@ public enum PingScopeLiveActivityPresentation {
             ]
         case .allHosts:
             return allHostRows.map { row in
-                let renderedStatus = displayStatus(row.status, isStale: row.isStale)
+                let isStale = contentState.isStale || row.isStale
+                let renderedStatus = displayStatus(row.status, isStale: isStale)
                 return PingScopeLiveActivityRowPresentation(
                     hostID: row.hostID,
                     displayName: row.displayName,
@@ -180,12 +181,12 @@ public enum PingScopeLiveActivityPresentation {
                     status: renderedStatus,
                     statusAccessibilityDescription: accessibilityStatusDescription(
                         row.status,
-                        isStale: row.isStale
+                        isStale: isStale
                     ),
                     latencyMilliseconds: visibleLatency(
                         row.latestLatencyMilliseconds,
                         status: row.status,
-                        isStale: row.isStale
+                        isStale: isStale
                     ),
                     samples: row.samples,
                     identityColor: row.identityColor
@@ -205,7 +206,7 @@ public enum PingScopeLiveActivityPresentation {
         guard remainingSeconds > 0 else {
             return "Ended"
         }
-        return "\(remainingSeconds)s"
+        return isStale ? "Stale" : "\(remainingSeconds)s"
     }
 
     public static func aggregateStatus(
@@ -223,7 +224,7 @@ public enum PingScopeLiveActivityPresentation {
     public static func dynamicIslandAggregateStatus(
         contentState: PingScopeLiveActivityAttributes.ContentState
     ) -> PingScopeLiveActivityHealthStatus {
-        guard contentState.mode == .allHosts else {
+        guard contentState.mode == .allHosts, !contentState.isStale else {
             return aggregateStatus(contentState: contentState)
         }
         let statuses = contentState.hostRows
@@ -238,7 +239,7 @@ public enum PingScopeLiveActivityPresentation {
     public static func dynamicIslandAggregateStatusAccessibilityDescription(
         contentState: PingScopeLiveActivityAttributes.ContentState
     ) -> String {
-        guard contentState.mode == .allHosts else {
+        guard contentState.mode == .allHosts, !contentState.isStale else {
             return aggregateStatusAccessibilityDescription(contentState: contentState)
         }
         return dynamicIslandAggregateStatus(contentState: contentState).accessibilityDescription

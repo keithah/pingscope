@@ -96,7 +96,12 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     )
 
     public var isStale: Bool {
-        Date().timeIntervalSince(generatedAt) > 60 * 60
+        isStale(at: Date())
+    }
+
+    public func isStale(at date: Date) -> Bool {
+        let age = date.timeIntervalSince(generatedAt)
+        return !(0..<(60 * 60)).contains(age)
     }
 
     public func hasSameContent(as other: WidgetSnapshot?) -> Bool {

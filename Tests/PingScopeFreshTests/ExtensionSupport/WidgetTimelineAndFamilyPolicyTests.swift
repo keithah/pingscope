@@ -186,6 +186,21 @@ final class WidgetTimelineAndFamilyPolicyTests: XCTestCase {
         XCTAssertTrue(dates.allSatisfy { $0 >= now })
     }
 
+    func testStaleEntrySurvivesDelayedReloadWithoutMovingTheReloadRequest() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        for age: TimeInterval in [0, 25 * 60, 35 * 60] {
+            let generatedAt = now.addingTimeInterval(-age)
+            let expiry = generatedAt.addingTimeInterval(WidgetTimelineSchedule.staleInterval)
+            let entries = WidgetTimelineEntryMapper.entries(now: now, contentGeneratedAt: generatedAt)
+            XCTAssertEqual(entries.first(where: \.isStale)?.date, expiry)
+            XCTAssertEqual(entries.filter { $0.date == expiry }.count, 1)
+            XCTAssertEqual(
+                WidgetTimelineSchedule.reloadDate(after: entries.map(\.date)),
+                now.addingTimeInterval(WidgetTimelineSchedule.horizon + WidgetTimelineSchedule.refreshInterval)
+            )
+        }
+    }
+
     func testWidgetEntryMapperOwnsExactBoundaryClockSkewHorizonAndMissingContent() {
         let now = Date(timeIntervalSince1970: 10_000)
         let normalRefreshDelay = WidgetTimelineEntryMapper.entries(

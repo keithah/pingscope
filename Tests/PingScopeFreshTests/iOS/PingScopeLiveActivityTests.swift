@@ -430,6 +430,37 @@ final class PingScopeLiveActivityTests: XCTestCase {
         XCTAssertEqual(PingScopeLiveActivityPresentation.dynamicIslandAggregateStatus(contentState: state), .degraded)
     }
 
+    func testActivityExpiryOverridesLiveRowsOnLockScreenAndIsland() throws {
+        let row = PingScopeLiveActivityHostRow(
+            hostID: UUID(), displayName: "Service", endpointCaption: "TCP service.example",
+            status: .healthy, latestLatencyMilliseconds: 18, samples: [14, 18], isStale: false
+        )
+        let attributes = PingScopeLiveActivityAttributes(
+            host: HostConfig(displayName: "All Hosts", address: "service.example"),
+            duration: .oneMinute
+        )
+        var state = makeContentState(mode: .allHosts, hostRows: [row])
+        state.isStale = true
+        for rows in [
+            PingScopeLiveActivityPresentation.rows(attributes: attributes, contentState: state),
+            PingScopeLiveActivityPresentation.dynamicIslandRows(attributes: attributes, contentState: state)
+        ] {
+            let expired = try XCTUnwrap(rows.first)
+            XCTAssertEqual(expired.status, .noData)
+            XCTAssertNil(expired.latencyMilliseconds)
+            XCTAssertEqual(expired.statusAccessibilityDescription, "Stale")
+        }
+        XCTAssertEqual(PingScopeLiveActivityPresentation.dynamicIslandAggregateStatus(contentState: state), .noData)
+        XCTAssertEqual(
+            PingScopeLiveActivityPresentation.dynamicIslandAggregateStatusAccessibilityDescription(contentState: state),
+            "Stale"
+        )
+        XCTAssertEqual(
+            PingScopeLiveActivityPresentation.sessionText(duration: .oneMinute, remainingSeconds: 30, isStale: true),
+            "Stale"
+        )
+    }
+
     func testLegacyHostRowPayloadDefaultsGatewayFlagToFalse() throws {
         let row = makePayloadRow(index: 0, sampleCount: 2)
         var encodedObject = try XCTUnwrap(

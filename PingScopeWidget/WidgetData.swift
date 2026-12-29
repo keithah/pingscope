@@ -36,6 +36,22 @@ struct WidgetData: Codable, Equatable, Sendable {
         var address: String
     }
 
+    // Older writers can omit a result or save results in a different order.
+    // Match by identity before the views convert any shared latency to Int.
+    var hostResults: [(host: SimplifiedHost, result: SimplifiedPingResult)] {
+        let latest = Dictionary(results.map { ($0.hostID, $0) }, uniquingKeysWith: {
+            $0.timestamp > $1.timestamp ? $0 : $1
+        })
+        var seen = Set<UUID>()
+        return hosts.compactMap { host in
+            guard seen.insert(host.id).inserted, var result = latest[host.id] else { return nil }
+            result.latencyMS = result.isSuccess
+                ? result.latencyMS.flatMap(WidgetSnapshotData.sanitizedLatency)
+                : nil
+            return (host, result)
+        }
+    }
+
     static let placeholder = WidgetData(
         results: [],
         hosts: [],
