@@ -83,6 +83,23 @@ public enum PingScopeIOSHistoryRangedRefreshPolicy {
         case let .historyVisible(selection): selection
         }
     }
+
+    @MainActor
+    public static func refresh(
+        _ selection: PingScopeIOSHistorySelection,
+        visibleSelection: PingScopeIOSHistorySelection,
+        load: () async -> PingScopeIOSHistoryPresentation?,
+        publish: (PingScopeIOSHistoryPresentationState) -> Void
+    ) async {
+        guard !Task.isCancelled else { return }
+        // A lens switch keeps the existing chart or map visible while loading.
+        if visibleSelection != selection {
+            publish(.loading(selection: selection))
+        }
+        // Detached presentation work can finish after SwiftUI cancels this lens.
+        guard let presentation = await load(), !Task.isCancelled else { return }
+        publish(.loaded(selection: selection, presentation: presentation))
+    }
 }
 
 public struct PingScopeIOSHistoryLoadResult: Equatable, Sendable {

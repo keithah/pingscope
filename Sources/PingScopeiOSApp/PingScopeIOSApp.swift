@@ -832,11 +832,15 @@ private final class PingScopeIOSAppModel: ObservableObject {
               historyRange == selection.range else {
             return
         }
-        // Keep the existing chart or map visible during a same-range refresh.
-        if historyPresentationState.selection != selection {
-            historyPresentationState = .loading(selection: selection)
-        }
-        await refreshRangedHistory(selection: selection, now: Date())
+        await PingScopeIOSHistoryRangedRefreshPolicy.refresh(
+            selection,
+            visibleSelection: historyPresentationState.selection,
+            load: { await refreshRangedHistory(selection: selection, now: Date()) },
+            publish: { state in
+                guard snapshot.host.id == selection.hostID, historyRange == selection.range else { return }
+                historyPresentationState = state
+            }
+        )
     }
 
     deinit {
@@ -2289,7 +2293,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
     private func refreshRangedHistory(
         selection: PingScopeIOSHistorySelection,
         now: Date
-    ) async {
+    ) async -> PingScopeIOSHistoryPresentation? {
         let result: PingScopeIOSHistoryLoadResult
         if let historyStore {
             guard let loaded = await historyLoader.load(
@@ -2298,7 +2302,7 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 range: selection.range,
                 now: now
             ) else {
-                return
+                return nil
             }
             result = loaded
         } else {
@@ -2313,8 +2317,8 @@ private final class PingScopeIOSAppModel: ObservableObject {
             )
         }
 
-        guard snapshot.host.id == selection.hostID,
-              historyRange == selection.range else { return }
+        guard !Task.isCancelled, snapshot.host.id == selection.hostID,
+              historyRange == selection.range else { return nil }
         let selectedHost = snapshot.host
         let thresholds = selectedHost.thresholds
         let allHosts = hosts
@@ -2324,9 +2328,9 @@ private final class PingScopeIOSAppModel: ObservableObject {
         } else {
             digest = nil
         }
-        guard snapshot.host.id == selection.hostID,
-              historyRange == selection.range else { return }
-        let presentation = await Task.detached(priority: .userInitiated) {
+        guard !Task.isCancelled, snapshot.host.id == selection.hostID,
+              historyRange == selection.range else { return nil }
+        return await Task.detached(priority: .userInitiated) {
             return PingScopeIOSHistoryPresentation(
                 loadResult: result,
                 host: selectedHost,
@@ -2334,11 +2338,6 @@ private final class PingScopeIOSAppModel: ObservableObject {
                 thresholds: thresholds
             )
         }.value
-        // Changing the map lens can supersede a load for the same host and range.
-        // Host or range may change while the detached presentation work runs.
-        guard !Task.isCancelled, snapshot.host.id == selection.hostID,
-              historyRange == selection.range else { return }
-        historyPresentationState = .loaded(selection: selection, presentation: presentation)
     }
 
     private func refreshHistoryIfStale() async {

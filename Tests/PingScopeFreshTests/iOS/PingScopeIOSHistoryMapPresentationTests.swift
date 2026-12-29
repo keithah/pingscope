@@ -5,6 +5,50 @@ import XCTest
 @testable import PingScopeiOS
 
 final class PingScopeIOSHistoryMapPresentationTests: XCTestCase {
+    @MainActor
+    func testCancelledPinsRefreshKeepsVisibleMapAndCannotReplaceNewerHeatResult() async throws {
+        let selection = selection()
+        let original = emptyPresentation(selection: selection)
+        let newest = emptyPresentation(selection: selection, endingAt: date(10_002))
+        var state = PingScopeIOSHistoryPresentationState.loaded(selection: selection, presentation: original)
+        let started = AsyncFirstResult<Bool>()
+        let reply = AsyncFirstResult<PingScopeIOSHistoryPresentation>()
+        // As in production, the worker can return a result even after its caller is cancelled.
+        let worker = Task { try? await reply.value() }
+        let pins = Task { @MainActor in
+            await PingScopeIOSHistoryRangedRefreshPolicy.refresh(
+                selection, visibleSelection: state.selection,
+                load: {
+                    await started.finish(true)
+                    return await worker.value
+                },
+                publish: { state = $0 }
+            )
+        }
+        _ = try await started.value()
+        XCTAssertEqual(state, .loaded(selection: selection, presentation: original))
+        pins.cancel()
+        await PingScopeIOSHistoryRangedRefreshPolicy.refresh(
+            selection, visibleSelection: state.selection, load: { newest }, publish: { state = $0 }
+        )
+        await reply.finish(original)
+        await pins.value
+        XCTAssertNotEqual(original, newest)
+        XCTAssertEqual(state, .loaded(selection: selection, presentation: newest))
+    }
+
+    @MainActor
+    func testChangingHistoryHostReplacesOldContentWithLoadingUntilResultArrives() async {
+        let previous = selection()
+        let next = PingScopeIOSHistorySelection(hostID: UUID(), range: previous.range)
+        let presentation = emptyPresentation(selection: next)
+        var changes: [PingScopeIOSHistoryPresentationState] = []
+        await PingScopeIOSHistoryRangedRefreshPolicy.refresh(
+            next, visibleSelection: previous, load: { presentation }, publish: { changes.append($0) }
+        )
+        XCTAssertEqual(changes, [.loading(selection: next), .loaded(selection: next, presentation: presentation)])
+    }
+
     func testVisibleMapReloadsOnLensChangeAndFirstTaggedReadingButNotEachProbe() {
         let selection = PingScopeIOSHistorySelection(hostID: Self.hostID, range: .h24)
         func refresh(_ lens: HistoryLens, _ mode: HistoryMapLens, _ samples: [PingResult]) -> HistoryRefreshID {
@@ -802,9 +846,9 @@ final class PingScopeIOSHistoryMapPresentationTests: XCTestCase {
     }
 
     private func emptyPresentation(
-        selection: PingScopeIOSHistorySelection
+        selection: PingScopeIOSHistorySelection,
+        endingAt: Date = Date(timeIntervalSince1970: 10_000)
     ) -> PingScopeIOSHistoryPresentation {
-        let endingAt = Date(timeIntervalSince1970: 10_000)
         return PingScopeIOSHistoryPresentation(
             loadResult: PingScopeIOSHistoryLoadResult(
                 hostID: selection.hostID,
