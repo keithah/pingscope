@@ -51,19 +51,26 @@ final class AsyncProcessTests: XCTestCase {
         let pidFileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("pingscope-async-process-cancel-\(UUID().uuidString).pid")
         defer { try? FileManager.default.removeItem(at: pidFileURL) }
-        let task = Task {
-            try? await AsyncProcess.run(
-                executablePath: "/bin/sh",
-                arguments: ["-c", "echo $$ > \"$1\"; sleep 60", "pingscope-test", pidFileURL.path]
-            )
+        let task = Task { () -> Bool in
+            do {
+                _ = try await AsyncProcess.run(
+                    executablePath: "/bin/sh",
+                    arguments: ["-c", "echo $$ > \"$1\"; sleep 60", "pingscope-test", pidFileURL.path]
+                )
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
         }
 
         let processID = try await waitForProcessID(in: pidFileURL, timeout: .seconds(5))
         XCTAssertTrue(processIsAlive(processID))
         task.cancel()
-        let result = await task.value
+        let threwCancellation = await task.value
 
-        XCTAssertNotNil(result)
+        XCTAssertTrue(threwCancellation, "cancellation after launch must throw CancellationError, not return a plausible result")
         XCTAssertFalse(processIsAlive(processID), "cancellation must reap the launched process before returning")
 #endif
     }

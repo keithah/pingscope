@@ -788,22 +788,36 @@ final class BuildGraphOptimizationTests: XCTestCase {
         XCTAssertEqual(values.split(separator: "\n").map(String.init), ["3723.000", "93784.000", "3.970"])
     }
 
-    func testReleaseVersionIsConsistentAcrossAllBuildConfigurations() throws {
+    /// The single current release identity, derived from the project file.
+    /// Tests must not hardcode version literals: three artifacts once
+    /// enshrined 0.5.2 / 0.5.1 / 0.5.0 as simultaneously "current" while
+    /// disagreeing with each other.
+    private func currentReleaseVersion() throws -> (marketing: String, build: String) {
         let project = try String(
             contentsOf: try repositoryRoot().appendingPathComponent("PingScope.xcodeproj/project.pbxproj"),
             encoding: .utf8
         )
-        let marketingVersions = project
-            .components(separatedBy: .newlines)
-            .filter { $0.contains("MARKETING_VERSION =") }
-        let buildVersions = project
-            .components(separatedBy: .newlines)
-            .filter { $0.contains("CURRENT_PROJECT_VERSION =") }
+        func distinctValues(after key: String) -> Set<String> {
+            // Values may sit mid-line in single-line XCBuildConfiguration
+            // entries, so take the text after "KEY = " up to the next ";".
+            Set(project.components(separatedBy: .newlines).compactMap { line -> String? in
+                guard let keyRange = line.range(of: "\(key) = ") else { return nil }
+                let rest = line[keyRange.upperBound...]
+                guard let end = rest.firstIndex(of: ";") else { return nil }
+                return String(rest[..<end]).trimmingCharacters(in: .whitespaces)
+            })
+        }
+        let marketing = distinctValues(after: "MARKETING_VERSION")
+        let build = distinctValues(after: "CURRENT_PROJECT_VERSION")
+        XCTAssertEqual(marketing.count, 1, "MARKETING_VERSION must agree across all configurations: \(marketing)")
+        XCTAssertEqual(build.count, 1, "CURRENT_PROJECT_VERSION must agree across all configurations: \(build)")
+        return (try XCTUnwrap(marketing.first), try XCTUnwrap(build.first))
+    }
 
-        XCTAssertFalse(marketingVersions.isEmpty)
-        XCTAssertTrue(marketingVersions.allSatisfy { $0.contains("MARKETING_VERSION = 0.5.2;") })
-        XCTAssertFalse(buildVersions.isEmpty)
-        XCTAssertTrue(buildVersions.allSatisfy { $0.contains("CURRENT_PROJECT_VERSION = 97;") })
+    func testReleaseVersionIsConsistentAcrossAllBuildConfigurations() throws {
+        let release = try currentReleaseVersion()
+        XCTAssertFalse(release.marketing.isEmpty)
+        XCTAssertFalse(release.build.isEmpty)
     }
 
     func testBatteryAwareLifecycleWiringSeedsInitialStateAndSerializesUpdates() throws {
@@ -973,8 +987,11 @@ final class BuildGraphOptimizationTests: XCTestCase {
             encoding: .utf8
         )
 
-        XCTAssertFalse(site.contains("v0.4.0"))
-        XCTAssertTrue(site.contains("releases/download/v0.5.0/PingScope-v0.5.0.dmg"))
+        let release = try currentReleaseVersion()
+        XCTAssertTrue(
+            site.contains("releases/download/v\(release.marketing)/PingScope-v\(release.marketing).dmg"),
+            "site release fallback DMG must match the project MARKETING_VERSION (\(release.marketing))"
+        )
         XCTAssertTrue(publisher.contains("stamp_site_release_fallbacks"))
         XCTAssertTrue(publisher.contains("stamp_site_release_fallbacks \"${pages_dir}\" \"${version}\""))
     }
@@ -1005,14 +1022,21 @@ final class BuildGraphOptimizationTests: XCTestCase {
         }.sorted()
     }
 
-    func testReleaseNotesMatchBuild96AndCurrentPatchFeatures() throws {
+    func testReleaseNotesMatchCurrentReleaseAndPatchFeatures() throws {
         let root = try repositoryRoot()
         let notes = try String(
             contentsOf: root.appendingPathComponent("RELEASE_NOTES.md"),
             encoding: .utf8
         )
-        XCTAssertTrue(notes.contains("Version: 0.5.1"))
-        XCTAssertTrue(notes.contains("Build: 96"))
+        let release = try currentReleaseVersion()
+        XCTAssertTrue(
+            notes.contains("Version: \(release.marketing)"),
+            "RELEASE_NOTES.md Version must match the project MARKETING_VERSION (\(release.marketing))"
+        )
+        XCTAssertTrue(
+            notes.contains("Build: \(release.build)"),
+            "RELEASE_NOTES.md Build must match the project CURRENT_PROJECT_VERSION (\(release.build))"
+        )
         XCTAssertTrue(notes.contains("Live Activity and Dynamic Island settings default to off"))
         XCTAssertTrue(notes.contains("battery-aware adaptive monitoring"))
         XCTAssertTrue(notes.contains("outage alert"))

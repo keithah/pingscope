@@ -53,10 +53,45 @@ extension PingScopeModel {
         return names
     }
 
+    private final class WiFiLocationAuthorizationDelegate: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
+        var onAuthorized: (@Sendable () -> Void)?
+
+        nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+            guard manager.authorizationStatus == .authorizedAlways else { return }
+            onAuthorized?()
+        }
+    }
+
+    private static let wifiLocationDelegate = WiFiLocationAuthorizationDelegate()
+    private static let wifiLocationManager: CLLocationManager = {
+        let manager = CLLocationManager()
+        manager.delegate = wifiLocationDelegate
+        return manager
+    }()
+    private static var didRequestWiFiLocationAuthorization = false
+
+    static func installWiFiAuthorizationHandler(_ handler: @escaping @Sendable () -> Void) {
+        wifiLocationDelegate.onAuthorized = handler
+    }
+
     static func currentWiFiName() -> String? {
         guard hasWiFiInfoEntitlement,
               CLLocationManager.locationServicesEnabled() else { return nil }
-        guard CLLocationManager().authorizationStatus == .authorizedAlways else { return nil }
+        let status = wifiLocationManager.authorizationStatus
+        if status == .notDetermined {
+            // Nothing in the app previously requested authorization (and macOS
+            // apps are granted WhenInUse, never Always), so SSIDs were
+            // silently never recorded. Prompt once, only in builds that hold
+            // the Wi-Fi Information entitlement and can actually use it.
+            if !didRequestWiFiLocationAuthorization {
+                didRequestWiFiLocationAuthorization = true
+                wifiLocationManager.requestWhenInUseAuthorization()
+            }
+            return nil
+        }
+        // macOS has no WhenInUse authorization status: a granted
+        // requestWhenInUseAuthorization() reports as authorizedAlways here.
+        guard status == .authorizedAlways else { return nil }
         return CWWiFiClient.shared().interface()?.ssid()
     }
 

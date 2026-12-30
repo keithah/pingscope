@@ -19,11 +19,13 @@ private actor CloudSyncHostVersionRegistry {
     private static let defaultsKey = "PingScope.CloudSync.HostModifiedAt"
     private static let configDefaultsKey = "PingScope.CloudSync.HostConfig"
     private static let pendingDeletionDefaultsKey = "PingScope.CloudSync.PendingHostDeletions"
+    private static let pendingSampleDeletionDefaultsKey = "PingScope.CloudSync.PendingSampleDeletions"
     private let defaults: UserDefaults
     private let onPersist: @Sendable () -> Void
     private var modifiedAtByID: [UUID: Date]
     private var configByID: [UUID: HostConfig]
     private var pendingDeletionIDs: Set<UUID>
+    private var pendingSampleDeletionIDs: Set<UUID>
 
     init(
         suiteName: String? = nil,
@@ -53,6 +55,10 @@ private actor CloudSyncHostVersionRegistry {
         })
         self.pendingDeletionIDs = Set(
             (defaults.stringArray(forKey: Self.pendingDeletionDefaultsKey) ?? [])
+                .compactMap(UUID.init(uuidString:))
+        )
+        self.pendingSampleDeletionIDs = Set(
+            (defaults.stringArray(forKey: Self.pendingSampleDeletionDefaultsKey) ?? [])
                 .compactMap(UUID.init(uuidString:))
         )
     }
@@ -116,6 +122,31 @@ private actor CloudSyncHostVersionRegistry {
         persist()
     }
 
+    func pendingSampleDeletions() -> Set<UUID> { pendingSampleDeletionIDs }
+
+    func markPendingSampleDeletions(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        pendingSampleDeletionIDs.formUnion(ids)
+        // Bound the durable queue: while sync is off, retention-pruned IDs
+        // accumulate here with no drain. Past the cap, drop arbitrary
+        // tombstones (their cloud copies may resurrect) rather than growing
+        // UserDefaults without limit.
+        let cap = 50_000
+        if pendingSampleDeletionIDs.count > cap {
+            let excess = pendingSampleDeletionIDs.count - cap
+            for id in pendingSampleDeletionIDs.prefix(excess) {
+                pendingSampleDeletionIDs.remove(id)
+            }
+        }
+        persist()
+    }
+
+    func confirmSampleDeletions(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        pendingSampleDeletionIDs.subtract(ids)
+        persist()
+    }
+
     private func persist() {
         defaults.set(
             Dictionary(uniqueKeysWithValues: modifiedAtByID.map { ($0.key.uuidString, $0.value.timeIntervalSince1970) }),
@@ -134,6 +165,10 @@ private actor CloudSyncHostVersionRegistry {
         defaults.set(
             pendingDeletionIDs.map(\.uuidString).sorted(),
             forKey: Self.pendingDeletionDefaultsKey
+        )
+        defaults.set(
+            pendingSampleDeletionIDs.map(\.uuidString).sorted(),
+            forKey: Self.pendingSampleDeletionDefaultsKey
         )
         onPersist()
     }
@@ -163,7 +198,15 @@ private actor CloudSyncRemoteReceiver {
         let sampleRecords = records.filter {
             $0.recordType == PingScopeCloudKitModel.RecordType.pingSample
         }
-        try? await CloudSyncRemoteChangeApplier.apply(sampleRecords: sampleRecords, to: historyStore)
+        // Never resurrect samples this device has already deleted locally
+        // and is still trying to delete in CloudKit (pending tombstones),
+        // e.g. when a fresh engine refetches before the deletion drain.
+        let pendingSampleDeletions = await versions.pendingSampleDeletions()
+        let visibleSampleRecords = sampleRecords.filter { record in
+            guard let id = UUID(uuidString: record.recordID.recordName) else { return true }
+            return !pendingSampleDeletions.contains(id)
+        }
+        try? await CloudSyncRemoteChangeApplier.apply(sampleRecords: visibleSampleRecords, to: historyStore)
 
         var hostState = hostStore.load().state ?? SharedHostStoreState(hosts: [])
         let originalHostState = hostState
@@ -200,6 +243,10 @@ private actor CloudSyncRemoteReceiver {
             .filter { $0.recordType == PingScopeCloudKitModel.RecordType.pingSample }
             .map(\.recordID)
         try? await CloudSyncRemoteChangeApplier.deleteSampleRecordIDs(sampleDeletionIDs, from: historyStore)
+        let remotelyDeletedSampleIDs = sampleDeletionIDs.compactMap { UUID(uuidString: $0.recordName) }
+        if !remotelyDeletedSampleIDs.isEmpty {
+            await versions.confirmSampleDeletions(remotelyDeletedSampleIDs)
+        }
 
         let confirmedDeletionIDs = Set(deletions.compactMap { deletion -> UUID? in
             guard deletion.recordType == PingScopeCloudKitModel.RecordType.monitoredHost else { return nil }
@@ -370,6 +417,7 @@ public actor PingScopeCloudSyncService {
         guard isCurrentTransition(transition), requestedSyncEnabled else { return }
         guard !isSyncEnabled else {
             await drainPendingHostDeletions()
+            schedulePendingSampleDeletionDrain()
             guard isCurrentLifecycle(transition) else { return }
             await uploadHosts(hosts)
             guard isCurrentLifecycle(transition) else { return }
@@ -385,6 +433,7 @@ public actor PingScopeCloudSyncService {
         }
         isSyncEnabled = true
         await drainPendingHostDeletions()
+        schedulePendingSampleDeletionDrain()
         guard isCurrentLifecycle(transition) else { return }
         // start() fetches and applies remote changes first. Read the reconciled
         // shared store afterward so a remote edit/deletion is not overwritten by
@@ -406,6 +455,7 @@ public actor PingScopeCloudSyncService {
         let transition = lifecycleGeneration
         isSyncEnabled = true
         await drainPendingHostDeletions()
+        schedulePendingSampleDeletionDrain()
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
         let pendingDeletionIDs = await versions.pendingDeletions()
         guard isCurrentLifecycle(transition), requestedSyncEnabled else { return }
@@ -442,6 +492,7 @@ public actor PingScopeCloudSyncService {
         let drained = await flushSampleDrain()
         if drained {
             await drainPendingHostDeletions()
+            schedulePendingSampleDeletionDrain()
         }
         return drained
     }
@@ -564,18 +615,24 @@ public actor PingScopeCloudSyncService {
                     scheduledRetryDelay = retryDelay(for: error)
                 } else {
                     shouldStopDrain = true
+                    if let error, Self.isServerTransientDeferred(error) {
+                        scheduledRetryDelay = deferredRetryDelay()
+                    }
                 }
             case let .confirmation(confirmation):
                 let requestedIDs = Set(samples.map(\.id))
                 let confirmedIDs = Set(confirmation.confirmedRecordIDs.compactMap {
                     UUID(uuidString: $0.recordName)
                 }).intersection(requestedIDs)
-                let failedErrors = [UUID: CKError](uniqueKeysWithValues: confirmation.failedRecordSaveErrors.compactMap {
-                    guard let id = UUID(uuidString: $0.key.recordName), requestedIDs.contains(id) else {
-                        return nil
-                    }
-                    return (id, $0.value)
-                })
+                let failedErrors = Dictionary(
+                    confirmation.failedRecordSaveErrors.compactMap { key, error -> (UUID, CKError)? in
+                        guard let id = UUID(uuidString: key.recordName), requestedIDs.contains(id) else {
+                            return nil
+                        }
+                        return (id, error)
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 let terminalIDs = Set(failedErrors.compactMap { id, error in
                     sampleSaveDisposition(for: error) == .terminal ? id : nil
                 })
@@ -586,6 +643,20 @@ public actor PingScopeCloudSyncService {
                     sampleSaveDisposition(for: $0) == .deferred
                 }) {
                     shouldStopDrain = true
+                    // Account/lifecycle deferred errors (not-authenticated,
+                    // operation-cancelled, ...) deliberately wait for the
+                    // lifecycle/account-recovery signal instead of polling.
+                    // Server-transient deferred errors (quota, internal,
+                    // unknown) have no such signal guaranteed, so schedule a
+                    // capped-backoff retry for those.
+                    if failedErrors.values.contains(where: { Self.isServerTransientDeferred($0) }) {
+                        scheduledRetryDelay = max(scheduledRetryDelay ?? .zero, deferredRetryDelay())
+                    }
+                }
+                if !terminalIDs.isEmpty {
+                    DebugLog.write(
+                        "cloud sample upload terminal errors quarantined count=\(terminalIDs.count) codes=\(terminalIDs.sorted(by: { $0.uuidString < $1.uuidString }).compactMap { failedErrors[$0]?.code.rawValue })"
+                    )
                 }
                 let unknownIDs = requestedIDs
                     .subtracting(confirmedIDs)
@@ -598,7 +669,9 @@ public actor PingScopeCloudSyncService {
                     if !unknownIDs.isEmpty {
                         retryCandidates.append(Self.defaultSampleRetryDelay)
                     }
-                    scheduledRetryDelay = retryCandidates.max()
+                    if let candidate = retryCandidates.max() {
+                        scheduledRetryDelay = max(scheduledRetryDelay ?? .zero, candidate)
+                    }
                 }
                 if sampleIDsAwaitingLocalAcknowledgement.isEmpty { break }
             }
@@ -666,8 +739,13 @@ public actor PingScopeCloudSyncService {
         case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
              .zoneBusy, .batchRequestFailed:
             .retry
-        case .invalidArguments, .constraintViolation, .serverRejectedRequest,
-             .assetFileNotFound, .permissionFailure:
+        case .invalidArguments, .constraintViolation:
+            // Only demonstrably deterministic per-record poison is terminal
+            // (marked synced locally and never re-offered). Everything else
+            // that used to be here — serverRejectedRequest,
+            // assetFileNotFound, permissionFailure — is plausibly transient
+            // or account-related, so it defers to the outbox instead of
+            // silently stranding the batch's cloud copies.
             .terminal
         default:
             // Account/lifecycle and unfamiliar failures are not proof that a
@@ -679,6 +757,23 @@ public actor PingScopeCloudSyncService {
 
     private func isRetryableSampleSaveError(_ error: CKError) -> Bool {
         sampleSaveDisposition(for: error) == .retry
+    }
+
+    private func deferredRetryDelay() -> Duration {
+        .seconds(min(1 << min(consecutiveRetryCount, 6), 60))
+    }
+
+    private static func isServerTransientDeferred(_ error: CKError) -> Bool {
+        // CKError.Code raw value 1 is UnknownError (not exposed as a case on
+        // every SDK). serverRejectedRequest/permissionFailure are deferred
+        // (not terminal) since the terminal narrowing; without a retry they
+        // would stall the outbox on an idle app until the next sample/toggle.
+        switch error.code {
+        case .quotaExceeded, .internalError, .serverRejectedRequest, .permissionFailure:
+            return true
+        default:
+            return error.code.rawValue == 1
+        }
     }
 
     private func retryDelay(for error: CKError) -> Duration {
@@ -836,6 +931,58 @@ public actor PingScopeCloudSyncService {
         await versions.confirmDeletion(id)
     }
 
+    /// Records sample deletions durably before attempting upload, mirroring
+    /// host tombstones: a failed/interrupted upload is retried on the next
+    /// enable instead of leaving cloud copies to resurrect locally-pruned
+    /// history on other devices (and this one, after a token reset).
+    public func deleteSamples(ids: [UUID]) async {
+        await markSampleDeletions(ids)
+        await drainPendingSampleDeletions()
+    }
+
+    /// Durably queues sample deletions without attempting upload, so local
+    /// deletion paths (prune loops, explicit deletes) never wait on
+    /// CloudKit round-trips. Drain separately (or on next enable).
+    public func markSampleDeletions(_ ids: [UUID]) async {
+        guard !ids.isEmpty else { return }
+        await versions.markPendingSampleDeletions(ids)
+    }
+
+    /// Runs the pending-deletion drain detached so enabling sync (and the
+    /// activation state derived from it) never waits on a backlog of up to
+    /// ~250 CloudKit deletion batches. The coordinator serializes uploads,
+    /// and failures stay queued for the next drain.
+    private func schedulePendingSampleDeletionDrain() {
+        Task.detached { [weak self] in
+            await self?.drainPendingSampleDeletions()
+        }
+    }
+
+    public func drainPendingSampleDeletions() async {
+        let pendingIDs = await versions.pendingSampleDeletions().sorted { $0.uuidString < $1.uuidString }
+        let batchSize = 200
+        for startIndex in stride(from: 0, to: pendingIDs.count, by: batchSize) {
+            let endIndex = min(pendingIDs.count, startIndex + batchSize)
+            let batch = Array(pendingIDs[startIndex..<endIndex])
+            guard await uploadSampleDeletions(batch) else { continue }
+            await versions.confirmSampleDeletions(batch)
+        }
+    }
+
+    private func uploadSampleDeletions(_ ids: [UUID]) async -> Bool {
+        guard !ids.isEmpty else { return true }
+        let recordIDs = ids.map {
+            CKRecord.ID(recordName: $0.uuidString, zoneID: PingScopeCloudKitModel.zoneID)
+        }
+        do {
+            return try await coordinator.upload(samples: [], hosts: [], deletions: recordIDs)
+        } catch let error as CKError where error.code == .unknownItem {
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func status() async -> PingScopeCloudSyncStatus {
         await coordinator.status
     }
@@ -870,7 +1017,17 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
     }
 
     public func deleteSamples(ids: [UUID]) async throws {
+        // Delete locally first: if the local delete fails, no cloud
+        // tombstone is queued for rows that still exist here. Then queue
+        // the cloud deletion durably and drain detached (retries on next
+        // enable if needed) so callers never wait on upload round-trips.
         try await destination.deleteSamples(ids: ids)
+        await service.markSampleDeletions(ids)
+        Task.detached { await service.drainPendingSampleDeletions() }
+    }
+
+    public func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] {
+        await destination.sampleIDs(olderThan: cutoff, limit: limit)
     }
 
     public func unsyncedSamples(limit: Int) async throws -> [PingResult] {
@@ -917,6 +1074,35 @@ public struct CloudSyncingHistoryStore: PingHistoryStore {
         try await destination.exportSamples(host: host, since: since, format: format, to: url)
     }
 
-    public func prune(olderThan cutoff: Date) async { await destination.prune(olderThan: cutoff) }
-    public func deleteAll() async { await destination.deleteAll() }
+    public func prune(olderThan cutoff: Date) async {
+        // Mirror the prune to CloudKit chunk by chunk so cloud copies do
+        // not grow without bound or resurrect pruned history on peers.
+        // Progress-guarded: if the local delete keeps failing (or a store
+        // enumerates IDs it cannot delete), stop instead of spinning on
+        // the same chunk forever. Retention pruning inside the local
+        // store on append is captured separately via the store's
+        // retention-prune handler.
+        var previousIDs: [UUID]?
+        while true {
+            let ids = await destination.sampleIDs(olderThan: cutoff, limit: 1_000)
+            guard !ids.isEmpty, ids != previousIDs else { break }
+            previousIDs = ids
+            do {
+                try await destination.deleteSamples(ids: ids)
+            } catch {
+                break
+            }
+            await service.markSampleDeletions(ids)
+        }
+        await destination.prune(olderThan: cutoff)
+        // One drain for the whole prune, not one per chunk.
+        await service.drainPendingSampleDeletions()
+    }
+    public func deleteAll() async {
+        // Local reset only. Propagating deleteAll would erase every
+        // device's synced history from the shared private database on a
+        // single device's reset; targeted deleteSamples/prune (retention,
+        // explicit deletion) are the operations mirrored to CloudKit.
+        await destination.deleteAll()
+    }
 }

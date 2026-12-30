@@ -22,6 +22,16 @@ struct BroadOutageAlertCoordinator {
         let alertableHostIDs = Self.alertableHostIDs(hosts)
         guard rules.isEnabled, alertableHostIDs.count > 1 else {
             aggregateInternetOutageActive = false
+            // Detection state must not outlive the configuration that produced
+            // it: a flag left set while alerts are disabled would suppress
+            // every alert for the next outage after re-enabling until a
+            // healthy sample happens to arrive. Only clear on disabled —
+            // with a single alertable host the diagnosis path owns recovery
+            // delivery (pathRecoveredAlertIfNeeded), and clearing here on
+            // every sample would lose that one-host recovery alert.
+            if !rules.isEnabled {
+                pathAlertActive = false
+            }
             return nil
         }
 
@@ -51,16 +61,25 @@ struct BroadOutageAlertCoordinator {
 
         if aggregateInternetOutageActive, failedHostIDs.isEmpty {
             aggregateInternetOutageActive = false
-            if pathAlertActive, shouldDeliverPathRecovered(rules: rules) {
+            // The path has been observed recovered, so clear the flag whether
+            // or not a recovery notification is currently deliverable.
+            // Leaving it set would black out all alerts for a later outage
+            // that begins while recovery delivery is disabled.
+            let wasPathAlertActive = pathAlertActive
+            pathAlertActive = false
+            if wasPathAlertActive, shouldDeliverPathRecovered(rules: rules) {
                 return .pathRecovered
             }
         }
         return nil
     }
 
+    /// Called only when the path has been observed fully reachable. Clearing
+    /// is unconditional; delivery depends on the current rules.
     mutating func pathRecoveredAlertIfNeeded(rules: NotificationRuleSet) -> AlertDecision? {
-        guard pathAlertActive, shouldDeliverPathRecovered(rules: rules) else { return nil }
+        let wasPathAlertActive = pathAlertActive
         pathAlertActive = false
+        guard wasPathAlertActive, shouldDeliverPathRecovered(rules: rules) else { return nil }
         return .pathRecovered
     }
 

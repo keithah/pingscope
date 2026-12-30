@@ -282,13 +282,14 @@ public actor WidgetSnapshotStore {
             return false
         }
         defaults.set(data, forKey: key)
-        if defaults.data(forKey: Self.legacyKey) == nil {
-            do {
-                let legacyData = try encoder.encode(LegacyWidgetData(snapshot: snapshot))
-                defaults.set(legacyData, forKey: Self.legacyKey)
-            } catch {
-                logger?("legacy widget snapshot encode failed: \(error)")
-            }
+        // Refresh the legacy blob on every save: it is the widget's fallback
+        // when the primary snapshot fails to decode, and a write-once blob
+        // would freeze that fallback at first-install data forever.
+        do {
+            let legacyData = try encoder.encode(LegacyWidgetData(snapshot: snapshot))
+            defaults.set(legacyData, forKey: Self.legacyKey)
+        } catch {
+            logger?("legacy widget snapshot encode failed: \(error)")
         }
         return true
     }
@@ -322,7 +323,10 @@ private struct LegacyWidgetData: Codable, Equatable, Sendable {
             }
             latest[sample.hostID] = sample
         }
-        let healthByHost = Dictionary(uniqueKeysWithValues: snapshot.health.map { ($0.hostID, $0) })
+        let healthByHost = Dictionary(
+            snapshot.health.map { ($0.hostID, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         self.hosts = snapshot.hosts.map {
             SimplifiedHost(id: $0.id, name: $0.displayName, address: $0.address)
         }

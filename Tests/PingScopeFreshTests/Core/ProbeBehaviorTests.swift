@@ -100,6 +100,25 @@ final class ProbeBehaviorTests: XCTestCase {
         XCTAssertTrue(wasCancelled)
     }
 
+    func testTimeoutProbeReturnsBoundedWhenWrappedProbeIgnoresCancellation() async {
+        struct NeverReturningProbe: PingProbe {
+            func measure(_ host: HostConfig) async -> PingResult {
+                await withCheckedContinuation { (_: CheckedContinuation<PingResult, Never>) in
+                    // Never resumed: simulates a transport wedged ignoring
+                    // cancellation. The timeout must still return.
+                }
+            }
+        }
+        let host = HostConfig(displayName: "Wedged", address: "example.com", timeout: .milliseconds(10))
+        let probe = TimeoutProbe(wrapping: NeverReturningProbe())
+
+        let started = Date()
+        let result = await probe.measure(host)
+
+        XCTAssertEqual(result.failureReason, .timeout)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "TimeoutProbe must abandon a non-cooperative probe instead of joining it forever")
+    }
+
     func testTimeoutProbeCancellationDoesNotReportTimeout() async {
         let host = HostConfig(displayName: "Slow", address: "example.com", timeout: .seconds(60))
         let probe = TimeoutProbe(wrapping: CancellableSlowProbe())

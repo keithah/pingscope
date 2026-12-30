@@ -234,6 +234,52 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(samples.map { Int($0.latency?.milliseconds ?? 0) }, [20])
     }
 
+    func testSQLiteHistoryStoreSampleIDsOlderThanReturnsOldestFirstWithLimit() async throws {
+        let url = temporaryHistoryURL()
+        let hostID = UUID()
+        let host = HostConfig(id: hostID, displayName: "Example", address: "example.com")
+        let base = Date(timeIntervalSince1970: 2_000)
+        let store = SQLiteHistoryStore(url: url, retention: .days(3650))
+        let old1 = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: base).withHostMetadata(from: host)
+        let old2 = PingResult.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(10)).withHostMetadata(from: host)
+        let recent = PingResult.success(hostID: hostID, latency: .milliseconds(30), timestamp: base.addingTimeInterval(100)).withHostMetadata(from: host)
+        await store.append([old1, old2, recent])
+
+        let cutoff = base.addingTimeInterval(50)
+        let allOlder = await store.sampleIDs(olderThan: cutoff, limit: 10)
+        XCTAssertEqual(allOlder, [old1.id, old2.id])
+        let firstOnly = await store.sampleIDs(olderThan: cutoff, limit: 1)
+        XCTAssertEqual(firstOnly, [old1.id])
+        let none = await store.sampleIDs(olderThan: cutoff, limit: 0)
+        XCTAssertEqual(none, [])
+    }
+
+    func testRetentionPruneHandlerFiresWithPrunedIDsAfterAppend() async throws {
+        final class IDRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ids: [UUID] = []
+            func record(_ newIDs: [UUID]) { lock.withLock { ids.append(contentsOf: newIDs) } }
+            var recorded: [UUID] { lock.withLock { ids } }
+        }
+        let url = temporaryHistoryURL()
+        let hostID = UUID()
+        let host = HostConfig(id: hostID, displayName: "Example", address: "example.com")
+        let base = Date(timeIntervalSince1970: 2_000)
+        let store = SQLiteHistoryStore(url: url, retention: .seconds(60))
+        let recorder = IDRecorder()
+        store.setRetentionPruneHandler { ids in recorder.record(ids) }
+
+        let old = PingResult.success(hostID: hostID, latency: .milliseconds(10), timestamp: base).withHostMetadata(from: host)
+        await store.append(old)
+        await store.append(.success(hostID: hostID, latency: .milliseconds(20), timestamp: base.addingTimeInterval(120)).withHostMetadata(from: host))
+
+        // Handler fires detached after commit; poll briefly.
+        for _ in 0..<50 where recorder.recorded.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(recorder.recorded, [old.id])
+    }
+
     func testLocalBatchRetentionPrunePreservesBackfilledRowsInsertedInSameBatch() async throws {
         let url = temporaryHistoryURL()
         let host = HostConfig(displayName: "Backfill", address: "backfill.example.com")
@@ -1545,7 +1591,7 @@ final class HistoryStoreTests: XCTestCase {
         )
     }
 
-    func testWidgetSnapshotStoreDoesNotRewriteExistingLegacyBlob() async throws {
+    func testWidgetSnapshotStoreRefreshesLegacyBlobOnEverySave() async throws {
         let suiteName = "pingscope-widget-legacy-once-tests-\(UUID().uuidString)"
         let store = WidgetSnapshotStore(suiteName: suiteName, key: "snapshot")
         let inspectionDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1571,7 +1617,20 @@ final class HistoryStoreTests: XCTestCase {
             generatedAt: Date(timeIntervalSince1970: 7_001)
         ))
 
-        XCTAssertEqual(inspectionDefaults.data(forKey: WidgetSnapshotStore.legacyKey), firstLegacyBlob)
+        // The legacy blob is the widget's fallback when the primary snapshot
+        // fails to decode: it must track the latest save, not freeze at the
+        // first-ever write.
+        let refreshedLegacyBlob = try XCTUnwrap(inspectionDefaults.data(forKey: WidgetSnapshotStore.legacyKey))
+        XCTAssertNotEqual(refreshedLegacyBlob, firstLegacyBlob)
+        struct LegacyMirror: Decodable {
+            var lastUpdate: Date
+        }
+        let widgetDecoder = JSONDecoder()
+        widgetDecoder.dateDecodingStrategy = .iso8601
+        XCTAssertEqual(
+            try widgetDecoder.decode(LegacyMirror.self, from: refreshedLegacyBlob).lastUpdate,
+            Date(timeIntervalSince1970: 7_001)
+        )
     }
 
     private func temporaryHistoryURL() -> URL {

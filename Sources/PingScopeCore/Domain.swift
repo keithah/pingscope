@@ -512,17 +512,58 @@ public struct StarlinkTelemetry: Codable, Equatable, Sendable {
         countryCode: String? = nil,
         activeAlerts: [String] = []
     ) {
-        self.state = state
-        self.popPingDropRate = popPingDropRate.map(Self.clampedDropRate)
-        self.downlinkThroughputBps = downlinkThroughputBps
-        self.uplinkThroughputBps = uplinkThroughputBps
-        self.fractionObstructed = fractionObstructed
-        self.last24hObstructedSeconds = last24hObstructedSeconds
-        self.uptimeSeconds = uptimeSeconds
-        self.hardwareVersion = hardwareVersion
-        self.softwareVersion = softwareVersion
-        self.countryCode = countryCode
-        self.activeAlerts = activeAlerts
+        self.state = state.map(Self.truncatedString)
+        self.popPingDropRate = popPingDropRate.flatMap(Self.sanitizedRate)
+        self.downlinkThroughputBps = downlinkThroughputBps.flatMap(Self.sanitizedNonNegative)
+        self.uplinkThroughputBps = uplinkThroughputBps.flatMap(Self.sanitizedNonNegative)
+        self.fractionObstructed = fractionObstructed.flatMap(Self.sanitizedRate)
+        self.last24hObstructedSeconds = last24hObstructedSeconds.flatMap(Self.sanitizedNonNegative)
+        self.uptimeSeconds = uptimeSeconds.flatMap(Self.sanitizedNonNegative)
+        self.hardwareVersion = hardwareVersion.map(Self.truncatedString)
+        self.softwareVersion = softwareVersion.map(Self.truncatedString)
+        self.countryCode = countryCode.map { String($0.prefix(8)) }
+        self.activeAlerts = activeAlerts.prefix(32).map(Self.truncatedString)
+    }
+
+    // Custom Codable: the synthesized decoder assigns properties directly and
+    // would bypass the sanitizing initializer, letting a corrupt or hostile
+    // persisted/cloud payload re-arm non-finite values in noteSummary.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            state: try container.decodeIfPresent(String.self, forKey: .state),
+            popPingDropRate: try container.decodeIfPresent(Double.self, forKey: .popPingDropRate),
+            downlinkThroughputBps: try container.decodeIfPresent(Double.self, forKey: .downlinkThroughputBps),
+            uplinkThroughputBps: try container.decodeIfPresent(Double.self, forKey: .uplinkThroughputBps),
+            fractionObstructed: try container.decodeIfPresent(Double.self, forKey: .fractionObstructed),
+            last24hObstructedSeconds: try container.decodeIfPresent(Double.self, forKey: .last24hObstructedSeconds),
+            uptimeSeconds: try container.decodeIfPresent(Double.self, forKey: .uptimeSeconds),
+            hardwareVersion: try container.decodeIfPresent(String.self, forKey: .hardwareVersion),
+            softwareVersion: try container.decodeIfPresent(String.self, forKey: .softwareVersion),
+            countryCode: try container.decodeIfPresent(String.self, forKey: .countryCode),
+            activeAlerts: try container.decodeIfPresent([String].self, forKey: .activeAlerts) ?? []
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(state, forKey: .state)
+        try container.encodeIfPresent(popPingDropRate, forKey: .popPingDropRate)
+        try container.encodeIfPresent(downlinkThroughputBps, forKey: .downlinkThroughputBps)
+        try container.encodeIfPresent(uplinkThroughputBps, forKey: .uplinkThroughputBps)
+        try container.encodeIfPresent(fractionObstructed, forKey: .fractionObstructed)
+        try container.encodeIfPresent(last24hObstructedSeconds, forKey: .last24hObstructedSeconds)
+        try container.encodeIfPresent(uptimeSeconds, forKey: .uptimeSeconds)
+        try container.encodeIfPresent(hardwareVersion, forKey: .hardwareVersion)
+        try container.encodeIfPresent(softwareVersion, forKey: .softwareVersion)
+        try container.encodeIfPresent(countryCode, forKey: .countryCode)
+        try container.encode(activeAlerts, forKey: .activeAlerts)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, popPingDropRate, downlinkThroughputBps, uplinkThroughputBps
+        case fractionObstructed, last24hObstructedSeconds, uptimeSeconds
+        case hardwareVersion, softwareVersion, countryCode, activeAlerts
     }
 
     public var noteSummary: String {
@@ -530,11 +571,11 @@ public struct StarlinkTelemetry: Codable, Equatable, Sendable {
         if let state, !state.isEmpty {
             parts.append("state=\(state)")
         }
-        if let popPingDropRate {
-            parts.append("drop=\(Int((popPingDropRate * 100).rounded()))%")
+        if let popPingDropRate, let percent = Self.percentText(popPingDropRate) {
+            parts.append("drop=\(percent)%")
         }
-        if let fractionObstructed {
-            parts.append("obstructed=\(Int((fractionObstructed * 100).rounded()))%")
+        if let fractionObstructed, let percent = Self.percentText(fractionObstructed) {
+            parts.append("obstructed=\(percent)%")
         }
         if !activeAlerts.isEmpty {
             parts.append("alerts=\(activeAlerts.joined(separator: "|"))")
@@ -542,8 +583,27 @@ public struct StarlinkTelemetry: Codable, Equatable, Sendable {
         return parts.isEmpty ? "Starlink dish status" : parts.joined(separator: " ")
     }
 
-    private static func clampedDropRate(_ value: Double) -> Double {
-        min(1, max(0, value))
+    /// Rates must be finite fractions; anything else (inf/NaN from a hostile
+    /// or buggy dish, or a corrupt persisted payload) becomes nil.
+    public static func sanitizedRate(_ value: Double) -> Double? {
+        guard value.isFinite else { return nil }
+        return min(1, max(0, value))
+    }
+
+    /// Throughputs/uptimes must be finite and non-negative; absurd magnitudes
+    /// are clamped so downstream formatting/persistence stays sane.
+    public static func sanitizedNonNegative(_ value: Double) -> Double? {
+        guard value.isFinite, value >= 0 else { return nil }
+        return min(value, 1e15)
+    }
+
+    public static func truncatedString(_ value: String) -> String {
+        String(value.prefix(128))
+    }
+
+    private static func percentText(_ value: Double) -> Int? {
+        guard let sanitized = sanitizedRate(value) else { return nil }
+        return Int((sanitized * 100).rounded())
     }
 }
 

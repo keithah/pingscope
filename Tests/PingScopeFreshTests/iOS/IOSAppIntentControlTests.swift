@@ -304,6 +304,48 @@ final class IOSAppIntentControlTests: XCTestCase {
         XCTAssertEqual(store.takePending(), request)
         XCTAssertNil(store.takePending())
     }
+
+    func testIntentRequestDecodesWidgetExtensionWireForms() throws {
+        // The widget extension enqueues its own payload-free enum type under
+        // the same defaults key. Its synthesized wire form is the keyed
+        // object; a plain-string form must also decode so neither writer
+        // can silently lose a Control Center start/stop.
+        let decoder = JSONDecoder()
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#"{"start":{}}"#.utf8)),
+            .start(hostID: nil)
+        )
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#"{"stop":{}}"#.utf8)),
+            .stop
+        )
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#""start""#.utf8)),
+            .start(hostID: nil)
+        )
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#""stop""#.utf8)),
+            .stop
+        )
+        let hostID = UUID()
+        XCTAssertEqual(
+            try decoder.decode(PingScopeIOSIntentRequest.self, from: Data(#"{"start":{"hostID":"\#(hostID.uuidString)"}}"#.utf8)),
+            .start(hostID: hostID)
+        )
+    }
+
+    func testIntentCommandStoreDoesNotConsumeUndecodablePayload() {
+        let suiteName = "IOSAppIntentCommandTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = PingScopeIOSIntentCommandStore(defaults: defaults)
+        defaults.set(Data("not-json".utf8), forKey: PingScopeIOSIntentCommandStore.defaultKey)
+
+        XCTAssertNil(store.takePending())
+        // The payload must survive a failed decode instead of being
+        // destroyed before the decode attempt.
+        XCTAssertNotNil(defaults.data(forKey: PingScopeIOSIntentCommandStore.defaultKey))
+    }
 }
 
 private func makeSnapshot(

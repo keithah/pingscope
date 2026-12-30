@@ -91,6 +91,11 @@ public protocol PingHistoryStore: Sendable {
     /// reuse an already-loaded prefix and query only the new tail.
     func historyMutationRevision() async -> UInt64
     func exportSamples(host: HostConfig, since: Date, format: HistoryExportFormat, to url: URL) async throws -> Int
+    /// IDs of stored samples older than `cutoff` (oldest first, capped).
+    /// Sync layers use this to propagate prune to CloudKit (deleteAll is
+    /// intentionally local-only — see CloudSyncingHistoryStore); the
+    /// default implementation returns [] for stores that cannot enumerate.
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID]
     func prune(olderThan cutoff: Date) async
     func deleteAll() async
 }
@@ -121,6 +126,8 @@ public extension PingHistoryStore {
     }
 
     func deleteSamples(ids: [UUID]) async throws {}
+
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] { [] }
 
     func unsyncedSamples(limit: Int) async throws -> [PingResult] { [] }
     func markSamplesSynced(ids: [UUID]) async throws {}
@@ -341,6 +348,17 @@ public final class SQLiteHistoryStore: PingHistoryStore, @unchecked Sendable {
         try await worker.exportSamples(host: host, since: since, format: format, to: url)
     }
 
+    public func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] {
+        await worker.sampleIDs(olderThan: cutoff, limit: limit)
+    }
+
+    /// Installs the handler fired after append-driven retention pruning
+    /// commits (see worker documentation). Sync compositions use this to
+    /// mirror retention deletions to CloudKit.
+    public func setRetentionPruneHandler(_ handler: (@Sendable ([UUID]) async -> Void)?) {
+        worker.setRetentionPruneHandler(handler)
+    }
+
     public func prune(olderThan cutoff: Date) async {
         await worker.prune(olderThan: cutoff)
     }
@@ -367,6 +385,11 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
     private var mutationRevision: UInt64 = 0
     private let sqliteVariableNumberLimitOverride: Int?
     private let transactionObserver: (@Sendable (SQLiteHistoryTransactionEvent) -> Void)?
+    /// Fired (detached) after append-driven retention pruning commits, with
+    /// the IDs that were pruned. Lets sync layers mirror retention deletions
+    /// to CloudKit. Explicit prune() does not fire it (the syncing wrapper
+    /// propagates those itself). Set via setRetentionPruneHandler.
+    private var retentionPruneHandler: (@Sendable ([UUID]) async -> Void)?
     private let remoteUpsertChunkSize: Int
     private let failingRemoteUpsertChunk: Int?
 
@@ -393,6 +416,10 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         finalizeCachedStatements()
     }
 
+    func setRetentionPruneHandler(_ handler: (@Sendable ([UUID]) async -> Void)?) {
+        queue.sync { retentionPruneHandler = handler }
+    }
+
     func append(_ result: PingResult) async {
         await append([result])
     }
@@ -415,6 +442,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         guard !results.isEmpty else { return }
         try openIfNeeded()
         var pruneAttemptTimestamp: Date?
+        var prunedIDs: [UUID] = []
         try withImmediateTransaction {
             let newestTimestamp = try insertRows(results, synced: false, replacingExisting: false)
             if let newestTimestamp,
@@ -426,17 +454,25 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 // delivered in this batch. CloudKit can legitimately backfill
                 // older samples, so those rows must survive their insert transaction.
                 let pruneAnchor = min(newestTimestamp, Date())
-                try pruneSync(
+                prunedIDs = try pruneSync(
                     olderThan: pruneAnchor.addingTimeInterval(-retention.seconds),
                     excludingIDs: results.map(\.id)
                 )
-                pruneAttemptTimestamp = newestTimestamp
+                // Clamped anchor, not the raw sample timestamp: storing a
+                // future newestTimestamp here would stall `shouldPrune`
+                // until the wall clock caught up (process lifetime).
+                pruneAttemptTimestamp = pruneAnchor
             }
         }
         revision &+= 1
         if let pruneAttemptTimestamp {
             mutationRevision &+= 1
             lastPruneAttempt = pruneAttemptTimestamp
+        }
+        if !prunedIDs.isEmpty, let retentionPruneHandler {
+            let handler = retentionPruneHandler
+            let ids = prunedIDs
+            Task.detached { await handler(ids) }
         }
     }
 
@@ -645,11 +681,41 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         }
     }
 
+    func sampleIDs(olderThan cutoff: Date, limit: Int) async -> [UUID] {
+        guard limit > 0 else { return [] }
+        do {
+            return try await performWithSQLiteRetry {
+                try self.openIfNeeded()
+                var ids: [UUID] = []
+                try self.withStatement(
+                    "SELECT id FROM ping_samples WHERE timestamp < ? ORDER BY timestamp ASC, id ASC LIMIT ?;"
+                ) { statement in
+                    sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
+                    sqlite3_bind_int(statement, 2, Int32(min(limit, 100_000)))
+                    while true {
+                        let result = sqlite3_step(statement)
+                        if result == SQLITE_DONE { break }
+                        guard result == SQLITE_ROW else {
+                            throw self.sqliteError(.stepFailed, code: result)
+                        }
+                        if let text = self.text(at: 0, in: statement), let id = UUID(uuidString: text) {
+                            ids.append(id)
+                        }
+                    }
+                }
+                return ids
+            }
+        } catch {
+            logger?("history sampleID query failed: \(error)")
+            return []
+        }
+    }
+
     func prune(olderThan cutoff: Date) async {
         do {
             try await performWithSQLiteRetry {
                 try self.openIfNeeded()
-                try self.pruneSync(olderThan: cutoff)
+                _ = try self.pruneSync(olderThan: cutoff)
                 self.lastPruneAttempt = Date()
                 self.revision &+= 1
                 self.mutationRevision &+= 1
@@ -1164,7 +1230,14 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
         return count
     }
 
-    private func pruneSync(olderThan cutoff: Date, excludingIDs: [UUID] = []) throws {
+    private func pruneSync(olderThan cutoff: Date, excludingIDs: [UUID] = []) throws -> [UUID] {
+        // Collect IDs about to be deleted when a retention-prune handler is
+        // installed, so sync layers can mirror the deletions. The handler
+        // fires only after the surrounding transaction commits.
+        var prunedIDs: [UUID] = []
+        if retentionPruneHandler != nil {
+            prunedIDs = try prunedSampleIDs(olderThan: cutoff, excludingIDs: excludingIDs)
+        }
         guard !excludingIDs.isEmpty else {
             try withStatement("DELETE FROM ping_samples WHERE timestamp < ?;") { statement in
                 sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
@@ -1173,7 +1246,7 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                     throw sqliteError(.stepFailed, code: result)
                 }
             }
-            return
+            return prunedIDs
         }
         let encodedIDs = try metadataEncoder.encode(excludingIDs.map(\.uuidString))
         guard let jsonIDs = String(data: encodedIDs, encoding: .utf8) else {
@@ -1192,6 +1265,41 @@ private final class SQLiteHistoryWorker: @unchecked Sendable {
                 throw sqliteError(.stepFailed, code: result)
             }
         }
+        return prunedIDs
+    }
+
+    private func prunedSampleIDs(olderThan cutoff: Date, excludingIDs: [UUID]) throws -> [UUID] {
+        var ids: [UUID] = []
+        func collect(_ sql: String, bindExclusions: (OpaquePointer) throws -> Void) throws {
+            try withStatement(sql) { statement in
+                sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
+                try bindExclusions(statement)
+                while true {
+                    let result = sqlite3_step(statement)
+                    if result == SQLITE_DONE { break }
+                    guard result == SQLITE_ROW else {
+                        throw sqliteError(.stepFailed, code: result)
+                    }
+                    if let text = text(at: 0, in: statement), let id = UUID(uuidString: text) {
+                        ids.append(id)
+                    }
+                }
+            }
+        }
+        if excludingIDs.isEmpty {
+            try collect("SELECT id FROM ping_samples WHERE timestamp < ?;") { _ in }
+        } else {
+            let encodedIDs = try metadataEncoder.encode(excludingIDs.map(\.uuidString))
+            guard let jsonIDs = String(data: encodedIDs, encoding: .utf8) else {
+                throw SQLiteHistoryError.stepFailed(code: SQLITE_MISMATCH, message: "unable to encode retention exclusions")
+            }
+            try collect(
+                "SELECT id FROM ping_samples WHERE timestamp < ? AND id NOT IN (SELECT value FROM json_each(?));"
+            ) { statement in
+                bindText(jsonIDs, to: 2, in: statement)
+            }
+        }
+        return ids
     }
 
     private func weeklyDigestSample(from statement: OpaquePointer) -> HistoryWeeklyDigestSample? {

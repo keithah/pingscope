@@ -331,18 +331,27 @@ struct UnitNumberField: View {
 
     private func commit(_ text: String) {
         guard let number = Self.number(from: text) else { return }
+        // Never write an unvalidated Double into a binding: callers turn
+        // these into Duration values, which trap on non-finite/huge input.
+        // No range clamping here: clamping on every keystroke rewrites the
+        // text while typing (e.g. "2" toward a 250ms-minimum interval).
+        // Consumers clamp semantically (storage sanitization, rule clamps).
         value = number
     }
 
     private static func text(for value: Double) -> String {
-        "\(Int(value.rounded()))"
+        guard value.isFinite else { return "0" }
+        return "\(Int(min(max(value.rounded(), -9e18), 9e18)))"
     }
 
     private static func number(from text: String) -> Double? {
         let cleaned = text.replacingOccurrences(of: ",", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
-        return Double(cleaned)
+        // Double("inf") / Double("nan") / Double("1e30") all parse; reject
+        // anything non-finite or beyond any sane field range outright.
+        guard let number = Double(cleaned), number.isFinite, abs(number) <= 1e9 else { return nil }
+        return number
     }
 }
 

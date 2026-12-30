@@ -158,6 +158,49 @@ public struct PingScopeIOSStatusIntentProjection: Equatable, Sendable {
 public enum PingScopeIOSIntentRequest: Codable, Equatable, Sendable {
     case start(hostID: UUID?)
     case stop
+
+    // Explicit Codable: this enum shares the `pendingIntentCommand` key with
+    // the widget extension's payload-free `PingScopeExtensionIntentRequest`.
+    // The synthesized formats happen to cross-decode today, but that is an
+    // accident of two independent declarations. Accept both wire forms
+    // (keyed object and plain string) so either writer stays readable, and
+    // keep encoding the established keyed form so stored commands and the
+    // in-app Siri path are unchanged.
+    public init(from decoder: Decoder) throws {
+        if let raw = try? decoder.singleValueContainer().decode(String.self) {
+            switch raw {
+            case "start": self = .start(hostID: nil); return
+            case "stop": self = .stop; return
+            default:
+                throw DecodingError.dataCorruptedError(
+                    in: try decoder.singleValueContainer(),
+                    debugDescription: "Unknown intent request \(raw)"
+                )
+            }
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.stop) {
+            self = .stop
+            return
+        }
+        let payload = try container.nestedContainer(keyedBy: StartPayloadKeys.self, forKey: .start)
+        self = .start(hostID: try payload.decodeIfPresent(UUID.self, forKey: .hostID))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .stop:
+            try container.encode(EmptyPayload(), forKey: .stop)
+        case .start(let hostID):
+            var payload = container.nestedContainer(keyedBy: StartPayloadKeys.self, forKey: .start)
+            try payload.encodeIfPresent(hostID, forKey: .hostID)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case start, stop }
+    private enum StartPayloadKeys: String, CodingKey { case hostID }
+    private struct EmptyPayload: Encodable {}
 }
 
 public final class PingScopeIOSIntentCommandStore: @unchecked Sendable {
@@ -201,8 +244,15 @@ public final class PingScopeIOSIntentCommandStore: @unchecked Sendable {
         guard isAvailable else { return nil }
         return lock.withLock {
             guard let data = defaults.data(forKey: key) else { return nil }
+            // Decode before consuming: a payload written by another build or
+            // the widget extension must not be destroyed by a failed decode.
+            // Undecodable bytes stay queued (the next enqueue overwrites the
+            // single slot) rather than being silently dropped here.
+            guard let request = try? JSONDecoder().decode(PingScopeIOSIntentRequest.self, from: data) else {
+                return nil
+            }
             defaults.removeObject(forKey: key)
-            return try? JSONDecoder().decode(PingScopeIOSIntentRequest.self, from: data)
+            return request
         }
     }
 }

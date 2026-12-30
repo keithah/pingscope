@@ -33,9 +33,19 @@ public enum NotificationAlertStyle: String, CaseIterable, Codable, Equatable, Se
 
 public struct NotificationRuleSet: Codable, Equatable, Sendable {
     public var isEnabled: Bool
-    public var cooldown: Duration
+    /// Lower-clamped on every assignment: a negative cooldown makes
+    /// `shouldSend` permanently true (alert flood). The ceiling is applied
+    /// at init/decode only — clamping it here on every assignment would
+    /// rewrite the settings text field mid-typing.
+    public var cooldown: Duration {
+        didSet { cooldown = max(cooldown, .zero) }
+    }
     public var alertTypes: Set<AlertType>
-    public var latencyThreshold: Duration
+    /// Lower-clamped on every assignment: a zero/negative threshold makes
+    /// every successful sample count as high-latency. Ceiling at init/decode.
+    public var latencyThreshold: Duration {
+        didSet { latencyThreshold = max(latencyThreshold, .milliseconds(1)) }
+    }
     public var highLatencyConsecutiveSamples: Int
     public var internetLossFailureRatio: Double
     public var diagnosisSensitivity: DiagnosisAlertSensitivity
@@ -63,9 +73,9 @@ public struct NotificationRuleSet: Codable, Equatable, Sendable {
         notifyOnRecovery: Bool = true
     ) {
         self.isEnabled = isEnabled
-        self.cooldown = cooldown
+        self.cooldown = Self.clampedCooldown(cooldown)
         self.alertTypes = alertTypes
-        self.latencyThreshold = latencyThreshold
+        self.latencyThreshold = Self.clampedLatencyThreshold(latencyThreshold)
         self.highLatencyConsecutiveSamples = max(1, highLatencyConsecutiveSamples)
         self.internetLossFailureRatio = Self.clampedRatio(internetLossFailureRatio)
         self.diagnosisSensitivity = diagnosisSensitivity
@@ -155,9 +165,9 @@ public struct NotificationRuleSet: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
-        self.cooldown = try container.decodeIfPresent(Duration.self, forKey: .cooldown) ?? .seconds(300)
+        self.cooldown = Self.clampedCooldown(try container.decodeIfPresent(Duration.self, forKey: .cooldown) ?? .seconds(300))
         self.alertTypes = try container.decodeIfPresent(Set<AlertType>.self, forKey: .alertTypes) ?? NotificationRuleSet().alertTypes
-        self.latencyThreshold = try container.decodeIfPresent(Duration.self, forKey: .latencyThreshold) ?? .milliseconds(250)
+        self.latencyThreshold = Self.clampedLatencyThreshold(try container.decodeIfPresent(Duration.self, forKey: .latencyThreshold) ?? .milliseconds(250))
         self.highLatencyConsecutiveSamples = max(1, try container.decodeIfPresent(Int.self, forKey: .highLatencyConsecutiveSamples) ?? 5)
         self.internetLossFailureRatio = Self.clampedRatio(try container.decodeIfPresent(Double.self, forKey: .internetLossFailureRatio) ?? 1.0)
         self.diagnosisSensitivity = try container.decodeIfPresent(DiagnosisAlertSensitivity.self, forKey: .diagnosisSensitivity) ?? .balanced
@@ -179,7 +189,16 @@ public struct NotificationRuleSet: Codable, Equatable, Sendable {
     }
 
     private static func clampedRatio(_ ratio: Double) -> Double {
-        min(max(ratio, 0.1), 1.0)
+        guard ratio.isFinite else { return 1.0 }
+        return min(max(ratio, 0.1), 1.0)
+    }
+
+    static func clampedCooldown(_ cooldown: Duration) -> Duration {
+        min(max(cooldown, .zero), .seconds(86_400))
+    }
+
+    static func clampedLatencyThreshold(_ threshold: Duration) -> Duration {
+        min(max(threshold, .milliseconds(1)), .milliseconds(3_600_000))
     }
 }
 
@@ -334,6 +353,12 @@ public struct AlertDecisionEngine: Sendable {
     /// inside the window.
     public mutating func commit(_ candidate: TransitionAlertCandidate) {
         lastSentAt[CooldownKey(type: candidate.type, hostID: candidate.hostID)] = candidate.date
+        if candidate.type == .highLatency {
+            // Re-arm the streak: without this, a delivered high-latency alert
+            // refires on every subsequent sample whenever the cooldown is 0
+            // (and every cooldown period during a sustained episode).
+            consecutiveHighLatencyCounts[candidate.hostID] = nil
+        }
     }
 
     public mutating func evaluateNetworkChange(

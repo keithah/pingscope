@@ -682,6 +682,92 @@ final class RuntimeBehaviorTests: XCTestCase {
         XCTAssertFalse(decisions.contains(.recovered(hostID: hostB.id)), "expected second host recovery to be coalesced in \(decisions)")
     }
 
+    func testPathAlertFlagClearsOnObservedRecoveryEvenWhenRecoveryNotDeliverable() {
+        let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
+        let hostA = HostConfig(displayName: "A", address: "a.example", thresholds: thresholds)
+        let hostB = HostConfig(displayName: "B", address: "b.example", thresholds: thresholds)
+        let hosts = [hostA, hostB]
+        func health(host: HostConfig, success: Bool) -> HostHealth {
+            var value = HostHealth(hostID: host.id, thresholds: thresholds)
+            value.ingest(success
+                ? .success(hostID: host.id, latency: .milliseconds(5))
+                : .failure(hostID: host.id, reason: .timeout))
+            return value
+        }
+        let downHealth = [hostA.id: health(host: hostA, success: false), hostB.id: health(host: hostB, success: false)]
+
+        var coordinator = BroadOutageAlertCoordinator()
+        coordinator.recordDelivered(.internetLoss, hosts: hosts, healthByHost: downHealth)
+        XCTAssertTrue(coordinator.isPathAlertActive)
+
+        // Recovery observed while recovery notifications are disabled (the
+        // aggregate candidate sees every host reachable first): no alert is
+        // emitted, but the flags must still clear. Previously pathAlertActive
+        // stayed set forever, suppressing every alert for the next outage
+        // after the user re-enabled rules mid-outage.
+        let rulesNoRecovery = NotificationRuleSet(notifyOnRecovery: false)
+        let upHealth = [hostA.id: health(host: hostA, success: true), hostB.id: health(host: hostB, success: true)]
+        XCTAssertNil(coordinator.aggregateCandidate(hosts: hosts, healthByHost: upHealth, rules: rulesNoRecovery))
+        XCTAssertNil(coordinator.pathRecoveredAlertIfNeeded(rules: rulesNoRecovery))
+        XCTAssertFalse(coordinator.isPathAlertActive)
+
+        let candidate = coordinator.aggregateCandidate(hosts: hosts, healthByHost: downHealth, rules: NotificationRuleSet())
+        guard case let .internetLoss(results) = candidate else {
+            return XCTFail("expected internetLoss candidate for the next outage, got \(String(describing: candidate))")
+        }
+        XCTAssertEqual(Set(results.map(\.hostID)), [hostA.id, hostB.id])
+    }
+
+    func testNotificationRuleSetClampsCooldownAndLatencyThresholdEverywhere() throws {
+        XCTAssertEqual(NotificationRuleSet(cooldown: .seconds(-5)).cooldown, .zero)
+        XCTAssertEqual(NotificationRuleSet(cooldown: .seconds(999_999)).cooldown, .seconds(86_400))
+        XCTAssertEqual(NotificationRuleSet(latencyThreshold: .zero).latencyThreshold, .milliseconds(1))
+        XCTAssertEqual(NotificationRuleSet(latencyThreshold: .seconds(-1)).latencyThreshold, .milliseconds(1))
+
+        var rules = NotificationRuleSet()
+        rules.cooldown = .seconds(-10)
+        XCTAssertEqual(rules.cooldown, .zero)
+        rules.latencyThreshold = .zero
+        XCTAssertEqual(rules.latencyThreshold, .milliseconds(1))
+
+        var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(NotificationRuleSet())) as! [String: Any]
+        object["cooldown"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Duration.seconds(-30)))
+        object["latencyThreshold"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Duration.zero))
+        let decoded = try JSONDecoder().decode(
+            NotificationRuleSet.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+        XCTAssertEqual(decoded.cooldown, .zero)
+        XCTAssertEqual(decoded.latencyThreshold, .milliseconds(1))
+    }
+
+    func testHighLatencyAlertDoesNotRefireEverySampleAtZeroCooldown() {
+        let host = HostConfig(displayName: "Slow", address: "slow.example")
+        var engine = AlertDecisionEngine(rules: NotificationRuleSet(
+            cooldown: .zero,
+            latencyThreshold: .milliseconds(100),
+            highLatencyConsecutiveSamples: 2
+        ))
+        func slowResult(at seconds: TimeInterval) -> PingResult {
+            .success(hostID: host.id, latency: .milliseconds(500), timestamp: Date(timeIntervalSince1970: seconds))
+        }
+        func candidate(at seconds: TimeInterval) -> AlertDecisionEngine.TransitionAlertCandidate? {
+            engine.transitionAlertCandidate(
+                result: slowResult(at: seconds),
+                previousStatus: .healthy,
+                currentStatus: .degraded
+            )
+        }
+
+        XCTAssertNil(candidate(at: 0))
+        let fired = candidate(at: 1)
+        XCTAssertEqual(fired?.type, .highLatency)
+        if let fired { engine.commit(fired) }
+        // Streak was reset by the commit: one more slow sample must not refire.
+        XCTAssertNil(candidate(at: 2))
+        XCTAssertEqual(candidate(at: 3)?.type, .highLatency)
+    }
+
     func testRuntimeRepeatInternetOutageInsideCooldownStillSuppressesHostDownTransitions() async throws {
         let thresholds = LatencyThresholds(degradedMilliseconds: 100, downAfterFailures: 1)
         let hostA = HostConfig(displayName: "Cloudflare DNS", address: "1.1.1.1", thresholds: thresholds)

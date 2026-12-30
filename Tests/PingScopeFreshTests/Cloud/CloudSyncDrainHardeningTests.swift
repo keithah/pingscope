@@ -565,6 +565,40 @@ final class CloudSyncDrainHardeningTests: XCTestCase {
         await service.setEnabled(false, hosts: [])
     }
 
+    func testDeleteSamplesPropagatesDeletionsToCloudKit() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        let deletedIDs = [UUID(), UUID()]
+
+        await service.setEnabled(true, hosts: [])
+        await service.deleteSamples(ids: deletedIDs)
+
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches.map(Set.init), [Set(deletedIDs)])
+        await service.setEnabled(false, hosts: [])
+    }
+
+    func testDeleteSamplesWhileDisabledQueuesPendingDeletionsForNextEnable() async throws {
+        let history = DrainHardeningOutbox()
+        let boundary = DrainHardeningBoundary()
+        let service = makeService(history: history, boundary: boundary)
+        let deletedID = UUID()
+
+        // Sync off: the deletion must be durably queued, not dropped.
+        await service.deleteSamples(ids: [deletedID])
+        let batchesBeforeEnable = await boundary.deletionBatches()
+        XCTAssertEqual(batchesBeforeEnable, [])
+
+        await service.setEnabled(true, hosts: [])
+        // The pending-deletion drain runs detached so enable never waits on
+        // the backlog; wait for it to land.
+        try await waitForDrain { await !boundary.deletionBatches().isEmpty }
+        let batches = await boundary.deletionBatches()
+        XCTAssertEqual(batches.map(Set.init), [Set([deletedID])])
+        await service.setEnabled(false, hosts: [])
+    }
+
     private func makeService(
         history: DrainHardeningOutbox,
         boundary: DrainHardeningBoundary,
@@ -661,6 +695,7 @@ private enum DrainHardeningOutboxError: Error {
 private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
     private var failuresBySampleID: [UUID: [CKError]] = [:]
     private var sampleBatchesStorage: [[UUID]] = []
+    private var deletionBatchesStorage: [[UUID]] = []
     private var sampleAttemptDatesStorage: [Date] = []
     private var hostConfigsStorage: [HostConfig] = []
     private var remainingWholeUploadFailures = 0
@@ -680,6 +715,9 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
         records: [CKRecord],
         deletions: [CKRecord.ID]
     ) async throws -> CloudSyncUploadConfirmation {
+        if !deletions.isEmpty {
+            deletionBatchesStorage.append(deletions.compactMap { UUID(uuidString: $0.recordName) })
+        }
         let sampleRecords = records.filter { $0.recordType == PingScopeCloudKitModel.RecordType.pingSample }
         let sampleIDs = sampleRecords.compactMap { UUID(uuidString: $0.recordID.recordName) }
         if !sampleIDs.isEmpty {
@@ -728,6 +766,7 @@ private actor DrainHardeningBoundary: CloudSyncEngineBoundary {
         await handler?()
     }
     func sampleBatches() -> [[UUID]] { sampleBatchesStorage }
+    func deletionBatches() -> [[UUID]] { deletionBatchesStorage }
     func waitForSampleBatchCount(_ count: Int) async {
         guard sampleBatchesStorage.count < count else { return }
         await withCheckedContinuation { sampleBatchWaiters.append((count, $0)) }
