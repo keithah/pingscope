@@ -191,6 +191,7 @@ struct StatusPopoverView: View {
     @ViewBuilder
     private var signalDisplay: some View {
         let presentation = viewModel.presentation
+        let stats = presentation.displayPresentation.graphStats(showsAllHosts: presentation.popoverShowsAllHosts)
         VStack(alignment: .leading, spacing: 12) {
             if !presentation.popoverShowsAllHosts {
                 HStack(alignment: .top, spacing: 12) {
@@ -221,12 +222,12 @@ struct StatusPopoverView: View {
                 )
 
             HStack(spacing: 0) {
-                compactStat("TX", "\(presentation.displayPresentation.primaryStats.transmitted)")
-                compactStat("RX", "\(presentation.displayPresentation.primaryStats.received)")
-                compactStat("Loss", "\(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%")
-                compactStat("Min", latencyNumber(presentation.displayPresentation.primaryStats.minimumMilliseconds))
-                compactStat("Avg", latencyNumber(presentation.displayPresentation.primaryStats.averageMilliseconds))
-                compactStat("Max", latencyNumber(presentation.displayPresentation.primaryStats.maximumMilliseconds))
+                compactStat("TX", "\(stats.transmitted)")
+                compactStat("RX", "\(stats.received)")
+                compactStat("Loss", "\(Int(stats.lossPercent.rounded()))%")
+                compactStat("Min", latencyNumber(stats.minimumMilliseconds))
+                compactStat("Avg", latencyNumber(stats.averageMilliseconds))
+                compactStat("Max", latencyNumber(stats.maximumMilliseconds))
             }
 
             Divider()
@@ -235,11 +236,18 @@ struct StatusPopoverView: View {
 
     private var ringDisplay: some View {
         let presentation = viewModel.presentation
+        let stats = presentation.displayPresentation.graphStats(showsAllHosts: presentation.popoverShowsAllHosts)
         return HStack(alignment: .center, spacing: 18) {
             PulseHealthRing(progress: ringProgress, color: ringColor, lineWidth: 13)
                 .frame(width: 150, height: 150)
                 .overlay {
                     VStack(spacing: 2) {
+                        if presentation.popoverShowsAllHosts {
+                            Text(presentation.primaryHost?.displayName ?? "Primary")
+                                .font(.caption)
+                                .lineLimit(1)
+                                .frame(maxWidth: 100)
+                        }
                         Text(latencyNumberText)
                             .font(.system(size: 44, weight: .semibold, design: .monospaced))
                             .foregroundStyle(ringColor)
@@ -252,19 +260,19 @@ struct StatusPopoverView: View {
                 }
 
             VStack(alignment: .leading, spacing: 13) {
-                Text(endpointCaption)
+                Text(presentation.popoverShowsAllHosts ? "All Hosts" : endpointCaption)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 statRow(["Min", "Avg", "Max"], [
-                    latency(presentation.displayPresentation.primaryStats.minimumMilliseconds),
-                    latency(presentation.displayPresentation.primaryStats.averageMilliseconds),
-                    latency(presentation.displayPresentation.primaryStats.maximumMilliseconds)
+                    latency(stats.minimumMilliseconds),
+                    latency(stats.averageMilliseconds),
+                    latency(stats.maximumMilliseconds)
                 ])
-                statRow(["Loss"], ["\(Int(presentation.displayPresentation.primaryStats.lossPercent.rounded()))%"])
+                statRow(["Loss"], ["\(Int(stats.lossPercent.rounded()))%"])
                 statRow(["TX", "RX"], [
-                    "\(presentation.displayPresentation.primaryStats.transmitted)",
-                    "\(presentation.displayPresentation.primaryStats.received)"
+                    "\(stats.transmitted)",
+                    "\(stats.received)"
                 ])
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -275,9 +283,9 @@ struct StatusPopoverView: View {
         VStack(spacing: 6) {
             signalGraph
             HStack {
-                Text(viewModel.presentation.selectedRange.rawValue)
+                Text(viewModel.presentation.selectedRange.graphLabel)
                 Spacer()
-                Text("now")
+                Text(viewModel.presentation.selectedRange == .live ? "latest" : "now")
             }
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)
@@ -378,11 +386,19 @@ struct StatusPopoverView: View {
 
     private var sparkline: some View {
         VStack(spacing: 4) {
-            LatencySparkline(graphData: viewModel.presentation.displayPresentation.primaryGraphData, color: ringColor)
+            if viewModel.presentation.popoverShowsAllHosts {
+                MultiHostLatencyGraph(
+                    series: viewModel.presentation.displayPresentation.allHostGraphSeries,
+                    graphData: viewModel.presentation.displayPresentation.allHostsGraphData,
+                    showsLegend: false
+                )
+            } else {
+                LatencySparkline(graphData: viewModel.presentation.displayPresentation.primaryGraphData, color: ringColor)
+            }
             HStack {
-                Text(viewModel.presentation.selectedRange.rawValue)
+                Text(viewModel.presentation.selectedRange.graphLabel)
                 Spacer()
-                Text("now")
+                Text(viewModel.presentation.selectedRange == .live ? "latest" : "now")
             }
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)

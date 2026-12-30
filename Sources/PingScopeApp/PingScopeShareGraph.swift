@@ -78,6 +78,18 @@ struct PingScopeShareGraphPresentation {
     let includesTable: Bool
     let sampleRows: [PingScopeShareSampleRow]
     let displayPresentation: PingScopeDisplayPresentation
+
+    var tableRows: ArraySlice<PingScopeShareSampleRow> { sampleRows.prefix(30) }
+
+    var tableNotice: String? {
+        let total = stats.transmitted
+        guard includesTable, tableRows.count < total else { return nil }
+        return "Showing the newest \(tableRows.count) of \(total) attempts"
+    }
+
+    var stats: SampleStats {
+        displayPresentation.graphStats(showsAllHosts: showsAllHosts)
+    }
 }
 
 struct PingScopeShareGraphImage: View {
@@ -95,7 +107,8 @@ struct PingScopeShareGraphImage: View {
             footer
         }
         .padding(32)
-        .frame(width: 920, height: presentation.includesTable ? 720 : 560)
+        .frame(width: 920)
+        .frame(minHeight: presentation.includesTable ? 720 : 560)
         .background(
             RoundedRectangle(cornerRadius: 18)
                 .fill(Color(nsColor: .windowBackgroundColor))
@@ -130,7 +143,7 @@ struct PingScopeShareGraphImage: View {
             }
             Spacer(minLength: 24)
             VStack(alignment: .trailing, spacing: 10) {
-                Text(presentation.range.rawValue)
+                Text(presentation.range.graphLabel)
                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
@@ -160,7 +173,7 @@ struct PingScopeShareGraphImage: View {
     }
 
     private var stats: some View {
-        let stats = presentation.displayPresentation.primaryStats
+        let stats = presentation.stats
         return HStack(spacing: 26) {
             shareStat("TX", "\(stats.transmitted)")
             shareStat("RX", "\(stats.received)")
@@ -175,11 +188,17 @@ struct PingScopeShareGraphImage: View {
     private var sampleTable: some View {
         VStack(spacing: 0) {
             sampleTableHeader
-            ForEach(presentation.sampleRows) { row in
+            // Bound the rendered bitmap even for very large host lists.
+            ForEach(presentation.tableRows) { row in
                 sampleTableRow(row)
             }
+            if let notice = presentation.tableNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if presentation.sampleRows.isEmpty {
-                Text("No samples in the last \(presentation.range.rawValue).")
+                Text(presentation.range == .live ? "No samples yet." : "No samples in the last \(presentation.range.rawValue).")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 48)

@@ -58,7 +58,7 @@ private struct SettingsDiagnosticsView: View {
 
             SettingsSection("Recent Failures") {
                 if recentDiagnosticFailures.isEmpty {
-                    Text("No failures in the selected graph range.")
+                    Text(model.selectedRange == .live ? "No failures in recent session data." : "No failures in the selected graph range.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
@@ -78,15 +78,7 @@ private struct SettingsDiagnosticsView: View {
     }
 
     private var recentDiagnosticFailures: [PingResult] {
-        var failures: [PingResult] = []
-        failures.reserveCapacity(8)
-        for sample in liveDisplay.displayPresentation.visibleSamples.reversed() where sample.failureReason != nil {
-            failures.append(sample)
-            if failures.count == 8 {
-                break
-            }
-        }
-        return failures
+        model.recentDiagnosticFailures
     }
 
     private var diagnosticsLatestResult: String {

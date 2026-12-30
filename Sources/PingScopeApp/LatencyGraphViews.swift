@@ -121,7 +121,7 @@ struct RecentSamplesView: View {
     }
 
     private var emptyMessage: String {
-        if let range {
+        if let range, range != .live {
             return "No samples in the last \(range.rawValue)."
         }
         return "No samples yet."
@@ -155,7 +155,7 @@ struct LatencyGraph: View {
                 // Only claim the range is empty when it truly is. A window full
                 // of failures still has samples -- they render as red marks.
                 if graphData.isEmpty {
-                    Text("No samples in range")
+                    Text("No samples to show")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -246,7 +246,12 @@ struct LatencySparkline: View {
 
     var body: some View {
         Canvas { context, size in
-            guard graphData.points.count > 1 else { return }
+            guard !graphData.points.isEmpty else { return }
+            for point in graphData.renderPoints(pixelWidth: size.width) where point.latencyMilliseconds == nil {
+                let x = point.xPosition(sampleCount: graphData.sampleCount, width: size.width)
+                let mark = CGRect(x: x - 1, y: size.height * 0.2, width: 2, height: size.height * 0.8)
+                context.fill(Path(mark), with: .color(.red))
+            }
             let lineSegments = graphData.smoothedPathSegments(size: size)
             for segment in lineSegments {
                 context.stroke(
@@ -300,7 +305,7 @@ struct MultiHostLatencyGraph: View {
                     graphCanvas(graphData: graphData)
 
                     if graphData.isEmpty {
-                        Text("No samples in range")
+                        Text("No samples to show")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -350,30 +355,29 @@ struct MultiHostLatencyGraph: View {
                     LatencyGraphGrid.draw(in: size, context: context, scale: graphData.scale)
                 }
 
-                for hostSeries in graphData.drawableSeries {
-                    draw(hostSeries, in: size, context: context, scale: graphData.scale)
+                for (index, hostSeries) in graphData.drawableSeries.enumerated() {
+                    draw(hostSeries, hostIndex: index, in: size, context: context, scale: graphData.scale)
                 }
         }
     }
 
-    private func draw(_ hostSeries: DrawableHostLatencyGraphSeries, in size: CGSize, context: GraphicsContext, scale: LatencyGraphScale) {
+    private func draw(_ hostSeries: DrawableHostLatencyGraphSeries, hostIndex: Int, in size: CGSize, context: GraphicsContext, scale: LatencyGraphScale) {
         let plotTop: CGFloat = showsAxes ? 6 : 0
         let plotBottom: CGFloat = showsAxes ? 6 : 0
         let plotHeight = max(size.height - plotTop - plotBottom, 1)
 
+        let band = MultiHostLatencyGraphData.failureBand(
+            index: hostIndex, count: graphData.drawableSeries.count, height: plotHeight
+        )
         let renderPoints = hostSeries.renderPoints(pixelWidth: size.width)
-        for pointValue in renderPoints {
+        for pointValue in renderPoints where pointValue.latencyMilliseconds == nil {
             let x = pointValue.xPosition(sampleCount: hostSeries.sampleCount, width: size.width)
-            guard pointValue.latencyMilliseconds != nil else {
-                if hostSeries.source.isPrimary {
-                    let failureMark = Path { mark in
-                        mark.move(to: CGPoint(x: x, y: plotTop + plotHeight * 0.2))
-                        mark.addLine(to: CGPoint(x: x, y: plotTop + plotHeight))
-                    }
-                    context.stroke(failureMark, with: .color(.red.opacity(0.55)), lineWidth: 1.2)
-                }
-                continue
+            let failureMark = Path { mark in
+                mark.move(to: CGPoint(x: x, y: plotTop + band.lowerBound))
+                mark.addLine(to: CGPoint(x: x, y: plotTop + band.upperBound))
             }
+            let color: Color = hostSeries.source.isPrimary ? .red : hostSeries.source.color
+            context.stroke(failureMark, with: .color(color.opacity(0.72)), lineWidth: 1.5)
         }
 
         let lineSegments = hostSeries.smoothedPathSegments(
@@ -386,7 +390,7 @@ struct MultiHostLatencyGraph: View {
             context.stroke(
                 Path(segment.path),
                 with: .color(hostSeries.source.color.opacity(hostSeries.source.isPrimary ? 1 : 0.72)),
-                lineWidth: hostSeries.source.isPrimary ? 2.2 : 1.5
+                style: StrokeStyle(lineWidth: hostSeries.source.isPrimary ? 2.2 : 1.5, lineCap: .round)
             )
         }
     }

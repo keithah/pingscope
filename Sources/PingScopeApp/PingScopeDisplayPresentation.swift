@@ -13,6 +13,7 @@ struct PingScopeDisplayPreparation {
     let visibleHistorySamples: [PingResult]
     let visibleSamples: [PingResult]
     let allHostGraphSeries: [HostLatencyGraphSeries]
+    let isLive: Bool
 
     init(
         visibleHistorySamples: [PingResult],
@@ -21,6 +22,7 @@ struct PingScopeDisplayPreparation {
     ) {
         self.visibleHistorySamples = visibleHistorySamples
         self.visibleSamples = visibleSamples
+        self.isLive = false
         self.allHostGraphSeries = allHostGraphSeries
     }
 
@@ -32,6 +34,7 @@ struct PingScopeDisplayPreparation {
         presenter: DisplayStatePresenter,
         now: Date
     ) {
+        self.isLive = selectedRange == .live
         let liveSamples = presenter.visibleSamples(in: snapshot.primarySeries, range: selectedRange, now: now)
         self.visibleHistorySamples = visibleHistorySamples
         self.visibleSamples = presenter.mergedSamples(
@@ -50,11 +53,11 @@ struct PingScopeDisplayPreparation {
         selectedRange: TimeRange,
         now: Date
     ) -> [HostLatencyGraphSeries] {
-        let cutoff = now.addingTimeInterval(-selectedRange.duration)
+        let presenter = DisplayStatePresenter()
         let primaryHostID = snapshot.primaryHost?.id
         return snapshot.hosts.compactMap { host in
             guard host.isEnabled else { return nil }
-            let samples = snapshot.samplesByHost[host.id]?.samples(since: cutoff) ?? []
+            let samples = presenter.visibleSamples(in: snapshot.samplesByHost[host.id], range: selectedRange, now: now)
             return HostLatencyGraphSeries(
                 host: host,
                 samples: samples,
@@ -72,6 +75,13 @@ struct PingScopeDisplayPresentation {
     let primaryGraphData: LatencyGraphData
     let allHostsGraphData: MultiHostLatencyGraphData
     let primaryStats: SampleStats
+
+    let allHostStats: SampleStats
+
+    func graphStats(showsAllHosts: Bool) -> SampleStats {
+        showsAllHosts ? allHostStats : primaryStats
+    }
+
     let latestStarlinkTelemetry: StarlinkTelemetry?
     let recentVisibleSamples: [PingResult]
     let focusedIdentityColor: ResolvedHostDisplayColor?
@@ -86,6 +96,7 @@ struct PingScopeDisplayPresentation {
         self.primaryGraphData = LatencyGraphData(samples: [])
         self.allHostsGraphData = MultiHostLatencyGraphData(series: [])
         self.primaryStats = SampleStats(samples: [])
+        self.allHostStats = SampleStats(samples: [])
         self.latestStarlinkTelemetry = nil
         self.recentVisibleSamples = []
         self.focusedIdentityColor = nil
@@ -144,7 +155,10 @@ struct PingScopeDisplayPresentation {
         self.allHostGraphSeries = preparation.allHostGraphSeries
         self.hostStatusSummaries = presenter.hostStatusSummaries(in: snapshot)
         self.primaryGraphData = LatencyGraphData(samples: preparation.visibleSamples)
-        self.allHostsGraphData = MultiHostLatencyGraphData(series: preparation.allHostGraphSeries)
+        self.allHostsGraphData = MultiHostLatencyGraphData(
+            series: preparation.allHostGraphSeries, alignLatest: preparation.isLive
+        )
+        self.allHostStats = SampleStats(samples: preparation.allHostGraphSeries.flatMap(\.samples))
         self.primaryStats = SampleStats(samples: preparation.visibleSamples)
         self.latestStarlinkTelemetry = Self.latestStarlinkTelemetry(
             in: preparation.visibleSamples,

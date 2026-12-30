@@ -502,7 +502,7 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
 
     private var hasCurrentLiveRangeResult: Bool {
         guard let latestResult = snapshot.primaryHealth?.latestResult else { return false }
-        return latestResult.timestamp >= Date().addingTimeInterval(-selectedRange.duration)
+        return selectedRange == .live || latestResult.timestamp >= selectedRange.startDate(endingAt: Date())
     }
 
     var menuBarGlyphContent: MenuBarGlyphContent {
@@ -536,7 +536,8 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         widgetsEnabled ? "Shared data enabled" : "Disabled"
     }
     var recentDiagnosticFailures: [PingResult] {
-        newestFailures(limit: 8, in: displayPresentation.visibleSamples)
+        let samples = selectedRange == .live ? (snapshot.primarySeries?.samples ?? []) : displayPresentation.visibleSamples
+        return newestFailures(limit: 8, in: samples)
     }
 
     private func newestFailures(limit: Int, in samples: [PingResult]) -> [PingResult] {
@@ -1002,11 +1003,12 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         lastHistoryKey = key
         recomputeDisplayPresentation(visibleHistorySamples: [])
         historyTask?.cancel()
+        guard let limit = Self.visibleHistorySampleLimit(for: range) else { return }
         historyTask = Task { [runtime] in
             let samples = await runtime.historySamples(
                 hostID: hostID,
-                since: Date().addingTimeInterval(-range.duration),
-                limit: Self.visibleHistorySampleLimit(for: range)
+                since: range.startDate(endingAt: Date()),
+                limit: limit
             )
             await MainActor.run {
                 guard self.lastHistoryKey == key else { return }
@@ -1020,8 +1022,9 @@ final class PingScopeModel: NSObject, ObservableObject, NSWindowDelegate {
         return "\(hostID.uuidString)-\(range.rawValue)-\(refreshBucket)"
     }
 
-    static func visibleHistorySampleLimit(for range: TimeRange) -> Int {
-        max(300, min(4_000, Int(range.duration.rounded(.up)) + 300))
+    static func visibleHistorySampleLimit(for range: TimeRange) -> Int? {
+        guard let duration = range.duration else { return nil }
+        return max(300, min(4_000, Int(duration.rounded(.up)) + 300))
     }
 
     private func scheduleDisplayPresentationRecompute() {

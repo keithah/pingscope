@@ -32,7 +32,8 @@ struct LatencyGraphPoint {
     let latencyMilliseconds: Double?
 
     func xPosition(sampleCount: Int, width: CGFloat) -> CGFloat {
-        width * CGFloat(index) / CGFloat(max(sampleCount - 1, 1))
+        guard sampleCount > 1 else { return width - min(2, width / 2) }
+        return width * CGFloat(index) / CGFloat(sampleCount - 1)
     }
 }
 
@@ -141,18 +142,30 @@ struct DrawableHostLatencyGraphSeries {
 }
 
 struct MultiHostLatencyGraphData {
+    // Each host has a vertical band for failures. Keep marks visible on compact overlays.
+    static func failureBand(index: Int, count: Int, height: CGFloat) -> ClosedRange<CGFloat> {
+        let available = height * 0.8
+        let band = min(available, max(3, available / CGFloat(max(count, 1))))
+        let offset = (available - band) * CGFloat(index) / CGFloat(max(count - 1, 1))
+        let start = height - available + offset
+        return start...min(height, start + band)
+    }
+
     let drawableSeries: [DrawableHostLatencyGraphSeries]
     let visibleLegendSeries: [HostLatencyGraphSeries]
     let scale: LatencyGraphScale
     private let latencyCount: Int
 
-    init(series: [HostLatencyGraphSeries]) {
+    init(series: [HostLatencyGraphSeries], alignLatest: Bool = false) {
+        let slots = alignLatest ? series.map { $0.samples.count }.max() : nil
         var latencyCount = 0
         var maximumLatency: Double?
         var drawableSeries: [DrawableHostLatencyGraphSeries] = []
         var visibleLegendSeries: [HostLatencyGraphSeries] = []
         visibleLegendSeries.reserveCapacity(4)
         for hostSeries in series {
+            let count = slots ?? hostSeries.samples.count
+            let offset = count - hostSeries.samples.count
             var points: [LatencyGraphPoint] = []
             points.reserveCapacity(hostSeries.samples.count)
             for (index, sample) in hostSeries.samples.enumerated() {
@@ -161,13 +174,13 @@ struct MultiHostLatencyGraphData {
                     latencyCount += 1
                     maximumLatency = maximumLatency.map { max($0, latency) } ?? latency
                 }
-                points.append(LatencyGraphPoint(index: index, latencyMilliseconds: latency))
+                points.append(LatencyGraphPoint(index: offset + index, latencyMilliseconds: latency))
             }
             // Fully-failed series must still be drawn: their line is a no-op but
             // the primary host's failure marks are exactly what an outage looks
             // like. Only a series with no samples at all has nothing to render.
             if !points.isEmpty {
-                drawableSeries.append(DrawableHostLatencyGraphSeries(source: hostSeries, points: points, sampleCount: hostSeries.samples.count))
+                drawableSeries.append(DrawableHostLatencyGraphSeries(source: hostSeries, points: points, sampleCount: count))
                 if visibleLegendSeries.count < 4 {
                     visibleLegendSeries.append(hostSeries)
                 }

@@ -280,6 +280,118 @@ final class PingScopePresentationViewModelTests: XCTestCase {
         )
     }
 
+    func testLiveSharingAndDiagnosticsUseIndependentWindows() async throws {
+        let hosts = (1...11).map { HostConfig(displayName: "Host \($0)", address: "192.0.2.\($0)") }
+        let host = hosts[0]
+        let now = Date()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteHistoryStore(url: directory.appendingPathComponent("history.sqlite"))
+        let saved = PingResult.success(hostID: host.id, latency: .milliseconds(99), timestamp: now.addingTimeInterval(-10))
+        try await store.appendAndWait([saved])
+        let runtime = PingRuntime(
+            hostStore: HostStore(defaultHosts: hosts),
+            scheduler: MeasurementScheduler(probeFactory: PresentationNoopProbeFactory()),
+            historyStore: store
+        )
+        let model = PingScopeModel(runtimeForTesting: runtime)
+        var series: [UUID: SampleSeries] = [:]
+        for item in hosts {
+            var buffer = SampleSeries(hostID: item.id)
+            buffer.append(.failure(hostID: item.id, reason: .timeout, timestamp: now.addingTimeInterval(-4)))
+            for offset in 1...3 {
+                buffer.append(.success(hostID: item.id, latency: .milliseconds(12), timestamp: now.addingTimeInterval(Double(offset - 4))))
+            }
+            series[item.id] = buffer
+        }
+        model.liveDisplay.updateSnapshot(RuntimeSnapshot(
+            hosts: hosts, primaryHostID: host.id, healthByHost: [:], samplesByHost: series
+        ))
+        model.selectedRange = .oneMinute
+        model.selectedRange = .live
+        let single = await model.shareGraphPresentation(options: .init(scope: .singleHost, range: .live, appearance: .light, includesTable: true))
+        XCTAssertEqual(single.sampleRows.map(\.id), model.displayPresentation.recentVisibleSamples.map(\.id))
+        XCTAssertEqual(single.stats.transmitted, 3)
+        XCTAssertEqual(model.recentDiagnosticFailures.count, 1)
+        let all = await model.shareGraphPresentation(options: .init(scope: .allHosts, range: .live, appearance: .light, includesTable: true))
+        XCTAssertNil(single.tableNotice)
+        XCTAssertEqual(all.sampleRows.count, 33)
+        XCTAssertEqual(all.stats.transmitted, 33)
+        XCTAssertEqual(all.tableRows.count, 30)
+        XCTAssertEqual(all.tableNotice, "Showing the newest 30 of 33 attempts")
+        XCTAssertEqual(Set(all.sampleRows.compactMap(\.hostName)), Set(hosts.map(\.displayName)))
+        XCTAssertTrue(model.displayPresentation.visibleHistorySamples.isEmpty)
+        model.selectedRange = .oneMinute
+        for _ in 0..<100 where model.displayPresentation.visibleHistorySamples.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.displayPresentation.visibleHistorySamples.map(\.id), [saved.id])
+    }
+
+    func testSimultaneousFailuresHaveDistinctBandsWithinPlot() {
+        let bands = (0..<4).map { MultiHostLatencyGraphData.failureBand(index: $0, count: 4, height: 100) }
+        XCTAssertEqual(bands, [20...40, 40...60, 60...80, 80...100])
+        let last = MultiHostLatencyGraphData.failureBand(index: 19, count: 20, height: 30)
+        XCTAssertEqual(last, 27...30)
+    }
+
+    func testLiveGraphAlignsPartialHostsAndCountsTheirFailures() {
+        let primary = HostConfig(displayName: "Primary", address: "192.0.2.1")
+        let peer = HostConfig(displayName: "Peer", address: "192.0.2.2")
+        let first = LatencyGraphPoint(index: 0, latencyMilliseconds: 12)
+        XCTAssertEqual(first.xPosition(sampleCount: 1, width: 100), 98)
+        var full = SampleSeries(hostID: primary.id)
+        for _ in 0..<3 { full.append(.success(hostID: primary.id, latency: .milliseconds(10))) }
+        var partial = SampleSeries(hostID: peer.id)
+        partial.append(.failure(hostID: peer.id, reason: .timeout))
+        let snapshot = RuntimeSnapshot(
+            hosts: [primary, peer], primaryHostID: primary.id, healthByHost: [:],
+            samplesByHost: [primary.id: full, peer.id: partial]
+        )
+        for range in [TimeRange.live, .oneMinute] {
+            let display = PingScopeDisplayPresentation(
+                snapshot: snapshot, selectedRange: range, visibleHistorySamples: [],
+                includesAllHosts: true, presenter: DisplayStatePresenter()
+            )
+            XCTAssertEqual(display.graphStats(showsAllHosts: true).lossPercent, 25)
+            XCTAssertEqual(display.graphStats(showsAllHosts: false).lossPercent, 0)
+            let series = display.allHostsGraphData.drawableSeries.last
+            XCTAssertEqual(series?.points.first?.index, range == .live ? 2 : 0)
+            XCTAssertEqual(series?.sampleCount, range == .live ? 3 : 1)
+        }
+    }
+
+    func testLiveDisplayLimitsEachHostAndSeparatesPingsAcrossLoss() {
+        let host = HostConfig(displayName: "Primary", address: "1.1.1.1")
+        let peer = HostConfig(displayName: "Peer", address: "8.8.8.8")
+        let now = Date(timeIntervalSince1970: 500)
+        var primary = SampleSeries(hostID: host.id)
+        var secondary = SampleSeries(hostID: peer.id)
+        for index in 0..<4 {
+            let date = now.addingTimeInterval(Double(index - 3) * 40)
+            primary.append(index == 2
+                ? .failure(hostID: host.id, reason: .timeout, timestamp: date)
+                : .success(hostID: host.id, latency: .milliseconds(10), timestamp: date))
+            secondary.append(.success(hostID: peer.id, latency: .milliseconds(5), timestamp: date))
+        }
+        let snapshot = RuntimeSnapshot(
+            hosts: [host, peer], primaryHostID: host.id, healthByHost: [:],
+            samplesByHost: [host.id: primary, peer.id: secondary]
+        )
+        let display = PingScopeDisplayPresentation(
+            snapshot: snapshot, selectedRange: .live, visibleHistorySamples: primary.samples,
+            includesAllHosts: true, presenter: DisplayStatePresenter(), now: now
+        )
+        XCTAssertEqual(display.visibleSamples, Array(primary.samples.suffix(3)))
+        XCTAssertEqual(display.recentVisibleSamples, Array(primary.samples.suffix(3).reversed()))
+        XCTAssertEqual(display.primaryStats.received, 2)
+        XCTAssertEqual(display.allHostGraphSeries.map { $0.samples.count }, [3, 3])
+        let segments = display.primaryGraphData.smoothedPathSegments(size: CGSize(width: 100, height: 40))
+        XCTAssertEqual(segments.map { $0.points.count }, [1, 1])
+        XCTAssertNil(PingScopeModel.visibleHistorySampleLimit(for: .live))
+    }
+
     func testDisplayPresentationConsumesPreparedSamplesWithoutMaterializingThemAgain() {
         let host = HostConfig(displayName: "Primary", address: "1.1.1.1")
         let preparedSample = PingResult.success(
